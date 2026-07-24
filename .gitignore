@@ -118,6 +118,7 @@ desktop.ini
 server/*.exe
 server/*.bak
 server/_*.py
+server/_*.ps1
 server/_*.json
 server/config.json
 server/device_aliases.json
@@ -161,3 +162,4 @@ build_log*.txt
 installer/runtime-build/
 installer/staging/
 installer/output/
+

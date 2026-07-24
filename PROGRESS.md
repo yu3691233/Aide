@@ -8,7 +8,7 @@
 > - 技术债统一维护到 `TECH_DEBT.md`。
 > - 长篇变更日志、历史过程和审计细节不再继续追加到本文件。
 >
-> 最近整理：2026-07-09，ChatGPT / DevSpace。
+> 最近整理：2026-07-24，完成 TECH_DEBT.md P0/P1/P2/P3 复核与 PROGRESS.md 进行中任务同步（Codex）。
 
 ---
 
@@ -21,7 +21,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | Android 客户端 | ✅ 可用，持续重构中 | Kotlin + Compose，通过局域网 / FRP 连接 PC 服务 |
 | PC 桥接服务 | ✅ 可用，模块化大部分完成 | Flask 服务，提供消息、截图、任务、IDE 管理等接口 |
 | AI 协作层 | ✅ 可用，继续优化 | 支持任务派发、IDE 注入、模型调用、反馈通知等流程 |
-| 文档治理 | 🔄 进行中 | `TECH_DEBT.md` 已建立，`PROGRESS.md` 已精简为当前状态文档 |
+| 文档治理 | ✅ 基本完成 | `TECH_DEBT.md` 与 `PROGRESS.md` 已按职责分离；2026-07-24 完成 P0/P1/P2/P3 复核与状态更新 |
 
 ### 当前版本：1.0.10（浮窗稳定性 / 跨屏体验）
 
@@ -64,7 +64,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | IDE 激活后输入框聚焦 | `inject_to_ide.py`、输入框校准配置 | ✅ Trae / AGY 优先直接最大化恢复原生焦点；失败时才按已有校准点点击兜底 |
 | 管理员 IDE 自动控制 | `windows_privilege.py`、`ide_process_control.py`、`dispatch_utils.py`、IDE 启停路由 | ✅ 检测窗口完整性级别；派发、启动、关闭按需走受限 RunAs 操作，普通权限 IDE 保持原路径 |
 | 上传请求前置限流 | `upload_policy.py`、`routes/phone_routes.py` | ✅ 50 MB 文件上限，请求体解析前拒绝超限请求 |
-| Server 分层测试入口 | `tests/server/`、`scripts/test.ps1` | ✅ 65 个单元测试，支持 fast / standard / full |
+| Server 分层测试入口 | `tests/server/`、`scripts/test.ps1` | ✅ 410 个单元测试（2026-07-24 核查实际跑到），支持 fast / standard / full |
 | 独立提示词生成 API | `prompt_composer.py`、`/api/prompt/compose` | ✅ 支持 MiniMax 截图理解；图片压缩后单次调用，失败自动回退基础模板 |
 | IDE 独立适配配置 | `ide_profiles.py`、`defaults/ide_profiles/` | ✅ ChatGPT / AGY 的启动、项目、历史能力按版本化配置加载，可单独检查更新 |
 | OpenCode 结构化任务派发 | `opencode_client.py`、`dispatch_utils.py` | ✅ 按当前项目复用或创建会话，通过 `prompt_async` 派发并记录会话 ID |
@@ -123,29 +123,33 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | ID | 任务 | 负责 | 状态 |
 |---|---|---|---|
-| P-AUDIT-001 | 根据最新代码重新核查 `TECH_DEBT.md` 中仍未完成的项目 | 待分配 | ⏳ 待开始 |
-| P-TEST-001 | 按 `docs/developer/testing.md` 扩充任务状态、IDE Key 迁移和 API 契约测试 | 便宜 Agent / 待分配 | ⏳ 待开始 |
+| P-TEST-001 | 修复 2026-07-24 跑测时发现的 6 个失败 / 错误（`test_mcp_install_project_apk`、`test_ide_running_status`、`test_mcp_server`），并继续按 `docs/developer/testing.md` 扩充 IDE Key 迁移与 API 契约测试 | 便宜 Agent / 待分配 | 🔄 进行中（基线 410 项，6 项待修） |
 
 ### 中优先级
 
 | ID | 任务 | 负责 | 状态 |
 |---|---|---|---|
-| P-ANDROID-001 | 继续拆分巨型 `ChatScreen` / `ChatViewModel` | Trae / 待分配 | ⏳ 待开始 |
-| P-SERVER-001 | 继续清理 `server/` 运行产物、日志、缓存和历史调试文件 | 待分配 | ⏳ 待开始 |
-| P-SERVER-002 | 核查 `merge_daemon.py` 命令注入风险与 `shell=True` 使用 | 待分配 | ⏳ 待开始 |
-| P-SERVER-003 | 分批为 bare `except Exception:` 增加日志或更具体异常处理 | 待分配 | ⏳ 待开始 |
+| P-ANDROID-001 | 继续拆分巨型 `ChatScreen` (63KB) / `ChatViewModel` (119KB) / `UiLocatorService` (87KB) / `HomeScreen` (72KB) | Trae / 待分配 | ⏳ 待开始 |
+| P-SERVER-001 | 清理本地未跟踪的运行产物残留（`server/_fw_run.py`、`_debug.py`、`_debug_truncated.py`、`state/_fw_*.log`、`state/_debug_monitor.log`、`state/_tmp_devices.json`）与 Git 跟踪中的 `minimax_test.py` / `minimax_test_m3.py` | 待分配 | 🔄 部分完成（`.gitignore` 覆盖到位） |
+| P-SERVER-003 | 分批为 bare `except Exception:` 增加日志或更具体异常处理 | 待分配 | 🔄 部分完成（当前 347 处 bare / 253 处带 `as e`，分布在 100+ 文件） |
+| P-SERVER-004 | 删除或重写 `server/rules_template.md`（含旧版桥接协议与私有路径 `C:/Users/mi/bridge/`），清理 `server/EVOLUTION_GUIDE.md` 中的 v0.1 早期协议；同步精简 `CLAUDE.md` 与 `.github/copilot-instructions.md` 中重复的多 IDE 协同规则 | 待分配 | ⏳ 待开始 |
 
 ### 低优先级
 
 | ID | 任务 | 负责 | 状态 |
 |---|---|---|---|
 | P-DOC-002 | 建立历史归档文档或 CHANGELOG，承接旧版 `PROGRESS.md` 的长变更日志 | 待分配 | ⏳ 待开始 |
+| P-DOC-003 | 评估 `/send` 同步阻塞与 `/api/upload` 鉴权 / 文件过期清理（见 `TECH_DEBT.md` P1-002 / P1-003） | 待分配 | ⏳ 待评估 |
 
 ---
 
 ## 4. 当前未解决 Bug
 
-当前没有已确认且未解决的编译阻塞 Bug。
+当前没有已确认且未解决的编译阻塞 Bug。Server 测试基线扩至 410 项后，仍有 6 个失败 / 错误需要跟进修复（不是产品 Bug，是测试代码或辅助 IDE 选择策略问题，详见 `TECH_DEBT.md` 末尾"当前已知的测试失败"）：
+
+- `test_mcp_install_project_apk`：5 项（1 error + 4 failures），与当前 MCP 辅助进程空闲 IDE 选择策略有关
+- `test_ide_running_status`：1 failure，状态聚合判定
+- `test_mcp_server`：1 failure，`prepare_delegation` 推荐的空闲 IDE 不符合新期望
 
 > B3 已于 2026-07-10 通过 Android JVM 测试和 `assembleDebug` 重新验证；旧记录中的 B1 到 B13 均已关闭。
 
@@ -268,6 +272,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | 2026-07-19 | 修复关显示器后派发失败：ensure_screen_unlocked 改为无条件调用 wake_screen；新增 App 关闭显示器功能与 /screen/off 端点 | Trae |
 | 2026-07-19 | 修复方向锁定被关闭：server 安装后用 monkey 启动 App 会注入系统事件触发旋转，改用 cmd package resolve-activity + am start；版本升级到 1.0.4（versionCode 75） | Trae |
 | 2026-07-24 | 浮窗跨屏稳定性：手工调整大小落盘改为占显示器工作区比例（跨屏同比例）、拖动闪退改为 after_idle 延迟重建 UI、`SetWindowPos` 句柄失效用 `IsWindow` 校验、resize 按钮空白修复、状态栏跨屏重建保留、退出 resize 后标题栏拖动保留；Server 测试 89 通过；版本升级到 1.0.10（versionCode 81） | Codex |
+| 2026-07-24 | 重新核查 `TECH_DEBT.md` P0/P1/P2/P3 与 `PROGRESS.md` 进行中任务：关闭 P-AUDIT-001 / P-SERVER-002（merge_daemon.py 已用 `shell=False`），合并 P-SERVER-003 / P-SERVER-004，新增 P-DOC-003；TECH_DEBT 关闭 P0-001 / P0-003 / P1-004 / P2-006 / P2-009，新增 D-010~D-014；Server 测试基线更新到 410 项（仍有 6 个失败/错误，跟进中） | Codex |
 | 2026-07-23 | 项目界面地图接入运行态优先采集：Android 复用 UiAutomator，Windows 使用 UI Automation/原生控件树并回退源码扫描；浮窗组件定位可直接消费运行态边界与标识 | Codex |
 | 2026-07-23 | 浮窗创建任务改为项目级“修改目标池”：组件可长期保留、一键插入底部输入框；智能提示词按钮在未选目标时先从地图推荐候选，选定后再按需优化表达 | Codex |
 ```

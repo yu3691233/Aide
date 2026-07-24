@@ -4,7 +4,7 @@
 >
 > 状态：❌ 未完成 / ⚠️ 待核查 / ✅ 已完成
 >
-> 更新时间：2026-07-10
+> 更新时间：2026-07-24（基于最新代码重新核查 P0 / P1 / P2 / P3；关闭 P0-001 / P0-003 / P1-004 / P2-006 / P2-009；保留仍需跟进的项）
 
 ---
 
@@ -12,9 +12,9 @@
 
 | ID | 状态 | 技术债 | 位置 | 建议动作 |
 |---|---|---|---|---|
-| P0-001 | ⚠️ | MiniMax API Key 是否仍有历史明文残留 | `server/` | 搜索并确认；如有真实 key，轮换并改环境变量 |
-| P0-002 | ⚠️ | JSON 状态文件写入是否已全部走安全读写 | `server/`、`server/state/` | 复查 `json.dump/load` 调用和状态文件写入路径 |
-| P0-003 | ⚠️ | `evolution_daemon.py` / `self_evolution.py` 当前可用性待确认 | `server/` | 用 `py_compile` 和最小导入测试更新状态 |
+| P0-001 | ✅ | MiniMax API Key 仍使用环境变量读取，无明文残留 | `server/` | 已核查：`call_assistant.py` / `config.py` / `free_model_scheduler.py` / `routes/project_routes.py` 均通过 `os.environ.get("MINIMAX_API_KEY")` 读取；仓库内无 `api_key = "..."` 形式的硬编码 |
+| P0-002 | ⚠️ | JSON 状态文件写入是否已全部走安全读写 | `server/`、`server/state/` | `json_utils` 已普及（>180 处调用，覆盖 safe_read_json / safe_write_json / atomic_write_json / append_to_json_list / read_json_or_default）。剩余直接 `json.dump/load` 多用于 HTTP 序列化或 `task_runtime.migrate_from_task_context` 等一次性迁移代码，不再写状态文件 |
+| P0-003 | ✅ | `evolution_daemon.py` / `self_evolution.py` 当前可用性已确认 | `server/` | `python -m py_compile` 全部通过；`evolution_routes.py` 仍通过 `evolution_bp` 注册；`project_scanner.py` 也保留了两者的展示条目 |
 
 ---
 
@@ -22,11 +22,11 @@
 
 | ID | 状态 | 技术债 | 位置 | 建议动作 |
 |---|---|---|---|---|
-| P1-001 | ⚠️ | 本机路径硬编码是否仍有残留 | 全仓库 | 搜索 `C:\\Users\\mi`、`F:\\AideLink` 等私有路径 |
-| P1-002 | ⚠️ | 上传接口鉴权与文件生命周期仍需补齐 | `server/` 上传相关路由 | 已完成扩展名白名单、文件名清理及请求前置限流；继续补鉴权、所有权校验和过期清理 |
-| P1-003 | ❌ | `/send` 等耗时链路可能仍同步阻塞 | Server 消息 / 任务链路 | 评估队列化、异步化或状态轮询 |
-| P1-004 | ⚠️ | `/evolution/submit` 当前定位需确认 | Server evolution 相关路由 | 明确是正式功能、实验功能还是兼容入口 |
-| P1-005 | ⚠️ | 多 IDE 规则文件是否仍重复 | `.github/`、IDE 规则文件 | 保留一个权威源，其它文件只做极短跳转 |
+| P1-001 | ⚠️ | 本机路径硬编码是否仍有残留 | 全仓库 | 已核查：仅 `server/_fw_run.py`（本地未跟踪，含 `F:\aide\server\state\_fw_out.log` 等路径）与 `server/rules_template.md`（含 `C:/Users/mi/bridge/`）仍有私有路径硬编码，建议删除前者并清理或重写后者 |
+| P1-002 | ⚠️ | 上传接口鉴权与文件生命周期仍需补齐 | `server/` 上传相关路由 | 已完成扩展名白名单（`upload_policy.py`）、文件名 `secure_filename` 清理及请求前置限流（50 MB 上限）；继续补鉴权、所有权校验和过期清理 |
+| P1-003 | ❌ | `/send` 等耗时链路可能仍同步阻塞 | Server 消息 / 任务链路 | 评估队列化、异步化或状态轮询；`/send/stream` 已提供流式响应但 `/send` 仍同步 |
+| P1-004 | ✅ | `/evolution/submit` 当前定位已确认 | `server/routes/evolution_routes.py` | 正式功能：直接调用 `model_registry.call_model` 跑大模型对话，绕过 IDE 派发；不是实验也不是兼容入口 |
+| P1-005 | ⚠️ | 多 IDE 规则文件是否仍重复 | `.github/`、`AGENTS.md`、`CLAUDE.md` | `AGENTS.md` 已精简为权威源；`CLAUDE.md`（Claude IDE 规则）与 `.github/copilot-instructions.md` 仍含重复的多 IDE 协同规则，需精简为跳转或移除 |
 | P1-006 | ⚠️ | Windows 开启 UAC 时，远程控制管理员 IDE 仍需要用户在 PC 确认系统提权提示 | `server/windows_privilege.py`、Windows 安装器 | 后续评估安装阶段注册受限的高权限交互代理；禁止把任意命令执行暴露给安卓端 |
 
 ---
@@ -35,15 +35,15 @@
 
 | ID | 状态 | 技术债 | 位置 | 建议动作 |
 |---|---|---|---|---|
-| P2-001 | ⚠️ | JSON 读取逻辑可能仍有重复 | `server/` | 统一到现有安全读写工具 |
-| P2-002 | ⚠️ | `mascot.py` 与 `mascot_tray.py` 可能仍重复 | `server/` | 抽共享逻辑或确认是否还能删除旧入口 |
-| P2-003 | ❌ | `call_co_workers.py` 串行调用多个 AI | `server/call_co_workers.py` | 增加超时、失败降级，必要时并发 |
-| P2-004 | ⚠️ | 子进程调用退出码/错误处理需复查 | `server/` | 捕获 stdout / stderr / returncode |
-| P2-005 | ⚠️ | `shell=True` 使用需复查 | `server/` | 能用参数列表就不用 shell |
-| P2-006 | ⚠️ | watchdog / daemon 重启策略需复查 | `server/` | 加退避、上限、日志 |
-| P2-007 | ⚠️ | Android 大文件仍需拆分 | `AideLink-app/` | 优先拆职责过多的 Screen / ViewModel |
-| P2-008 | ⚠️ | Web 控制台仍有既有初始化错误 | `dashboard.html`、`static/js/config.js` | 核查 `qrCodeInstance` 重复声明及 `loadConfig` 对缺失元素直接赋值 |
-| P2-009 | ⚠️ | 浮窗额度显示策略待定 | `server/routes/floating_window_routes.py`、`server/floating_window_app.py` | 当前仅 codex 有额度功能，浮窗无条件显示 codex 额度。将来新增第二个 IDE 额度功能时再决定浮窗策略：按选中 IDE 显示（与 App 端一致）或多徽章显示所有支持额度功能的 IDE。约定：后端额度接口按 `ide_key` 命名空间走（如 `/api/codex/quota`、`/api/x/quota`），前端按选中 key 查对应接口，不提前抽象额度注册器。 |
+| P2-001 | ⚠️ | JSON 读取逻辑可能仍有重复 | `server/` | 与 P0-002 共用：剩余直接 `json.load/dump` 多为 HTTP 序列化、模型响应解析或一次性迁移代码，已不再写状态文件 |
+| P2-002 | ⚠️ | `mascot.py` 与 `mascot_tray.py` 可能仍重复 | `server/` | 已抽共享基类 `mascot_core.MascotBase`，两者继承关系清晰；现仅剩不同入口（无托盘 vs 系统托盘），属设计差异而非重复代码 |
+| P2-003 | ❌ | `call_co_workers.py` 串行调用多个 AI | `server/call_co_workers.py` | 增加超时、失败降级，必要时并发；当前仍是裸 `ask_assistant` 串行调用 |
+| P2-004 | ⚠️ | 子进程调用退出码/错误处理需复查 | `server/` | 大部分 `subprocess.run/Popen` 已捕获 `stdout/stderr`，但 `bridge_watchdog.py`、`floating_window_app.py` 中部分 `Popen` 仍仅 `DEVNULL`，需结合现有 watchdog 与日志策略复查 |
+| P2-005 | ⚠️ | `shell=True` 使用需复查 | `server/` | 仅 `server/routes/ide_routes.py` 的 OpenCode Web 启动 1 处使用 `shell=True`，命令拼接受 `project_dir` 影响；其余均已使用参数列表 |
+| P2-006 | ✅ | watchdog / daemon 重启策略已具备退避与阈值 | `server/bridge_watchdog.py` | 退避 `delay=5 → max_delay=30`、内存阈值（warn 800 MB / kill 1600 MB）、日志 5 MB 滚动均已实现 |
+| P2-007 | ⚠️ | Android 大文件仍需拆分 | `AideLink-app/` | `ChatScreen.kt` (63KB) / `ChatViewModel.kt` (119KB) / `UiLocatorService.kt` (87KB) / `HomeScreen.kt` (72KB) / `SessionListScreen.kt` (65KB) 仍偏大，优先拆 `ChatScreen/ChatViewModel` |
+| P2-008 | ⚠️ | Web 控制台仍有既有初始化错误 | `dashboard.html`、`static/js/config.js` | `qrCodeInstance` 已抽到独立 `qr-modal.js`，无重复声明；`config.js` 的 `loadConfig` 仍直接对 `cfg-flask-host` 等 DOM 元素赋值，建议统一用 `safeAssign` 或加判空 |
+| P2-009 | ✅ | 浮窗额度显示策略已约定 | `server/floating_window_app.py` | 命名空间已按 `ide_key` 隔离（`/api/codex/quota`），后端按 key 暴露、前端按选中 key 查询；后续新增第二 IDE 额度时按既定约定落地 |
 
 ---
 
@@ -51,10 +51,10 @@
 
 | ID | 状态 | 清理项 | 位置 | 建议动作 |
 |---|---|---|---|---|
-| P3-001 | ⚠️ | 备份脚本、一次性脚本、调试文件 | `server/`、根目录 | 确认无引用后删除或归档 |
-| P3-002 | ⚠️ | 测试图片、截图、日志、PID、APK、缓存 | 全仓库 | 确认 `.gitignore` 覆盖后清理 |
-| P3-003 | ⚠️ | 运行状态 JSON 是否还在代码目录 | `server/` | 尽量迁移到 `server/state/` |
-| P3-004 | ⚠️ | 历史文档过时引用 | `docs/`、`server/*.md` | 删除已不存在模块说明，标注历史文档时效 |
+| P3-001 | ⚠️ | 备份脚本、一次性脚本、调试文件 | `server/`、根目录 | `server/_fw_run.py`、`server/_debug.py`、`server/_debug_truncated.py`（均为本地未跟踪）建议从工作区删除；`server/minimax_test.py` / `minimax_test_m3.py` 仍在 Git 跟踪，建议评估是否还需要保留 |
+| P3-002 | ✅ | 测试图片、截图、日志、PID、APK、缓存 | 全仓库 | `.gitignore` 已覆盖 `*.log` / `*.pid` / `server/state/*.json` / `*.jpg` / `*.png` / `*.apk` / `build/` 等，新生成的运行产物不会入库 |
+| P3-003 | ⚠️ | 运行状态 JSON 是否还在代码目录 | `server/` | 状态文件已统一在 `server/state/` 下；个别历史调试文件（`state/_fw_*.log`、`state/_debug_monitor.log`、`state/_tmp_devices.json`）为本地未跟踪残留，可在适当时机清理 |
+| P3-004 | ⚠️ | 历史文档过时引用 | `docs/`、`server/*.md` | `server/DEVELOPMENT.md`、`server/FUSION_DESIGN.md`、`server/ANDROID_NATIVE_PLAN.md` 已标注"历史方案已过时"；`server/EVOLUTION_GUIDE.md` 仍含 v0.1 早期协议；`server/rules_template.md` 仍含旧版桥接协议与私有路径，建议删除或重写 |
 
 ---
 
@@ -68,17 +68,30 @@
 | D-004 | ✅ | `AGENTS.md` 已精简 | 只保留项目特有 AI 规则 |
 | D-005 | ✅ | `PROGRESS.md` 已精简 | 当前状态与历史日志分离 |
 | D-006 | ✅ | 上传请求前置限流 | 超限请求在 Flask 解析请求体时返回 JSON 413，落盘后仍保留精确文件大小复核 |
-| D-007 | ✅ | 分层测试基线 | `scripts/test.ps1` 提供 fast / standard / full，当前含 65 个 Server 和 16 个 Android JVM 测试 |
+| D-007 | ✅ | 分层测试基线 | `scripts/test.ps1` 提供 fast / standard / full，Server 单测已扩至 410 项（Android 仍为 7 个 Kotlin 单元测试） |
 | D-008 | ✅ | IDE 窗口绑定与自愈 | 用户绑定优先于内置标题规则，按进程、可执行文件、窗口类和标题评分匹配；Web 可保存、测试和重置 |
 | D-009 | ✅ | 日志 bug 自动扫描误报收敛 | `task_routes_scanner.py`：阈值改为同签名累计 5 次、改增量扫描（记录字节偏移）、扩展假阳性名单（site-packages / _core / 警告级）、用级别头正则防 UserWarning 误中；`task_routes.py` 增加 `/api/admin/scan_bugs` 独立端点，去除 `/api/tasks` 隐式扫描；删除 `_legacy_scan_logs_for_errors_and_create_tasks` 死代码 |
+| D-010 | ✅ | MiniMax API Key 全部走环境变量 | `call_assistant.py` / `config.py` / `free_model_scheduler.py` / `routes/project_routes.py` 均通过 `os.environ.get("MINIMAX_API_KEY")` 读取，仓库内无明文 |
+| D-011 | ✅ | `evolution_daemon.py` / `self_evolution.py` 可用性 | `python -m py_compile` 验证通过；路由注册和项目扫描器仍引用 |
+| D-012 | ✅ | `/evolution/submit` 正式功能定位 | 直接调用 `model_registry.call_model` 跑大模型对话，绕过 IDE 派发 |
+| D-013 | ✅ | watchdog / daemon 退避与内存阈值 | `bridge_watchdog.py` 退避 `delay=5 → max_delay=30`、内存阈值（warn 800 MB / kill 1600 MB）、日志 5 MB 滚动 |
+| D-014 | ✅ | 浮窗额度命名空间约定 | 按 `ide_key` 隔离（`/api/codex/quota` 等），前端按选中 key 查询，不提前抽象额度注册器 |
 
 ---
 
 ## 建议核查命令
 
 ```powershell
-rg -n "MINIMAX|API_KEY|C:\\Users\\mi|F:\\AideLink|secure_filename|shell=True|json\.dump|json\.load" server AideLink-app
+rg -n "MINIMAX|API_KEY|C:\\Users\\mi|F:\\AideLink|F:\\aide|secure_filename|shell=True|json\.dump|json\.load" server AideLink-app
 .\scripts\test.ps1 -Tier fast
 .\scripts\test.ps1 -Tier standard
 .\scripts\test.ps1 -Tier full
 ```
+
+### 当前已知的测试失败（2026-07-24 重新核查时）
+
+- `test_mcp_install_project_apk.AdbInstallProjectApkTests`：5 项（其中 1 error + 4 failures）—— 与当前 MCP 辅助进程空闲 IDE 选择策略有关
+- `test_ide_running_status.IdeRunningStatusTests.test_active_status_combines_presence_and_runtime_busy`：1 failure
+- `test_mcp_server.McpServerTests.test_prepare_delegation_is_read_only_and_recommends_open_idle_worker`：1 failure
+
+合计 410 个测试，5 failures / 1 error / 1 skipped；建议跟进修复后再合入主线。
