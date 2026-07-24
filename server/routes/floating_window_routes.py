@@ -7,7 +7,7 @@ from datetime import datetime
 import psutil
 from flask import Blueprint, jsonify, request
 
-from config import load_settings, normalize_project_path, project_path_key
+from config import load_settings, normalize_project_path, project_path_key, is_ide_enabled
 from paths import BRIDGE_DIR as BASE_DIR
 from project_capabilities import enrich_project, inspect_project_capabilities
 from routes.task_routes import map_task_for_client
@@ -71,6 +71,7 @@ def _ide_statuses():
 
     all_ides = ide_scanner.get_all_ides()
     running_statuses = get_ide_running_statuses(all_ides)
+    settings = load_settings()
     result = []
     for ide_info in all_ides:
         key = ide_info.get("key", "")
@@ -111,6 +112,8 @@ def _ide_statuses():
             "lease_expires_at": runtime_status.get("lease_expires_at"),
             "error": runtime_status.get("error"),
             "is_primary": bool(ide_info.get("is_primary", False)),
+            "accept_test_tasks": bool(ide_info.get("accept_test_tasks", False)),
+            "enabled": is_ide_enabled(settings, key),
         })
     return result
 

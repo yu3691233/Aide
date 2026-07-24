@@ -156,6 +156,11 @@ def api_launch_ide():
     if not ide_path:
         return jsonify({"success": False, "message": f"未找到 {key} 的安装路径"})
 
+    import os as _os
+    if not _os.path.isfile(ide_path):
+        return jsonify({"success": False, "message": f"{key} 的安装路径不存在: {ide_path}"}), 400
+
+
     import subprocess as _sp
     try:
         from paths import get_project_root

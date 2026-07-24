@@ -40,40 +40,52 @@ class IconFactory:
     def __init__(self, master):
         self.master = master
         self._cache = {}
+        # UI 缩放系数（系统 DPI / 96），由调用方在创建 root 后设置。
+        # 默认 1.0 保持向后兼容；DPI 感知后会被设为真实缩放比，
+        # 让所有 get/ide/ide_badge 调用方传入的逻辑像素尺寸自动按比例放大。
+        self.scale = 1.0
+
+    def _scaled_size(self, size):
+        if self.scale == 1.0:
+            return max(1, int(size))
+        return max(1, int(round(size * self.scale)))
 
     def get(self, name, size=18, color="#263246"):
-        key = ("common", name, size, color)
+        scaled = self._scaled_size(size)
+        key = ("common", name, scaled, color)
         if key not in self._cache:
-            image = self._load_common(name, size, color)
+            image = self._load_common(name, scaled, color)
             self._cache[key] = ImageTk.PhotoImage(image, master=self.master)
         return self._cache[key]
 
     def ide(self, ide_key, executable_path, size=18):
-        key = ("ide", ide_key, executable_path, size)
+        scaled = self._scaled_size(size)
+        key = ("ide", ide_key, executable_path, scaled)
         if key not in self._cache:
-            image = self._load_ide_image(ide_key, executable_path, size)
+            image = self._load_ide_image(ide_key, executable_path, scaled)
             self._cache[key] = ImageTk.PhotoImage(image, master=self.master)
         return self._cache[key]
 
     def ide_badge(self, ide_key, executable_path, selected=False, size=30):
-        key = ("ide_badge", ide_key, executable_path, selected, size)
+        scaled = self._scaled_size(size)
+        key = ("ide_badge", ide_key, executable_path, selected, scaled)
         if key not in self._cache:
             scale = 4
-            ring = Image.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
+            ring = Image.new("RGBA", (scaled * scale, scaled * scale), (0, 0, 0, 0))
             draw = ImageDraw.Draw(ring)
             inset = 2 * scale
             draw.ellipse(
-                (inset, inset, size * scale - inset - 1, size * scale - inset - 1),
+                (inset, inset, scaled * scale - inset - 1, scaled * scale - inset - 1),
                 fill="#ffffff",
                 outline="#0867f2" if selected else "#d8dee8",
                 width=2 * scale,
             )
-            badge = ring.resize((size, size), Image.Resampling.LANCZOS)
-            icon_size = max(20, int(size * 0.68))
+            badge = ring.resize((scaled, scaled), Image.Resampling.LANCZOS)
+            icon_size = max(20, int(scaled * 0.68))
             icon = self._load_ide_image(ide_key, executable_path, icon_size)
             badge.alpha_composite(
                 icon,
-                ((size - icon.width) // 2, (size - icon.height) // 2),
+                ((scaled - icon.width) // 2, (scaled - icon.height) // 2),
             )
             self._cache[key] = ImageTk.PhotoImage(badge, master=self.master)
         return self._cache[key]

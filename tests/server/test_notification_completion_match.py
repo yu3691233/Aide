@@ -7,6 +7,8 @@
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 SERVER_DIR = Path(__file__).resolve().parents[2] / "server"
 sys.path.insert(0, str(SERVER_DIR))
@@ -125,5 +127,38 @@ class TestWatcherIntegration(unittest.TestCase):
         self.assertEqual(len(keys), 3)
 
 
+
+class TestForegroundOnCompletion(unittest.TestCase):
+    def _run_foreground(self, minimized):
+        user32 = MagicMock()
+        user32.GetForegroundWindow.return_value = 456
+        user32.GetWindowThreadProcessId.return_value = 22
+        user32.IsIconic.return_value = minimized
+        kernel32 = MagicMock()
+        kernel32.GetCurrentThreadId.return_value = 11
+        window = SimpleNamespace(_hWnd=123)
+        fake_ctypes = SimpleNamespace(
+            windll=SimpleNamespace(user32=user32, kernel32=kernel32),
+        )
+        fake_window_binding = SimpleNamespace(
+            find_bound_window=lambda ide_key: window,
+        )
+
+        with patch.object(nw.os, "name", "nt"), patch.dict(
+            sys.modules,
+            {"ctypes": fake_ctypes, "window_binding": fake_window_binding},
+        ):
+            nw._bring_ide_to_foreground("trae")
+        return user32
+
+    def test_preserves_maximized_window_size(self):
+        user32 = self._run_foreground(minimized=False)
+
+        user32.ShowWindow.assert_not_called()
+
+    def test_restores_minimized_window(self):
+        user32 = self._run_foreground(minimized=True)
+
+        user32.ShowWindow.assert_called_once_with(123, 9)
 if __name__ == "__main__":
     unittest.main()

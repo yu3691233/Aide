@@ -25,7 +25,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 ### 当前版本：0.9.17（Windows 产品化发布候选）
 
-- **版本号**：`version.json` = 1.0.8；Android `versionCode` = 79，`versionName` = "1.0.8"
+- **版本号**：`version.json` = 1.0.9；Android `versionCode` = 80，`versionName` = "1.0.9"
 - **Windows 安装方式**：Release 安装包优先；内置 Python 运行时、依赖锁定、安装/卸载自检和单一托盘互斥已纳入发布流程。
 - **基线 tag**：`v0.8.0-productization-baseline`
 - **用途**：产品化工作（见 `docs/productization/productization-plan.md`）的回滚锚点。任何阶段把功能改坏时，`git checkout v0.8.0-productization-baseline` 可精确回到此基线。

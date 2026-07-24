@@ -255,6 +255,7 @@ def _bring_ide_to_foreground(ide_key):
 
     用于浮窗派发的任务：完成时用户在电脑前（浮窗前台），把刚完成的 IDE 拉到前台方便看结果。
     远程派发（安卓/Web/MCP）用户不在电脑前，调用方应已跳过。
+    仅恢复最小化窗口，避免 SW_RESTORE 将最大化窗口恢复为普通尺寸。
     """
     if os.name != "nt" or not ide_key:
         return
@@ -278,7 +279,8 @@ def _bring_ide_to_foreground(ide_key):
         if fg_tid and fg_tid != cur_tid:
             attached = user32.AttachThreadInput(cur_tid, fg_tid, True)
         try:
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
             user32.SetForegroundWindow(hwnd)
             user32.BringWindowToTop(hwnd)
         finally:

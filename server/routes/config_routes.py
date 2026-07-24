@@ -9,6 +9,9 @@ from config import (
     project_path_key,
     save_settings as _save_settings,
     SETTINGS_SCHEMA,
+    is_ide_enabled,
+    apply_ide_allow_change,
+    desktop_ide_allowlist,
 )
 from android_project import inspect_android_project
 from project_capabilities import enrich_project, inspect_project_capabilities
@@ -128,6 +131,19 @@ def _with_executable_icon_urls(ides):
     ]
 
 
+def _with_enabled_flags(ides):
+    """按 settings.desktop_ide_list 为每个 ide 注入 enabled 字段。
+
+    白名单为空（未初始化）→ 全部 True；
+    白名单非空 → 仅 True if ide.key in allow。
+    """
+    settings = _load_settings()
+    return [
+        {**ide, "enabled": is_ide_enabled(settings, ide.get("key", ""))}
+        for ide in ides
+    ]
+
+
 @config_bp.route('/api/desktop-ides', methods=['GET'])
 def get_desktop_ides():
     import ide_scanner
@@ -141,7 +157,43 @@ def get_desktop_ides():
     scanned_cache_exists = os.path.exists(str(ide_scanner.SCANNED_IDES_FILE))
     if not has_desktop_ide and not scanned_cache_exists:
         ides = ide_scanner.scan_installed_ides()
-    return jsonify({"ides": _with_executable_icon_urls(enrich_ides(ides))})
+    enriched = enrich_ides(ides)
+    return jsonify({
+        "ides": _with_enabled_flags(_with_executable_icon_urls(enriched)),
+        "allowlist_initialized": desktop_ide_allowlist(_load_settings()) is not None,
+    })
+
+
+@config_bp.route('/api/desktop-ides/<key>/enabled', methods=['PATCH'])
+def set_desktop_ide_enabled(key):
+    """切换某个桌面 IDE 的"启用"标记。
+
+    仅写 settings.desktop_ide_list；不改动本地 IDE 扫描 / 手动条目。
+    """
+    import ide_scanner
+
+    key = (key or "").strip()
+    if not key:
+        return jsonify({"ok": False, "message": "缺少 key"}), 400
+
+    data = request.get_json(silent=True) or {}
+    if "enabled" not in data:
+        return jsonify({"ok": False, "message": "缺少 enabled 字段"}), 400
+    enabled = bool(data.get("enabled"))
+
+    all_known = [item.get("key", "") for item in ide_scanner.get_all_ides() if item.get("key")]
+    current = _load_settings()
+    new_allow = apply_ide_allow_change(current, all_known, key, enabled)
+    current["desktop_ide_list"] = new_allow
+    if not _save_settings(current):
+        return jsonify({"ok": False, "message": "保存失败"}), 500
+    return jsonify({
+        "ok": True,
+        "key": key,
+        "enabled": enabled,
+        "allowlist_initialized": new_allow is not None,
+        "allowlist": new_allow,
+    })
 
 @config_bp.route('/api/scan-ides', methods=['POST'])
 def scan_ides():

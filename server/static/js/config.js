@@ -367,7 +367,7 @@ function renderIdesTable(ides) {
 
   if (!ides || ides.length === 0) {
 
-    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:20px;color:var(--text-muted)">未检测到任何桌面 IDE，请点击自动扫描或手动添加。</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:20px;color:var(--text-muted)">未检测到任何桌面 IDE，请点击自动扫描或手动添加。</td></tr>';
 
     return;
 
@@ -400,6 +400,12 @@ function renderIdesTable(ides) {
       <td>${ide.version || '—'}</td>
 
       <td>${sourceLabel}</td>
+
+      <td style="text-align:center;">
+
+        <input type="checkbox" id="enabled-${ide.key}" ${ide.enabled === false ? '' : 'checked'} onchange="toggleIdeEnabled('${ide.key}', this.checked)" title="勾选后才会出现在任务派发按钮与浮窗加号里（与安卓端 desktopIdeList 同步）" style="width:16px;height:16px;cursor:pointer;accent-color:var(--accent-green);" />
+
+      </td>
 
       <td style="text-align:center;">
 
@@ -448,6 +454,54 @@ function renderIdesTable(ides) {
   // 异步加载运行状态
 
   loadIdeRunningStatus();
+
+}
+
+async function toggleIdeEnabled(ideKey, enabled) {
+
+  showToast('正在更新 IDE 启用状态...', 'info');
+
+  try {
+
+    const res = await apiCall('/api/desktop-ides/' + encodeURIComponent(ideKey) + '/enabled', 'PATCH', { enabled });
+
+    if (res && res.ok) {
+
+      // 同步更新本地 IDE_LIST，避免再走一次 /api/desktop-ides。
+
+      if (typeof IDE_LIST !== 'undefined' && Array.isArray(IDE_LIST)) {
+
+        const found = IDE_LIST.find(item => item.key === ideKey);
+
+        if (found) found.enabled = !!enabled;
+
+      }
+
+      // 同步刷新派发按钮 / IDE 状态，使勾选变更即刻反映。
+
+      if (typeof renderIdeButtons === 'function') renderIdeButtons();
+
+      showToast((enabled ? '已启用：' : '已禁用：') + ideKey, 'success');
+
+    } else {
+
+      showToast('更新失败: ' + (res ? res.message : '未知错误'), 'error');
+
+      const cb = document.getElementById('enabled-' + ideKey);
+
+      if (cb) cb.checked = !enabled;
+
+    }
+
+  } catch (e) {
+
+    showToast('更新失败: ' + e.message, 'error');
+
+    const cb = document.getElementById('enabled-' + ideKey);
+
+    if (cb) cb.checked = !enabled;
+
+  }
 
 }
 
@@ -636,7 +690,7 @@ async function _openIdeWindowBindingDialog(ideKey, ideName, autoCalibrateAfter) 
   }) : -1;
   const overlay = document.createElement('div');
   overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.78);z-index:10000;display:flex;align-items:center;justify-content:center;padding:20px;';
-  // 标记：绑定保存后是否自动进入校准（仅自定义添加 IDE 时为 true）
+  // 标记：绑定保存后是否自动进入校准（用户手动绑定时可选）
   overlay.dataset.autoCalibrate = autoCalibrateAfter ? '1' : '';
 
   const recommendedHwnd = recommendation ? String(recommendation.hwnd) : '';
@@ -779,42 +833,16 @@ async function startCalibration(ideKey) {
     showToast(prepared ? prepared.message : 'IDE 最大化失败', 'error');
     return;
   }
-  showCalibrationReadyDialog(ideKey);
-
-}
-
-function showCalibrationReadyDialog(ideKey) {
-  const overlay = document.createElement('div');
-  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.72);z-index:10000;display:flex;align-items:center;justify-content:center;';
-  const dialog = document.createElement('div');
-  dialog.style.cssText = 'background:var(--panel);border:1px solid var(--border-color);border-radius:12px;padding:22px;max-width:460px;';
-  dialog.innerHTML =
-    '<h3 style="margin:0 0 10px;">校准 ' + escapeHtml(ideKey.toUpperCase()) + '</h3>' +
-    '<div style="font-size:13px;line-height:1.7;color:var(--text-muted);">IDE 已启动。请确认目标窗口已显示并准备好，点击“已启动，开始校准”后系统会最大化窗口并截图。</div>' +
-    '<div style="display:flex;justify-content:flex-end;gap:8px;margin-top:18px;">' +
-      '<button class="btn btn-sm btn-outline" id="calib-ready-cancel">取消</button>' +
-      '<button class="btn btn-sm btn-primary" id="calib-ready-confirm">已启动，开始校准</button>' +
-    '</div>';
-  overlay.appendChild(dialog);
-  document.body.appendChild(overlay);
-  dialog.querySelector('#calib-ready-cancel').onclick = () => overlay.remove();
-  dialog.querySelector('#calib-ready-confirm').onclick = async () => {
-    const button = dialog.querySelector('#calib-ready-confirm');
-    button.disabled = true;
-    button.textContent = '正在最大化并截图...';
-    const res = await apiCall('/api/calibrate', 'POST', { key: ideKey });
-    overlay.remove();
-    if (!res || !res.success) {
-      showToast(res ? res.message : '校准失败', 'error');
-      return;
-    }
-    showCalibrationDialog(ideKey, res);
-  };
+  showToast('正在最大化并校准...', 'info');
+  const res = await apiCall('/api/calibrate', 'POST', { key: ideKey });
+  if (!res || !res.success) {
+    showToast(res ? res.message : '校准失败', 'error');
+    return;
+  }
+  showCalibrationDialog(ideKey, res);
 }
 
 function showCalibrationDialog(ideKey, data) {
-
-  const imgW = data.width, imgH = data.height;
 
   const monitor = data.monitor || {};
 
@@ -1434,8 +1462,8 @@ function showAddIdeDialog() {
         showToast('IDE 保存成功！请确保该 IDE 已打开，即将进入窗口绑定...', 'success');
         await loadIdes();
         close();
-        // 自动串联：自定义添加后依次进入 绑定窗口 → 校准
-        openIdeWindowBinding(key, name, true);
+        // 自定义添加后进入绑定窗口，但不自动进入校准（用户可手动触发）
+        openIdeWindowBinding(key, name, false);
       } else {
         showToast('保存失败: ' + (res ? res.message : '未知错误'), 'error');
         confirmBtn.disabled = false;
@@ -2047,11 +2075,13 @@ function renderIdeButtons(ideStatusList = []) {
 
   }
 
+  // 只显示已启用的 IDE（与安卓端 desktopIdeList 同步）。
+  // enabled 字段由 /api/desktop-ides 提供，存放在 IDE_LIST。
+  // 若 IDE_LIST 还没加载完就调用本函数，enabled 为 undefined 视为启用（向后兼容）。
 
+  const desktopIdes = IDE_LIST.filter(ide => ide.type === 'desktop' && ide.enabled !== false);
 
-  const desktopIdes = IDE_LIST.filter(ide => ide.type === 'desktop');
-
-  const webIdes = IDE_LIST.filter(ide => ide.type === 'web');
+  const webIdes = IDE_LIST.filter(ide => ide.type === 'web' && ide.enabled !== false);
 
 
 
@@ -2111,9 +2141,13 @@ function renderIdeButtons(ideStatusList = []) {
 
 
 
-    return `<button class="btn btn-sm" 
+    const ideIconHtml = ide.icon_url
+      ? `<img src="${escapeHtml(ide.icon_url)}" alt="" style="width:14px;height:14px;object-fit:contain;border-radius:3px;vertical-align:-3px;" onerror="this.outerHTML='${escapeHtml(ide.icon || '⚡')}'" />`
+      : escapeHtml(ide.icon || '⚡');
 
-      onclick="quickDispatch('${ide.key}')" 
+    return `<button class="btn btn-sm"
+
+      onclick="quickDispatch('${ide.key}')"
 
       ondblclick="toggleIde('${ide.key}', event)"
 
@@ -2121,7 +2155,7 @@ function renderIdeButtons(ideStatusList = []) {
 
       title="${tooltip}">
 
-      ${statusDot} ${ide.icon} ${ide.name}
+      ${statusDot} ${ideIconHtml} ${escapeHtml(ide.name)}
 
     </button>`;
 

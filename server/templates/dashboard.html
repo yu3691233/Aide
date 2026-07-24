@@ -37,17 +37,27 @@
 
       </div>
 
+      <div id="topbar-project-switcher" class="topbar-project-switcher" style="position:relative;margin-left:16px;">
+        <button id="topbar-project-button" type="button" class="btn btn-sm" style="background:var(--bg-tertiary);border:1px solid var(--border-color);color:var(--text-secondary);font-size:12px;padding:4px 10px;display:inline-flex;align-items:center;gap:6px;max-width:220px;" title="点击切换当前项目">
+          <span>📁</span>
+          <span id="topbar-project-name" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:160px;">加载中…</span>
+          <span style="font-size:10px;opacity:.7;">▾</span>
+        </button>
+        <div id="topbar-project-menu" style="display:none;position:absolute;top:calc(100% + 4px);left:0;min-width:240px;max-width:320px;background:var(--panel);border:1px solid var(--border-color);border-radius:8px;box-shadow:0 6px 18px rgba(0,0,0,.35);padding:6px;z-index:200;max-height:320px;overflow-y:auto;">
+        </div>
+      </div>
+
     </div>
 
     <nav class="topbar-nav">
 
-      <div class="nav-item active" onclick="switchPage('dashboard')">
+      <div class="nav-item" onclick="switchPage('dashboard')">
 
         <span class="nav-icon">📊</span><span>仪表盘</span>
 
       </div>
 
-      <div class="nav-item" onclick="switchPage('tasks')">
+      <div class="nav-item active" onclick="switchPage('tasks')">
 
         <span class="nav-icon">📋</span><span>任务管理</span>
 
@@ -100,7 +110,7 @@
 
       <!-- Dashboard Page -->
 
-      <div class="page active" id="page-dashboard">
+      <div class="page" id="page-dashboard">
 
 
         <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
@@ -730,6 +740,8 @@
 
                     <th>来源 (Source)</th>
 
+                    <th style="text-align:center;" title="勾选后才会出现在任务派发按钮与浮窗加号里（与安卓端 desktopIdeList 同步）">启用</th>
+
                     <th style="text-align:center;">测试任务</th>
 
                     <th style="text-align:center;" title="多个 IDE 同时运行时优先进入；全局最多一个">主 IDE</th>
@@ -742,7 +754,7 @@
 
                 <tbody id="ides-table">
 
-                  <tr><td colspan="7" style="text-align:center;padding:20px;color:var(--text-muted)">正在加载 IDE 列表...</td></tr>
+                  <tr><td colspan="9" style="text-align:center;padding:20px;color:var(--text-muted)">正在加载 IDE 列表...</td></tr>
 
                 </tbody>
 
@@ -830,36 +842,9 @@
 
       <!-- Tasks Page -->
 
-      <div class="page" id="page-tasks">
+      <div class="page active" id="page-tasks">
 
-        <div class="card" id="project-workspace-card">
 
-          <div class="card-title" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
-            <span>📁 当前项目工作台</span>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="btn btn-sm btn-outline" onclick="document.getElementById('project-library-details').open = true; document.getElementById('project-path-manual-dash').focus()">➕ 添加项目</button>
-              <button class="btn btn-sm btn-outline" onclick="loadProjectListDash()">🔄 刷新项目</button>
-              <button class="btn btn-sm btn-primary" onclick="scanProjectMap(false)">🗺️ 扫描当前项目</button>
-            </div>
-          </div>
-
-          <div id="current-project-summary" style="margin-top:14px;padding:14px 16px;border:1px solid var(--border-color);border-radius:8px;background:var(--bg-primary);">
-            <div style="color:var(--text-muted);font-size:13px;">正在读取当前项目...</div>
-          </div>
-
-          <details id="project-library-details" style="margin-top:12px;">
-            <summary style="cursor:pointer;color:var(--text-secondary);font-size:13px;user-select:none;">管理项目库（切换、添加或移除项目）</summary>
-            <div style="margin-top:12px;">
-              <div id="project-list-dashboard" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:8px;margin-bottom:10px;"></div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                <input id="project-path-manual-dash" class="table-input" type="text" placeholder="输入项目完整路径，或使用文件夹选择器" style="flex:1;min-width:280px;padding:6px 10px">
-                <button type="button" class="btn btn-sm btn-primary" onclick="browseAndAddProjectDash()">📁 添加项目</button>
-              </div>
-              <div style="font-size:12px;color:var(--text-muted);margin-top:8px;">切换项目后，任务列表和项目地图会自动刷新；移除项目不会删除磁盘文件。</div>
-            </div>
-          </details>
-
-        </div>
 
         <div class="card">
 
@@ -1038,12 +1023,16 @@
 
         <div class="card" style="margin-top:16px;">
 
-          <div class="card-title" style="display:flex;align-items:center;justify-content:space-between">
+          <div class="card-title" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
 
-            <span>🗺️ 项目模块与组件地图</span>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <span>🗺️ 项目模块与组件地图</span>
+              <span id="project-map-current-name" style="font-size:12px;color:var(--text-muted);font-weight:500;display:none;"></span>
+            </div>
 
             <div class="btn-group">
 
+              <button class="btn btn-sm btn-outline" id="btn-add-project-from-map" onclick="openAddProjectFromMap()" title="添加新项目到项目库">➕ 添加项目</button>
               <button class="btn btn-sm btn-outline" id="btn-batch-prompt" onclick="openBatchPromptBuilder()" style="display:none; background:rgba(88,166,255,0.12); color:var(--accent-blue); border:1px solid rgba(88,166,255,0.2);">✍️ 生成选中组件提示词 (<span id="selected-nodes-count">0</span>)</button>
 
               <button class="btn btn-sm btn-primary" onclick="scanProjectMap(false)">🔄 重新扫描项目</button>
@@ -1119,42 +1108,105 @@
 <script src="/static/js/qr-modal.js"></script>
 
 <script>
-// 项目列表管理 (dashboard)
+// 项目列表管理：
+// - 顶部标题栏：项目名 + 下拉切换器（仅做切换，添加/移除去项目地图）
+// - 项目地图：标题旁显示当前项目名、提供"添加项目"按钮
+let __topbarProjects = [];
+let __topbarCurrent = '';
+let __topbarMenuOpen = false;
+
 async function loadProjectListDash() {
   try {
     const r = await fetch('/api/projects');
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
-    renderProjectListDash(data.projects || [], data.current_project || '');
+    __topbarProjects = Array.isArray(data.projects) ? data.projects : [];
+    __topbarCurrent = data.current_project || '';
+    renderTopbarProjectSwitcher();
+    renderProjectMapHeader();
   } catch (e) { console.error('loadProjectListDash:', e); }
 }
-function renderProjectListDash(projects, current) {
-  const el = document.getElementById('project-list-dashboard');
-  const summary = document.getElementById('current-project-summary');
-  if (!el) return;
-  const currentKey = String(current || '').toLowerCase().replace(/\//g, '\\');
-  const currentProject = projects.find(p => String(p.path || '').toLowerCase().replace(/\//g, '\\') === currentKey);
-  if (summary) {
-    summary.innerHTML = currentProject
-      ? '<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">'
-        + '<div><div style="display:flex;align-items:center;gap:8px;"><strong style="font-size:16px;">'+escapeHtml(currentProject.name || '未命名项目')+'</strong><span style="padding:2px 7px;border-radius:10px;background:rgba(63,185,80,.14);color:var(--accent-green);font-size:11px;">当前项目</span></div>'
-        + '<div style="margin-top:5px;color:var(--text-muted);font:12px monospace;word-break:break-all;">'+escapeHtml(currentProject.path || '')+'</div></div>'
-        + '<div style="display:flex;gap:6px;"><button class="btn btn-sm btn-outline" onclick="document.getElementById(\'project-library-details\').open=true">切换项目</button><button class="btn btn-sm btn-outline" onclick="document.getElementById(\'project-map-tree\').scrollIntoView({behavior:\'smooth\',block:\'start\'})">查看地图</button></div></div>'
-      : '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;"><div><strong>尚未选择项目</strong><div style="color:var(--text-muted);font-size:12px;margin-top:4px;">添加或选择项目后，任务和项目地图会按当前项目组织。</div></div><button class="btn btn-sm btn-primary" onclick="document.getElementById(\'project-library-details\').open=true;document.getElementById(\'project-path-manual-dash\').focus()">添加项目</button></div>';
-  }
-  if (!projects.length) { el.innerHTML = '<p style="color:var(--text-muted);margin:0;font-size:13px">项目库为空</p>'; return; }
-  el.innerHTML = projects.map((p, i) => {
-    const cur = String(p.path || '').toLowerCase().replace(/\//g, '\\') === currentKey;
-    const encodedPath = encodeURIComponent(p.path || '');
-    return '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;background:'+(cur?'rgba(63,185,80,.08)':'var(--bg-primary)')+';border:1px solid '+(cur?'rgba(63,185,80,.5)':'var(--border-color)')+';border-radius:8px;font-size:13px">'
-      +'<div style="min-width:0;"><b>'+escapeHtml(p.name||'?')+'</b> '+(cur?'<span style="color:var(--accent-green);font-size:11px;">当前</span>':'')+'<br><span style="color:var(--text-muted);font-size:11px;word-break:break-all;">'+escapeHtml(p.path || '')+'</span></div>'
-      +'<div style="display:flex;gap:4px">'
-      +(cur?'':'<button class="btn btn-sm btn-primary" onclick="selectProjectDash(decodeURIComponent(\''+encodedPath+'\'))" style="font-size:11px;padding:3px 8px">切换</button>')
-      +'<button class="btn btn-sm btn-outline" onclick="deleteProjectDash('+i+')" style="font-size:11px;padding:3px 8px;color:var(--accent-red)">移除</button>'
-      +'</div></div>';
-  }).join('');
+
+function _normalizeProjectKey(value) {
+  return String(value || '').toLowerCase().replace(/\//g, '\\');
 }
-async function selectProjectDash(path) {
+
+function _findCurrentProject(projects, current) {
+  const currentKey = _normalizeProjectKey(current);
+  if (!currentKey) return null;
+  return projects.find(p => _normalizeProjectKey(p.path) === currentKey) || null;
+}
+
+function renderTopbarProjectSwitcher() {
+  const nameEl = document.getElementById('topbar-project-name');
+  const menuEl = document.getElementById('topbar-project-menu');
+  if (!nameEl || !menuEl) return;
+  const current = _findCurrentProject(__topbarProjects, __topbarCurrent);
+  nameEl.textContent = current ? (current.name || current.path) : '尚未选择项目';
+  nameEl.style.color = current ? 'var(--text-primary)' : 'var(--accent-yellow)';
+  nameEl.title = current ? (current.path || '') : '点击添加或选择项目';
+
+  if (!__topbarProjects.length) {
+    menuEl.innerHTML = '<div style="padding:10px 12px;color:var(--text-muted);font-size:12px;">项目库为空，请到项目地图添加。</div>'
+      + '<button class="btn btn-sm btn-primary" style="width:100%;margin-top:4px;" onclick="openAddProjectFromMap()">➕ 添加项目</button>';
+    return;
+  }
+  const currentKey = _normalizeProjectKey(__topbarCurrent);
+  const items = __topbarProjects.map(p => {
+    const isCur = _normalizeProjectKey(p.path) === currentKey;
+    const encoded = encodeURIComponent(p.path || '');
+    return '<button onclick="selectProjectDash(decodeURIComponent(\''+encoded+'\'), closeTopbarProjectMenu)" '
+      + 'style="display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;padding:8px 10px;border:1px solid '
+      + (isCur ? 'rgba(63,185,80,.4)' : 'var(--border-color)') + ';border-radius:6px;background:'
+      + (isCur ? 'rgba(63,185,80,.10)' : 'var(--bg-primary)') + ';color:var(--text-primary);text-align:left;cursor:pointer;font:inherit;margin-bottom:4px;">'
+      + '<span style="font-weight:600;font-size:13px;">' + escapeHtml(p.name || '未命名项目')
+      + (isCur ? ' <span style="color:var(--accent-green);font-size:11px;">当前</span>' : '') + '</span>'
+      + '<span style="color:var(--text-muted);font-size:11px;word-break:break-all;">' + escapeHtml(p.path || '') + '</span>'
+      + '</button>';
+  }).join('');
+  menuEl.innerHTML = items
+    + '<button class="btn btn-sm" style="width:100%;margin-top:6px;" onclick="openAddProjectFromMap(); closeTopbarProjectMenu();">➕ 添加项目</button>';
+}
+
+function renderProjectMapHeader() {
+  const label = document.getElementById('project-map-current-name');
+  if (!label) return;
+  const current = _findCurrentProject(__topbarProjects, __topbarCurrent);
+  if (current) {
+    label.style.display = 'inline';
+    label.textContent = '· 当前：' + (current.name || current.path);
+    label.title = current.path || '';
+  } else {
+    label.style.display = 'none';
+    label.textContent = '';
+    label.title = '';
+  }
+}
+
+function toggleTopbarProjectMenu(force) {
+  const menuEl = document.getElementById('topbar-project-menu');
+  if (!menuEl) return;
+  const shouldOpen = typeof force === 'boolean' ? force : !__topbarMenuOpen;
+  __topbarMenuOpen = shouldOpen;
+  menuEl.style.display = shouldOpen ? 'block' : 'none';
+}
+
+function closeTopbarProjectMenu() {
+  __topbarMenuOpen = false;
+  const menuEl = document.getElementById('topbar-project-menu');
+  if (menuEl) menuEl.style.display = 'none';
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  const btn = document.getElementById('topbar-project-button');
+  const menu = document.getElementById('topbar-project-menu');
+  if (btn) btn.addEventListener('click', (e) => { e.stopPropagation(); toggleTopbarProjectMenu(); });
+  if (menu) menu.addEventListener('click', (e) => e.stopPropagation());
+  document.addEventListener('click', () => closeTopbarProjectMenu());
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeTopbarProjectMenu(); });
+});
+
+async function selectProjectDash(path, onSuccess) {
   try {
     const response = await fetch('/api/projects/select', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path})});
     const result = await response.json().catch(() => ({}));
@@ -1162,8 +1214,10 @@ async function selectProjectDash(path) {
     projectMapLoaded = false;
     await Promise.all([loadProjectListDash(), loadTasksList(), loadProjectMap()]);
     showToast('已切换到项目：' + (result.name || path), 'success');
+    if (typeof onSuccess === 'function') onSuccess();
   } catch(e) { console.error(e); showToast(e.message || '项目切换失败', 'error'); }
 }
+
 async function deleteProjectDash(idx) {
   if (!confirm('确定从项目库移除？磁盘文件不会被删除。')) return;
   try {
@@ -1175,38 +1229,50 @@ async function deleteProjectDash(idx) {
     showToast('已从项目库移除', 'success');
   } catch(e) { showToast('移除失败：' + e.message, 'error'); }
 }
-async function browseAndAddProjectDash() {
-  try {
-    const manual = document.getElementById('project-path-manual-dash')?.value.trim();
-    if (manual) {
-      const direct = await fetch('/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:manual})});
-      const directResult = await direct.json();
-      if (!direct.ok || !directResult.ok) throw new Error(directResult.message || '项目路径无效');
-      await loadProjectListDash(); showToast('项目已添加', 'success'); return;
-    }
-    const r = await fetch('/api/browse-folder', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
-    const data = await r.json();
-    let path = data.ok ? data.path : '';
-    if (!path) {
-      path = window.prompt('系统文件夹选择器不可用，请输入项目文件夹的完整路径：', '');
-      if (!path) return;
-    }
-    const add = await fetch('/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:path.trim()})});
-    const result = await add.json();
-    if (!add.ok || !result.ok) {
-      const retry = window.prompt((result.message || '添加项目失败') + '\n请手动输入项目文件夹完整路径：', '');
-      if (retry && retry.trim()) {
-        const retryAdd = await fetch('/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:retry.trim()})});
-        const retryResult = await retryAdd.json();
-        if (retryAdd.ok && retryResult.ok) { await loadProjectListDash(); showToast('项目已添加', 'success'); return; }
-        window.alert(retryResult.message || '添加项目失败');
-      }
-      return;
-    }
-    await loadProjectListDash();
-    showToast('项目已添加，可在项目库中切换', 'success');
-  } catch(e) { console.error(e); showToast('添加项目失败：' + e.message, 'error'); }
+
+function openAddProjectFromMap() {
+  if (document.getElementById('add-project-overlay')) return;
+  const overlay = document.createElement('div');
+  overlay.id = 'add-project-overlay';
+  overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.62);z-index:1500;display:flex;align-items:center;justify-content:center;padding:20px;';
+  overlay.innerHTML = '<div style="background:var(--panel,#20242b);color:var(--text,#fff);max-width:520px;width:100%;padding:22px;border-radius:12px;border:1px solid var(--border-color);">'
+    + '<h3 style="margin:0 0 6px;font-size:15px;">➕ 添加项目</h3>'
+    + '<div style="color:var(--text-muted);font-size:12px;margin-bottom:14px;">输入项目文件夹的完整路径，或用系统文件夹选择器；项目库会出现在顶部下拉里，可在那里切换。</div>'
+    + '<input id="add-project-path" class="table-input" type="text" placeholder="项目文件夹绝对路径，例如 D:\\\\code\\\\AideLink" '
+    + 'style="width:100%;padding:8px 10px;font-size:13px;font-family:monospace;">'
+    + '<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;flex-wrap:wrap;">'
+    + '<button class="btn btn-sm btn-outline" id="add-project-cancel">取消</button>'
+    + '<button class="btn btn-sm btn-outline" id="add-project-browse">📁 选择文件夹</button>'
+    + '<button class="btn btn-sm btn-primary" id="add-project-confirm">添加</button>'
+    + '</div></div>';
+  document.body.appendChild(overlay);
+  const input = overlay.querySelector('#add-project-path');
+  const close = () => overlay.remove();
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  overlay.querySelector('#add-project-cancel').onclick = close;
+  overlay.querySelector('#add-project-browse').onclick = async () => {
+    try {
+      const r = await fetch('/api/browse-folder', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+      const data = await r.json();
+      if (data.ok && data.path) input.value = data.path;
+    } catch (e) { console.error('browse-folder failed', e); }
+  };
+  overlay.querySelector('#add-project-confirm').onclick = async () => {
+    const path = (input.value || '').trim();
+    if (!path) { showToast('请输入项目路径', 'error'); return; }
+    try {
+      const add = await fetch('/api/projects', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path})});
+      const result = await add.json();
+      if (!add.ok || !result.ok) throw new Error(result.message || '添加失败');
+      projectMapLoaded = false;
+      await loadProjectListDash();
+      showToast('项目已添加：' + (result.name || path), 'success');
+      close();
+    } catch (e) { showToast('添加项目失败：' + e.message, 'error'); }
+  };
+  input.focus();
 }
+
 document.addEventListener('DOMContentLoaded', loadProjectListDash);
 
 // 首次安装提示：不强制阻塞业务页面，优先引导到任务管理添加项目。
@@ -1232,12 +1298,12 @@ document.addEventListener('DOMContentLoaded', () => {
       localStorage.setItem('aidelink_setup_wizard_done','1'); overlay.remove();
     };
     overlay.querySelector('#setup-wizard-skip').onclick = finish;
-    overlay.querySelector('#setup-wizard-open').onclick = () => { finish(); switchPage('tasks'); document.getElementById('project-library-details').open = true; };
+    overlay.querySelector('#setup-wizard-open').onclick = () => { finish(); switchPage('tasks'); openAddProjectFromMap(); document.getElementById('project-map-tree')?.scrollIntoView({behavior:'smooth', block:'start'}); };
   }, 800);
 });
 
 // 浮窗等外部入口通过 URL 参数自动触发对应功能：
-//   ?page=tasks      —— 打开任务管理 / 当前项目工作台
+//   ?page=tasks      —— 打开任务管理页（含项目地图）
 //   ?debug=1         —— 启用 Ctrl+点击 组件定位模式
 //   ?calibrate=<key> —— 启动指定 IDE 的校准流程
 document.addEventListener('DOMContentLoaded', () => {

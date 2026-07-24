@@ -23,6 +23,148 @@ import io
 from PIL import Image, ImageDraw, ImageTk, ImageFont
 
 
+def _enable_dpi_awareness():
+    """开启进程级 DPI 感知，避免浮窗被 DWM 位图拉伸导致字体发虚。
+
+    必须在创建 Tk root 之前调用。与截图/注入等模块一致使用 per-monitor 感知；
+    本函数仅在浮窗子进程内生效，不影响已各自开启 DPI 感知的服务器模块。
+    """
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except (AttributeError, OSError):
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except (AttributeError, OSError):
+        pass
+
+
+def _system_dpi_scale():
+    """返回主屏 DPI 缩放系数（96 → 1.0）。DPI 感知后返回真实值，失败回退 1.0。"""
+    if os.name != "nt":
+        return 1.0
+    try:
+        dpi = ctypes.windll.user32.GetDpiForSystem()
+        if dpi and dpi > 0:
+            return dpi / 96.0
+    except (AttributeError, OSError):
+        pass
+    try:
+        hdc = ctypes.windll.user32.GetDC(0)
+        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)  # LOGPIXELSX
+        ctypes.windll.user32.ReleaseDC(0, hdc)
+        if dpi and dpi > 0:
+            return dpi / 96.0
+    except (AttributeError, OSError):
+        pass
+    return 1.0
+
+
+def _scale_for_monitor(monitor):
+    """根据显示器物理分辨率档位返回 (ui_scale, font_boost)。
+
+    多显示器场景下，不同屏 DPI 缩放不同（如 1080p 主屏 150%、2K 副 100%），
+    全局 GetDpiForSystem 只反映主屏，跨屏移动窗口时字号/控件大小会失真。
+    改为按显示器分辨率档位推算合适的缩放系数。
+
+    重要：必须用物理分辨率判定档位，不能用逻辑分辨率。例如 4K 屏在
+    Windows 200% 缩放下逻辑分辨率只有 1440×852，若按逻辑判定会被误判
+    为 2K 档，导致窗口尺寸超过屏幕逻辑尺寸（min_h > screen_height），
+    表现为"看不到顶部""拖动后跳位置"。_monitor_work_area_at 返回的
+    tuple 末两位是物理宽高，用于此处的档位判定。
+
+      - 4K/高分档 (物理 >= 3200x1800 或 >= 2800x1600) → 1.55x / 1.20
+      - 2K 档 (物理 >= 2400x1350 或宽度 >= 2000)      → 1.40x / 1.18
+      - 1080p 档 (其它)                                → 1.0x / 1.00
+    """
+    monitor_dpi_scale = 0.0
+    if monitor and len(monitor) >= 7:
+        try:
+            monitor_dpi_scale = float(monitor[6])
+        except (TypeError, ValueError):
+            monitor_dpi_scale = 0.0
+    if not monitor or len(monitor) < 6:
+        # 兼容旧格式（只有4元组）：回退到 width/height
+        if monitor and len(monitor) >= 4:
+            _l, _t, width, height = monitor[:4]
+            phys_w, phys_h = width, height
+        else:
+            return 1.0, 1.0
+    else:
+        _l, _t, _log_w, _log_h, phys_w, phys_h = monitor[:6]
+    if (
+        (phys_w >= 3200 and phys_h >= 1800)
+        or (phys_w >= 2800 and phys_h >= 1600)
+    ):
+        content_boost = 1.30 if monitor_dpi_scale >= 1.9 else 1.20
+        return (
+            (monitor_dpi_scale * content_boost, 1.0)
+            if monitor_dpi_scale
+            else (1.55, 1.20)
+        )
+    if (phys_w >= 2400 and phys_h >= 1350) or phys_w >= 2000:
+        return (
+            (monitor_dpi_scale * 1.12, 1.0)
+            if monitor_dpi_scale
+            else (1.40, 1.18)
+        )
+    return (monitor_dpi_scale * 0.92) if monitor_dpi_scale else 1.0, 1.0
+
+
+def _window_scale_for_monitor(monitor):
+    """Scale the outer window independently from its DPI-sized content."""
+    ui_scale, _font_boost = _scale_for_monitor(monitor)
+    if not monitor or len(monitor) < 7:
+        return ui_scale
+    _left, _top, _width, _height, phys_w, phys_h = monitor[:6]
+    monitor_dpi_scale = float(monitor[6] or 1.0)
+    if (
+        (phys_w >= 3200 and phys_h >= 1800)
+        or (phys_w >= 2800 and phys_h >= 1600)
+    ):
+        return monitor_dpi_scale * 1.40
+    if (phys_w >= 2400 and phys_h >= 1350) or phys_w >= 2000:
+        return monitor_dpi_scale * 1.25
+    return monitor_dpi_scale
+
+
+def _window_height_bases(monitor):
+    if monitor and len(monitor) >= 6:
+        phys_w, phys_h = monitor[4:6]
+        if (
+            (phys_w >= 3200 and phys_h >= 1800)
+            or (phys_w >= 2800 and phys_h >= 1600)
+        ):
+            if len(monitor) >= 7:
+                monitor_dpi_scale = float(monitor[6] or 1.0)
+                if monitor_dpi_scale >= 1.9:
+                    return 560, 560, 936
+                if monitor_dpi_scale >= 1.4:
+                    return 625, 912.5, 975
+            return 500, 730, 780
+        if (phys_w >= 2400 and phys_h >= 1350) or phys_w >= 2000:
+            return 460, 650, 700
+    return 420, 560, 620
+
+
+def _window_width_base(monitor):
+    if monitor and len(monitor) >= 7:
+        phys_w, phys_h = monitor[4:6]
+        monitor_dpi_scale = float(monitor[6] or 1.0)
+        is_high_resolution = (
+            (phys_w >= 3200 and phys_h >= 1800)
+            or (phys_w >= 2800 and phys_h >= 1600)
+        )
+        if is_high_resolution and monitor_dpi_scale >= 1.9:
+            return 370 * 0.75
+        if is_high_resolution and monitor_dpi_scale >= 1.4:
+            return 440 * 7 / 6
+    return 440
+
+
 def _set_window_rect(hwnd, x, y, w, h):
     """用 SetWindowPos 把窗口精确摆到虚拟屏坐标（支持负坐标，绕过 Tk geometry 的限制）。"""
     try:
@@ -104,11 +246,50 @@ WINDOW_STATE_FILE = Path(__file__).resolve().parent / "state" / "floating_window
 # 记录浮窗启动时获取 Codex 额度的时间戳，10 分钟内重启不重复获取。
 QUOTA_LAST_FETCH_FILE = Path(__file__).resolve().parent / "state" / "floating_window_quota_last_fetch.json"
 QUOTA_STARTUP_FETCH_INTERVAL = 600
+# 选中 Codex 时浮窗顶部额度条定时刷新间隔（秒）。
+QUOTA_REFRESH_INTERVAL = 300
 PLATFORM_SPECS = (
     ("android", "smartphone", "#35a853", "Android"),
     ("web", "globe", "#0867f2", "Web"),
     ("windows", "windows", "#0867f2", "Windows"),
 )
+
+
+def _window_profile_for_monitor(monitor):
+    """Return a balanced floating-window size for the target work area."""
+    if not monitor or len(monitor) < 4:
+        return 440, 420, 620
+    _left, _top, work_width, work_height = monitor[:4]
+    window_scale = _window_scale_for_monitor(monitor)
+    min_height_base, _initial_height_base, max_height_base = (
+        _window_height_bases(monitor)
+    )
+    horizontal_margin = max(24, round(32 * window_scale))
+    monitor_dpi_scale = (
+        float(monitor[6] or 1.0)
+        if monitor and len(monitor) >= 7
+        else 1.0
+    )
+    vertical_margin = (
+        8
+        if monitor_dpi_scale >= 1.9
+        else max(16, round(16 * window_scale))
+    )
+    available_width = max(320, int(work_width) - horizontal_margin)
+    available_height = max(320, int(work_height) - vertical_margin)
+    window_width = min(
+        round(_window_width_base(monitor) * window_scale),
+        available_width,
+    )
+    max_window_height = min(
+        round(max_height_base * window_scale),
+        available_height,
+    )
+    min_window_height = min(
+        round(min_height_base * window_scale),
+        max_window_height,
+    )
+    return window_width, min_window_height, max_window_height
 
 
 def _project_name(project):
@@ -231,7 +412,8 @@ def task_copy_text(task):
 def choose_selected_ide(current_key, ides, preferred_key=None):
     # Busy is a status hint, not a selection lock. A running IDE remains a
     # valid target for the next direct message.
-    available = [ide for ide in ides if ide.get("running")]
+    # 只把"启用且运行"的 IDE 作为自动选择候选；用户在 IDE 管理里取消勾选的不算。
+    available = [ide for ide in ides if ide.get("running") and ide.get("enabled") is not False]
     keys = {ide.get("key") for ide in available}
     if current_key in keys:
         return current_key
@@ -243,7 +425,9 @@ def choose_selected_ide(current_key, ides, preferred_key=None):
 def build_home_model(payload):
     payload = payload or {}
     project = payload.get("project") or {}
-    ides = payload.get("ides") or []
+    raw_ides = payload.get("ides") or []
+    # 与 Web 任务管理派发 / IDE 管理同步：用户取消勾选的 IDE 不在浮窗出现。
+    ides = [ide for ide in raw_ides if ide.get("enabled") is not False]
     summary = payload.get("task_summary") or {}
     tasks = payload.get("tasks") or []
     selected = payload.get("selected_target") or {}
@@ -449,6 +633,7 @@ class FloatingWindowApp:
         self.last_render_signature = None
         self.connection_failed = False
         self._startup_quota_done = False
+        self._quota_poll_after_id = None
         self.status_detail = ""
         self.ui_callbacks = queue.Queue()
         self.editing_task_id = None
@@ -458,15 +643,39 @@ class FloatingWindowApp:
         self.test_feedback_context = ""
         self.current_model = {}
         self.root = tk.Tk()
+        # 初始 ui_scale / font_boost 在 _initial_window_position → _set_monitor_profile
+        # 期间会按窗口所在显示器分辨率档位重算；这里先给个合理默认值。
+        self.ui_scale = 1.0
+        self.window_scale = 1.0
+        self.font_boost = 1.0
+        self._apply_scaling()
         self.icons = IconFactory(self.root)
+        # 让所有 IconFactory.get/ide/ide_badge 调用方传入的逻辑像素尺寸
+        # 自动按当前显示器分辨率档位放大；_set_monitor_profile 切屏时会同步更新。
+        self.icons.scale = self.ui_scale
         self.root.title(WINDOW_TITLE_FALLBACK)
         self.window_width = WINDOW_WIDTH
-        self.min_window_height = 500
-        self.max_window_height = 720
-        default_x, default_y = self._initial_window_position(560)
-        initial_height = max(self.min_window_height, min(560, self.max_window_height))
+        self.min_window_height = 420
+        self.max_window_height = 620
+        default_x, default_y = self._initial_window_position(700)
+        _min_height_base, initial_height_base, _max_height_base = (
+            _window_height_bases(
+                self._monitor_work_area_at(
+                    default_x + self.window_width // 2,
+                    default_y + 20,
+                )
+            )
+        )
+        initial_height = max(
+            self.min_window_height,
+            min(
+                int(initial_height_base * self.window_scale),
+                self.max_window_height,
+            ),
+        )
+        self.initial_window_height = initial_height
         self.root.geometry(f"{self.window_width}x{initial_height}{default_x:+d}{default_y:+d}")
-        self.root.minsize(min(350, self.window_width), self.min_window_height)
+        self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#ffffff")
@@ -489,9 +698,13 @@ class FloatingWindowApp:
         blue = "#0867f2"
 
         shell = tk.Frame(self.root, bg=bg, highlightbackground="#dbe2ea", highlightthickness=1)
+        self.shell = shell
         shell.pack(fill="both", expand=True)
 
-        self.title_bar = tk.Frame(shell, bg=card, height=40, highlightthickness=0)
+        # title_bar 高度按 ui_scale 缩放，避免高分辨率档位下
+        # 内部按钮（pin / close）被 pack_propagate(False) 纵向裁剪而看不见。
+        self.title_bar_height = max(28, round(40 * self.ui_scale))
+        self.title_bar = tk.Frame(shell, bg=card, height=self.title_bar_height, highlightthickness=0)
         self.title_bar.pack(fill="x")
         self.title_bar.pack_propagate(False)
         self.title_bar.bind("<ButtonPress-1>", self._start_drag)
@@ -505,7 +718,8 @@ class FloatingWindowApp:
         self.title_label.bind("<ButtonPress-1>", self._start_drag)
         self.title_label.bind("<B1-Motion>", self._drag)
         self.title_label.bind("<ButtonRelease-1>", self._open_project_picker)
-        tk.Label(project_box, image=self.icons.get("chevron_down", 13), bg=card).pack(side="left", padx=(0, 6))
+        self.chevron_label = tk.Label(project_box, image=self.icons.get("chevron_down", 13), bg=card)
+        self.chevron_label.pack(side="left", padx=(0, 6))
         tk.Frame(project_box, bg=border, width=1, height=28).pack(side="left", padx=2)
         self.capability_frame = tk.Frame(project_box, bg=card, highlightthickness=0)
         self.capability_frame.pack(side="left", padx=(5, 2))
@@ -514,7 +728,7 @@ class FloatingWindowApp:
         self.quota_frame.place(relx=0.55, rely=0.5, anchor="center")
         self.quota_prefix = tk.Label(
             self.quota_frame, text="codex", fg="#8a94a6", bg=card,
-            font=("Microsoft YaHei UI", 7), width=5, anchor="w",
+            font=("Microsoft YaHei UI", 8), width=5, anchor="w",
         )
         self.quota_prefix.pack(side="left", padx=(0, 2))
         self.quota_canvas = tk.Canvas(
@@ -549,11 +763,14 @@ class FloatingWindowApp:
         self.input_frame = tk.Frame(composer, bg=bg)
         self.input_frame.pack(fill="x")
 
-        input_shell = tk.Canvas(self.input_frame, bg=bg, height=58, highlightthickness=0)
+        s = self.ui_scale
+        self._input_shell_height = round(58 * s)
+        self._input_shell_height_expanded = round(120 * s)
+        input_shell = tk.Canvas(self.input_frame, bg=bg, height=self._input_shell_height, highlightthickness=0)
         input_shell.pack(fill="x")
         self.input_shell = input_shell
-        self.input_box = tk.Text(input_shell, height=1, wrap="word", relief="flat", bd=0, bg=card, fg=text, insertbackground=text, font=("Microsoft YaHei UI", 9), undo=True, autoseparators=True, maxundo=-1)
-        input_window = input_shell.create_window(12, 9, anchor="nw", window=self.input_box)
+        self.input_box = tk.Text(input_shell, height=1, wrap="word", relief="flat", bd=0, bg=card, fg=text, insertbackground=text, font=("Microsoft YaHei UI", 10), undo=True, autoseparators=True, maxundo=-1)
+        input_window = input_shell.create_window(round(12 * s), round(9 * s), anchor="nw", window=self.input_box)
         self.input_box.insert("1.0", INPUT_HINT)
         self.input_box.edit_reset()
         self.input_box.config(fg="#8a94a6")
@@ -567,10 +784,10 @@ class FloatingWindowApp:
         prompt_image = self.icons.get("bot", 18, "#7757e8")
         send_image = self.icons.get("send", 20, "#0867f2")
         input_shell._action_images = (add_image, expand_image, prompt_image, send_image)
-        add_icon_item = input_shell.create_image(22, 40, image=add_image, tags="add-action")
-        expand_icon_item = input_shell.create_image(350, 12, image=expand_image, tags="expand-action")
-        prompt_icon_item = input_shell.create_image(330, 40, image=prompt_image, tags="prompt-action")
-        send_icon_item = input_shell.create_image(368, 40, image=send_image, tags=("send-action", "send-icon"))
+        add_icon_item = input_shell.create_image(round(22 * s), round(40 * s), image=add_image, tags="add-action")
+        expand_icon_item = input_shell.create_image(round(350 * s), round(12 * s), image=expand_image, tags="expand-action")
+        prompt_icon_item = input_shell.create_image(round(330 * s), round(40 * s), image=prompt_image, tags="prompt-action")
+        send_icon_item = input_shell.create_image(round(368 * s), round(40 * s), image=send_image, tags=("send-action", "send-icon"))
         input_shell.tag_bind("add-action", "<Button-1>", lambda _event: self.show_composer_menu())
         input_shell.tag_bind("expand-action", "<Button-1>", lambda _event: self.toggle_input_expanded())
         input_shell.tag_bind("prompt-action", "<Button-1>", lambda _event: self.handle_prompt_action())
@@ -579,14 +796,14 @@ class FloatingWindowApp:
         self.send_btn._text_item = "send-icon"
         def _resize_input(event):
             input_shell.delete("rounded-bg")
-            action_y = event.height - 19
-            self._draw_round_rect(input_shell, 1, 1, event.width - 1, event.height - 1, 15, fill=card, outline="#dbe2ea", tags="rounded-bg")
+            action_y = event.height - round(19 * s)
+            self._draw_round_rect(input_shell, 1, 1, event.width - 1, event.height - 1, round(15 * s), fill=card, outline="#dbe2ea", tags="rounded-bg")
             input_shell.tag_lower("rounded-bg")
-            input_shell.itemconfigure(input_window, width=max(100, event.width - 48), height=max(18, event.height - 37))
-            input_shell.coords(add_icon_item, 22, action_y)
-            input_shell.coords(expand_icon_item, event.width - 16, 14)
-            input_shell.coords(prompt_icon_item, event.width - 50, action_y)
-            input_shell.coords(send_icon_item, event.width - 19, action_y)
+            input_shell.itemconfigure(input_window, width=max(100, event.width - round(48 * s)), height=max(18, event.height - round(37 * s)))
+            input_shell.coords(add_icon_item, round(22 * s), action_y)
+            input_shell.coords(expand_icon_item, event.width - round(16 * s), round(14 * s))
+            input_shell.coords(prompt_icon_item, event.width - round(50 * s), action_y)
+            input_shell.coords(send_icon_item, event.width - round(19 * s), action_y)
             input_shell.tag_raise(add_icon_item)
             input_shell.tag_raise(expand_icon_item)
             input_shell.tag_raise(prompt_icon_item)
@@ -618,7 +835,7 @@ class FloatingWindowApp:
                 fg="#657084",
                 activebackground=bg,
                 activeforeground="#0867f2",
-                font=("Microsoft YaHei UI", 8),
+                font=("Microsoft YaHei UI", self._navigation_font_size()),
                 padx=6,
                 pady=1,
                 cursor="hand2",
@@ -685,7 +902,33 @@ class FloatingWindowApp:
         ]
         return canvas.create_polygon(points, smooth=True, splinesteps=24, **kwargs)
 
+    def _measure_canvas_text(self, canvas, text, font):
+        """测量给定文字在 canvas 上、以指定 font 渲染时的实际像素宽度。
+
+        用 Tk 内建的 `font measure` 来拿，避免对中文 / 数字 / emoji 宽度做硬编码估算。
+        调用方传入的 font 可以是 ("Microsoft YaHei UI", size, "bold") 这样的元组。
+        """
+        if not text:
+            return 0
+        try:
+            # font measure 第一个参数是 Tk 的 font spec：可以直接接受一个完整元组
+            return int(canvas.tk.call("font", "measure", font, text))
+        except Exception:
+            # 回退：按中英文字符粗略估算，足以做居中布局。
+            ascii_w = sum(1 for ch in text if ord(ch) < 128)
+            cjk_w = len(text) - ascii_w
+            size = font[1] if isinstance(font, tuple) and len(font) > 1 else 10
+            return int(ascii_w * size * 0.55 + cjk_w * size)
+
     def _rounded_button(self, parent, text, command, width, height, fill, outline, fg, bold=False, font_size=10, radius=16, icon_name=None, icon_size=17, dot_color=None):
+        s = self.ui_scale
+        width = max(1, round(width * s))
+        height = max(1, round(height * s))
+        radius = max(0, round(radius * s))
+        # IconFactory 已按 self.icons.scale 自动放大传入的 size；这里仅保留
+        # 物理像素版本用于布局计算（icon_w、gap 等），不要把已放大值再传给
+        # IconFactory，否则会触发双重缩放（ui_scale × ui_scale）。
+        icon_size_phys = max(1, round(icon_size * s))
         canvas = self.tk.Canvas(parent, width=width, height=height, bg=parent.cget("bg"), highlightthickness=0, cursor="hand2")
         canvas._shape_item = self._draw_round_rect(canvas, 1, 1, width - 1, height - 1, radius, fill=fill, outline=outline, width=1)
         canvas._command = command
@@ -694,39 +937,72 @@ class FloatingWindowApp:
             icon = self.icons.get(icon_name, icon_size, fg)
             canvas._icon_image = icon
             if text:
-                canvas.create_image(width / 2 - 8, height / 2, image=icon)
-                canvas._text_item = canvas.create_text(width / 2 + 10, height / 2, text=text, fill=fg, font=font)
+                # 图标 + 文字水平并排作为一个整体居中。
+                # 之前用 width/2 - 8 / width/2 + 10 两个对称点定位，icon 与文字
+                # 都向中线靠拢，导致图标右沿盖到文字左沿而起视觉上"挡字"。
+                # 现在先测出文字实际宽度，再让 [icon, gap, text] 作为一个
+                # 整组平移到画布水平中线。
+                text_width = self._measure_canvas_text(canvas, text, font)
+                gap = round(6 * s)
+                icon_w = max(icon_size_phys, round(12 * s))
+                group_w = icon_w + gap + text_width
+                group_x = max(round(4 * s), (width - group_w) / 2)  # 整体起点；至少留 4px 边距
+                icon_x = group_x + icon_w / 2
+                text_x = group_x + icon_w + gap + text_width / 2
+                canvas.create_image(icon_x, height / 2, image=icon)
+                canvas._text_item = canvas.create_text(text_x, height / 2, text=text, fill=fg, font=font, anchor="center")
             else:
                 canvas._text_item = canvas.create_image(width / 2, height / 2, image=icon)
         elif dot_color:
-            canvas.create_oval(12, height / 2 - 4, 20, height / 2 + 4, fill=dot_color, outline=dot_color)
-            canvas._text_item = canvas.create_text(width / 2 + 5, height / 2, text=text, fill=fg, font=font)
+            canvas.create_oval(round(12 * s), height / 2 - round(4 * s), round(20 * s), height / 2 + round(4 * s), fill=dot_color, outline=dot_color)
+            canvas._text_item = canvas.create_text(width / 2 + round(5 * s), height / 2, text=text, fill=fg, font=font)
         else:
             canvas._text_item = canvas.create_text(width / 2, height / 2, text=text, fill=fg, font=font)
         canvas.bind("<Button-1>", lambda _event: command())
         return canvas
 
     def _ide_button(self, parent, ide, selected):
-        width, height = 30, 30
+        s = self.ui_scale
+        width, height = max(1, round(30 * s)), max(1, round(30 * s))
         canvas = self.tk.Canvas(parent, width=width, height=height, bg=parent.cget("bg"), highlightthickness=0, cursor="hand2")
         badge = self.icons.ide_badge(ide["key"], ide.get("path"), selected=selected, size=30)
         canvas._ide_badge = badge
-        canvas.create_image(15, 15, image=badge)
+        canvas.create_image(width / 2, height / 2, image=badge)
         canvas.bind("<Button-1>", lambda _event, key=ide["key"]: self.select_ide(key))
         return canvas
 
+    def _navigation_font_size(self):
+        if self.ui_scale >= 2.2:
+            return 11
+        if self.ui_scale >= 1.5:
+            return 10
+        return 8
+
     def _draw_group_header(self, canvas, width, fill, outline, fg, name, count, icon, collapsed=False, show_chevron=True):
         canvas.delete("all")
+        s = self.ui_scale
+        center_y = round(13 * s)
         icon_image = self.icons.get(icon, 12, fg)
         chevron_image = (
             self.icons.get("chevron_down" if collapsed else "chevron_up", 12, "#526078")
             if show_chevron else None
         )
         canvas._header_images = tuple(image for image in (icon_image, chevron_image) if image)
-        canvas.create_image(9, 11, image=icon_image)
-        canvas.create_text(21, 11, text=f"{name}  {count}", fill=fg, anchor="w", font=("Microsoft YaHei UI", 8, "bold"))
+        canvas.create_image(round(9 * s), center_y, image=icon_image)
+        canvas.create_text(
+            round(21 * s),
+            center_y,
+            text=f"{name}  {count}",
+            fill=fg,
+            anchor="w",
+            font=(
+                "Microsoft YaHei UI",
+                self._navigation_font_size(),
+                "bold",
+            ),
+        )
         if chevron_image:
-            canvas.create_image(width - 10, 11, image=chevron_image)
+            canvas.create_image(width - round(10 * s), center_y, image=chevron_image)
 
     def _draw_task_card(self, canvas, width, task, type_labels, latest_running=False):
         canvas.delete("all")
@@ -747,27 +1023,30 @@ class FloatingWindowApp:
             card_outline = "#35b86b"
         else:
             card_outline = "#e1e6ed"
-        self._draw_round_rect(canvas, 1, 1, width - 1, height - 1, 12, fill="#ffffff", outline=card_outline, tags="card-hit")
+        s = self.ui_scale
+        self._draw_round_rect(canvas, 1, 1, width - 1, height - 1, round(12 * s), fill="#ffffff", outline=card_outline, tags="card-hit")
         body = _clean_task_text(task.get("text") or task.get("title")) or "无内容"
         show_test_checkbox = (
             _task_group_name(task) == "待测试"
             and self.test_selection_mode
         )
-        body_x = 32 if show_test_checkbox else 12
-        canvas.create_text(body_x, 9, text=body, fill="#20293a", anchor="nw", width=max(130, width - body_x - 40), font=("Microsoft YaHei UI", 9), tags="card-hit")
+        body_x = round(32 * s) if show_test_checkbox else round(12 * s)
+        # 文字宽度留出右侧空间给版本号/状态行，避免多行文字延伸到版本号区被遮挡。
+        # 右侧留白 round(90 * s) 比之前的 40 多，确保文字下沿不压到 metadata_y。
+        canvas.create_text(body_x, round(9 * s), text=body, fill="#20293a", anchor="nw", width=max(round(130 * s), width - body_x - round(90 * s)), font=("Microsoft YaHei UI", 9), tags="card-hit")
         if show_test_checkbox:
             selected = task.get("task_id") in self.selected_test_task_ids
             tag = f"select-test-{task.get('task_id')}"
-            self._draw_round_rect(canvas, 10, 9, 25, 24, 4, fill="#0867f2" if selected else "#ffffff", outline="#0867f2", tags=tag)
+            self._draw_round_rect(canvas, round(10 * s), round(9 * s), round(25 * s), round(24 * s), round(4 * s), fill="#0867f2" if selected else "#ffffff", outline="#0867f2", tags=tag)
             if selected:
-                canvas.create_text(17.5, 16.5, text="✓", fill="#ffffff", font=("Microsoft YaHei UI", 9, "bold"), tags=tag)
+                canvas.create_text(round(17.5 * s), round(16.5 * s), text="✓", fill="#ffffff", font=("Microsoft YaHei UI", 9, "bold"), tags=tag)
             canvas.tag_bind(tag, "<Button-1>", lambda _event, item=task: (self.toggle_test_selection(item.get("task_id")), "break")[-1])
 
-        metadata_y = base_height - 16
+        metadata_y = base_height - round(16 * s)
         version = str(task.get("version") or "").strip()
         version_text = f"v{version}" if version and not version.lower().startswith("v") else (version or "v--")
-        self._draw_round_rect(canvas, 12, metadata_y - 9, 76, metadata_y + 9, 6, fill="#f3f5f8", outline="#e3e7ed", tags="card-hit")
-        canvas.create_text(44, metadata_y, text=version_text[:12], fill="#657084", font=("Microsoft YaHei UI", 8), tags="card-hit")
+        self._draw_round_rect(canvas, round(12 * s), metadata_y - round(9 * s), round(76 * s), metadata_y + round(9 * s), round(6 * s), fill="#f3f5f8", outline="#e3e7ed", tags="card-hit")
+        canvas.create_text(round(44 * s), metadata_y, text=version_text[:12], fill="#657084", font=("Microsoft YaHei UI", 9), tags="card-hit")
         display_status = (
             "测试通过" if test_result == "passed"
             else "测试排队中" if test_result == "queued"
@@ -779,40 +1058,40 @@ class FloatingWindowApp:
         progress = max(0, min(100, task.get("progress") or 0))
         if task["status"] == "执行中" and progress:
             subtitle += f"  ·  {progress}%"
-        canvas.create_text(84, metadata_y, text=subtitle, fill="#657084", anchor="w", font=("Microsoft YaHei UI", 8), tags="card-hit")
+        canvas.create_text(round(84 * s), metadata_y, text=subtitle, fill="#657084", anchor="w", font=("Microsoft YaHei UI", 9), tags="card-hit")
 
-        # 待测试卡片右侧图标是“原任务重新派发”；“派发测试”只放在展开操作里。
+        # 待测试卡片右侧图标是"原任务重新派发"；"派发测试"只放在展开操作里。
         dispatch_action = "dispatch"
         dispatch_label = "派发"
         actions = (
-            (("复制", "copy", 14), ("已完成", "confirm_done", 36), (dispatch_label, dispatch_action, 58))
+            (("复制", "copy", round(14 * s)), ("已完成", "confirm_done", round(36 * s)), (dispatch_label, dispatch_action, round(58 * s)))
             if _task_group_name(task) == "待测试"
-            else (("复制", "copy", 14), (dispatch_label, dispatch_action, 36))
+            else (("复制", "copy", round(14 * s)), (dispatch_label, dispatch_action, round(36 * s)))
         )
         action_images = []
         for action, action_name, center_y in actions:
             tag = f"{action}-{task.get('task_id')}"
             if action_name == "confirm_done":
                 self._draw_round_rect(
-                    canvas, width - 43, center_y - 9, width - 5, center_y + 9, 6,
+                    canvas, width - round(49 * s), center_y - round(9 * s), width - round(11 * s), center_y + round(9 * s), round(6 * s),
                     fill="#effaf3", outline="#8fd3a8", tags=tag,
                 )
                 canvas.create_text(
-                    width - 24, center_y, text="完成", fill="#24864b",
-                    font=("Microsoft YaHei UI", 7, "bold"), tags=tag,
+                    width - round(30 * s), center_y, text="完成", fill="#24864b",
+                    font=("Microsoft YaHei UI", 9, "bold"), tags=tag,
                 )
             else:
                 # 图标保持 12px，但给它一个稳定的 32x24 点击热区。
                 # 之前只有图标本身响应点击，点到右侧空白时会落到 card-hit，
-                # 表现为“没有进入派发流程”。
+                # 表现为"没有进入派发流程"。整体左移 6px 避免挡住卡片右边框。
                 self._draw_round_rect(
-                    canvas, width - 34, center_y - 12, width - 2, center_y + 12, 7,
+                    canvas, width - round(40 * s), center_y - round(12 * s), width - round(8 * s), center_y + round(12 * s), round(7 * s),
                     fill="#ffffff", outline="", tags=tag,
                 )
                 icon_name = "copy" if action_name == "copy" else "dispatch"
                 action_image = self.icons.get(icon_name, 12, "#526078")
                 action_images.append(action_image)
-                canvas.create_image(width - 16, center_y, image=action_image, tags=tag)
+                canvas.create_image(width - round(22 * s), center_y, image=action_image, tags=tag)
             callback = (
                 (lambda _event, item=task: (self.copy_task(item), "break")[-1])
                 if action_name == "copy"
@@ -824,15 +1103,15 @@ class FloatingWindowApp:
             canvas.tag_bind(tag, "<Button-1>", callback)
         images = [*action_images]
         if self.expanded_task_id == task.get("task_id"):
-            canvas.create_line(10, base_height, width - 10, base_height, fill="#edf0f4")
+            canvas.create_line(round(10 * s), base_height, width - round(10 * s), base_height, fill="#edf0f4")
             for index, (action, label) in enumerate(self._expanded_actions(task)):
                 row, column = divmod(index, 4)
-                x1 = 10 + column * 78
-                y1 = base_height + 6 + row * 27
-                x2, y2 = x1 + 70, y1 + 21
+                x1 = round(10 * s) + column * round(78 * s)
+                y1 = base_height + round(6 * s) + row * round(27 * s)
+                x2, y2 = x1 + round(70 * s), y1 + round(21 * s)
                 tag = f"expanded-{action}-{task.get('task_id')}"
-                self._draw_round_rect(canvas, x1, y1, x2, y2, 7, fill="#ffffff", outline="#dbe2ea", tags=tag)
-                canvas.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=label, fill="#526078", font=("Microsoft YaHei UI", 7), tags=tag)
+                self._draw_round_rect(canvas, x1, y1, x2, y2, round(7 * s), fill="#ffffff", outline="#dbe2ea", tags=tag)
+                canvas.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=label, fill="#526078", font=("Microsoft YaHei UI", 9), tags=tag)
                 if action == "view":
                     callback = lambda _event, item=task: (self.view_task(item), "break")[-1]
                 elif action == "smart_prompt":
@@ -843,19 +1122,27 @@ class FloatingWindowApp:
         canvas._task_images = tuple(images)
         canvas.tag_bind("card-hit", "<Button-1>", lambda _event, item=task: self.toggle_task_more(item.get("task_id")))
 
-    @staticmethod
-    def _task_base_height(task):
+    def _task_base_height(self, task):
         body = _clean_task_text(task.get("text") or task.get("title")) or ""
         lines = 0
         for paragraph in body.splitlines() or [""]:
             lines += max(1, (len(paragraph) + 20) // 21)
-        return max(68, 37 + lines * 16)
+        s = self.ui_scale
+        # 行高、padding、最小高度都按 ui_scale 缩放，避免字体被 tk scaling
+        # 放大后多行内容挤在一起。
+        # 最小高度 76*s（原 68*s）：
+        # - 多行文字下沿到版本号区域上沿的间距从 3*s 提升到 10*s，
+        #   修复"任务卡片中文字会被版本号挡住一点"。
+        # - 待测试卡片派发按钮 center_y=58*s，热区 ±12*s，rect 底部 70*s；
+        #   最小高度 76*s 让卡片底部留 6*s 余量，修复"派发按钮挡住卡片边框"。
+        return max(round(76 * s), round(44 * s) + round(lines * 16 * s))
 
     def _task_card_height(self, task):
         height = self._task_base_height(task)
         if self.expanded_task_id == task.get("task_id"):
             actions = self._expanded_actions(task)
-            height += 8 + ((len(actions) + 3) // 4) * 27
+            s = self.ui_scale
+            height += round(8 * s) + ((len(actions) + 3) // 4) * round(27 * s)
         return height
 
     @staticmethod
@@ -913,23 +1200,41 @@ class FloatingWindowApp:
                 if group_name == "已完成"
                 else len(group_tasks)
             )
-            header_row = tk.Frame(self.task_frame, bg="#ffffff", height=22)
+            header_height = round(26 * self.ui_scale)
+            header_row = tk.Frame(
+                self.task_frame,
+                bg="#ffffff",
+                height=header_height,
+            )
             header_row.pack(fill="x", pady=(0, 2))
             header_row.pack_propagate(False)
-            header = tk.Canvas(header_row, height=22, bg="#ffffff", highlightthickness=0)
+            header = tk.Canvas(
+                header_row,
+                height=header_height,
+                bg="#ffffff",
+                highlightthickness=0,
+            )
             header.bind("<Configure>", lambda event, canvas=header, bg=group_bg, border=group_border, fg=group_fg, name=group_name, count=header_count, symbol=icon, is_collapsed=collapsed: self._draw_group_header(canvas, event.width, bg, border, fg, name, count, symbol, is_collapsed, name != "待测试"))
             header.bind("<Button-1>", lambda _event, name=group_name: self.toggle_group(name))
             if group_name == "待测试":
                 selected_count = len(self.selected_test_task_ids)
+                chevron_width = round(24 * self.ui_scale)
                 chevron = tk.Canvas(
-                    header_row, width=20, height=22, bg="#ffffff",
+                    header_row,
+                    width=chevron_width,
+                    height=header_height,
+                    bg="#ffffff",
                     highlightthickness=0, cursor="hand2",
                 )
                 chevron_image = self.icons.get(
                     "chevron_down" if collapsed else "chevron_up", 12, "#526078",
                 )
                 chevron._header_image = chevron_image
-                chevron.create_image(10, 11, image=chevron_image)
+                chevron.create_image(
+                    chevron_width // 2,
+                    header_height // 2,
+                    image=chevron_image,
+                )
                 chevron.bind("<Button-1>", lambda _event: self.toggle_group("待测试"))
                 chevron.pack(side="right")
                 if self.test_selection_mode and selected_count >= 2:
@@ -941,7 +1246,7 @@ class FloatingWindowApp:
                         bg="#0867f2",
                         fg="#ffffff",
                         cursor="hand2",
-                        font=("Microsoft YaHei UI", 7, "bold"),
+                        font=("Microsoft YaHei UI", 8, "bold"),
                         width=11,
                         padx=2,
                         pady=0,
@@ -955,7 +1260,7 @@ class FloatingWindowApp:
                     bg="#f3f5f8",
                     fg="#526078",
                     cursor="hand2",
-                    font=("Microsoft YaHei UI", 7),
+                    font=("Microsoft YaHei UI", 8),
                     width=4,
                     padx=2,
                     pady=0,
@@ -1035,7 +1340,7 @@ class FloatingWindowApp:
             text="点击目标插入输入框，右键可移除",
             bg="#f8faff",
             fg="#7a8496",
-            font=("Microsoft YaHei UI", 7),
+            font=("Microsoft YaHei UI", 8),
         ).pack(side="right")
 
         tk.Label(
@@ -1044,7 +1349,7 @@ class FloatingWindowApp:
             bg="#f8faff",
             fg="#657084",
             anchor="w",
-            font=("Microsoft YaHei UI", 7),
+            font=("Microsoft YaHei UI", 8),
         ).pack(fill="x", padx=9)
         type_row = tk.Frame(panel, bg="#f8faff")
         type_row.pack(fill="x", padx=8, pady=(2, 6))
@@ -1062,7 +1367,7 @@ class FloatingWindowApp:
                 fg="#ffffff" if active else "#526078",
                 activebackground="#0757cd" if active else "#e3eaf5",
                 activeforeground="#ffffff" if active else "#263246",
-                font=("Microsoft YaHei UI", 7, "bold" if active else "normal"),
+                font=("Microsoft YaHei UI", 8, "bold" if active else "normal"),
                 padx=2,
                 pady=3,
                 cursor="hand2",
@@ -1081,7 +1386,7 @@ class FloatingWindowApp:
                 text=short_label,
                 command=lambda value=item: self.insert_component_target(value),
                 relief="flat", bd=0, bg="#edf2fa", fg="#40516b",
-                activebackground="#dde8f8", font=("Microsoft YaHei UI", 7),
+                activebackground="#dde8f8", font=("Microsoft YaHei UI", 8),
                 padx=6, pady=3, cursor="hand2",
             )
             button.pack(side="left", padx=(0, 4), pady=2)
@@ -1091,7 +1396,7 @@ class FloatingWindowApp:
                 target_row, text=f"更多 {len(pool) - 6}",
                 command=self.show_component_pool_menu,
                 relief="flat", bd=0, bg="#f3f5f8", fg="#657084",
-                font=("Microsoft YaHei UI", 7), padx=5, pady=3,
+                font=("Microsoft YaHei UI", 8), padx=5, pady=3,
             ).pack(side="left", padx=(0, 4))
         tk.Button(
             target_row,
@@ -1101,7 +1406,7 @@ class FloatingWindowApp:
             bg="#edf2fa",
             fg="#526078",
             activebackground="#e3eaf5",
-            font=("Microsoft YaHei UI", 7),
+            font=("Microsoft YaHei UI", 8),
             padx=8,
             pady=3,
             cursor="hand2",
@@ -1127,7 +1432,7 @@ class FloatingWindowApp:
                     anchor="w",
                     justify="left",
                     wraplength=max(220, self.window_width - 48),
-                    font=("Microsoft YaHei UI", 7),
+                    font=("Microsoft YaHei UI", 8),
                     padx=8,
                     pady=4,
                     cursor="hand2",
@@ -1209,9 +1514,18 @@ class FloatingWindowApp:
             )
         else:
             content_height = 42
-        compact_height = max(self.min_window_height, min(self.max_window_height, 260 + content_height))
-        self.root.geometry(f"{self.window_width}x{compact_height}")
-        self.root.after_idle(lambda height=compact_height: self._ensure_window_visible(height))
+        compact_height = max(self.min_window_height, min(self.max_window_height, int(260 * self.ui_scale) + content_height))
+        # 首次渲染使用内容所需的紧凑高度；之后保留用户当前窗口高度。
+        try:
+            cur_h = self.root.winfo_height()
+        except Exception:
+            cur_h = 0
+        target_h = (
+            cur_h
+            if cur_h > 1
+            else getattr(self, "initial_window_height", compact_height)
+        )
+        self.root.geometry(f"{self.window_width}x{target_h}")
         self.title_label.config(text=model["project_name"])
         self._render_capability_icons(model["capabilities"])
         self._render_context_tools(model["capabilities"])
@@ -1246,7 +1560,11 @@ class FloatingWindowApp:
             button.config(
                 fg="#0867f2" if active else "#657084",
                 bg="#ffffff",
-                font=("Microsoft YaHei UI", 8, "bold" if active else "normal"),
+                font=(
+                    "Microsoft YaHei UI",
+                    self._navigation_font_size(),
+                    "bold" if active else "normal",
+                ),
             )
             self.tab_lines[key].config(bg="#0867f2" if active else "#dbe2ea")
         self._clear_rows(self.task_frame)
@@ -2980,20 +3298,7 @@ class FloatingWindowApp:
         """点击额度条时获取 Codex 额度。拖拽时不触发。"""
         if getattr(self, "drag_moved", False):
             return
-        if getattr(self, "_quota_fetching", False):
-            return
-        self._quota_fetching = True
-        self.quota_label.config(text="···", fg="#8a94a6")
-
-        def worker():
-            try:
-                resp = api_request("api/codex/quota?force=1", timeout=10)
-                quota = resp.get("quota") or {}
-            except Exception:
-                quota = {}
-            self.root.after(0, lambda: self._on_quota_fetched(quota))
-
-        threading.Thread(target=worker, daemon=True, name="AideLinkQuotaFetch").start()
+        self._fetch_quota_async(force=True, source="AideLinkQuotaFetch")
 
     def _on_quota_fetched(self, quota):
         self._quota_fetching = False
@@ -3001,6 +3306,9 @@ class FloatingWindowApp:
 
     def _maybe_fetch_quota_on_startup(self):
         """浮窗启动且首次连接成功后获取一次额度；10 分钟内重启不重复获取。"""
+        # 只在选中 Codex 时获取，非 Codex 不浪费一次请求。
+        if not self._is_codex_selected():
+            return
         try:
             last = 0.0
             if QUOTA_LAST_FETCH_FILE.exists():
@@ -3028,9 +3336,70 @@ class FloatingWindowApp:
 
         threading.Thread(target=worker, daemon=True, name="AideLinkQuotaStartup").start()
 
+    def _is_codex_selected(self):
+        return (self.selected_ide_key or "").strip().lower() == "codex"
+
+    def _start_quota_poll(self):
+        """选中 Codex 时启动顶部额度条的定时刷新；非选中或已运行则忽略。"""
+        if not self._is_codex_selected():
+            return
+        if getattr(self, "_quota_poll_after_id", None) is not None:
+            return
+        try:
+            self._quota_poll_after_id = self.root.after(
+                int(QUOTA_REFRESH_INTERVAL * 1000), self._quota_poll_tick
+            )
+        except Exception:
+            self._quota_poll_after_id = None
+
+    def _stop_quota_poll(self):
+        """取消 Codex 额度定时刷新（切走或浮窗关闭时调用）。"""
+        after_id = getattr(self, "_quota_poll_after_id", None)
+        if after_id is None:
+            return
+        try:
+            self.root.after_cancel(after_id)
+        except Exception:
+            pass
+        self._quota_poll_after_id = None
+
+    def _quota_poll_tick(self):
+        """定时器回调：到点取一次额度，然后基于是否仍选中 Codex 决定续约。"""
+        self._quota_poll_after_id = None
+        if not self._is_codex_selected():
+            return
+        self._fetch_quota_async(force=True, source="AideLinkQuotaPoll")
+        # _fetch_quota_async 内部不直接续约，由 select_ide / close 控制生命周期；
+        # 若当前仍选中 Codex，重新排程下一次。
+        if self._is_codex_selected():
+            self._start_quota_poll()
+
+    def _fetch_quota_async(self, force=True, source="AideLinkQuotaFetch"):
+        if getattr(self, "_quota_fetching", False):
+            return
+        self._quota_fetching = True
+        self.quota_label.config(text="···", fg="#8a94a6")
+
+        def worker():
+            try:
+                resp = api_request(
+                    "api/codex/quota?force=1" if force else "api/codex/quota", timeout=10
+                )
+                quota = resp.get("quota") or {}
+            except Exception:
+                quota = {}
+            self.root.after(0, lambda: self._on_quota_fetched(quota))
+
+        threading.Thread(target=worker, daemon=True, name=source).start()
+
     def select_ide(self, key):
         self.selected_ide_key = key
         self._render(self.current_model)
+        # 选中 Codex 时启动顶部额度条定时刷新；切走则取消。
+        if self._is_codex_selected():
+            self._start_quota_poll()
+        else:
+            self._stop_quota_poll()
 
     def select_tab(self, tab):
         if tab not in {"create", "manage", "tools"}:
@@ -3121,7 +3490,7 @@ class FloatingWindowApp:
 
     def _set_input_expanded(self, expanded):
         self.input_expanded = bool(expanded)
-        target_height = 120 if self.input_expanded else 58
+        target_height = self._input_shell_height_expanded if self.input_expanded else self._input_shell_height
         self.input_shell.config(height=target_height)
 
     def _auto_expand_input(self, _event=None):
@@ -4018,6 +4387,9 @@ class FloatingWindowApp:
             if hasattr(self, "root") and not getattr(self, "_startup_quota_done", False):
                 self._startup_quota_done = True
                 self._maybe_fetch_quota_on_startup()
+                # 启动时若自动选中了 Codex，直接起定时刷新。
+                if self._is_codex_selected():
+                    self._start_quota_poll()
         else:
             self._render_error(result.error or "AideLink 服务连接失败")
 
@@ -4066,7 +4438,7 @@ class FloatingWindowApp:
             x, y = default_x, default_y
         monitor = self._monitor_work_area_at(x + self.window_width // 2, y + 20)
         self._set_monitor_profile(monitor)
-        monitor_left, monitor_top, monitor_width, monitor_height = monitor
+        monitor_left, monitor_top, monitor_width, monitor_height = monitor[:4]
         max_x = monitor_left + max(0, monitor_width - self.window_width)
         max_y = monitor_top + max(0, monitor_height - min(window_height, monitor_height))
         return max(monitor_left, min(x, max_x)), max(monitor_top, min(y, max_y))
@@ -4087,25 +4459,158 @@ class FloatingWindowApp:
         monitor = ctypes.windll.user32.MonitorFromPoint(point, 2)
         info = MonitorInfo()
         info.cbSize = ctypes.sizeof(info)
-        if monitor and ctypes.windll.user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        got = ctypes.windll.user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+        if monitor and got:
             rect = info.rcWork
-            return (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top)
-        return self._virtual_screen_bounds(self.root)
+            phys_w = rect.right - rect.left
+            phys_h = rect.bottom - rect.top
+            scale = self._monitor_dpi_scale(monitor)
+            return (
+                rect.left,
+                rect.top,
+                phys_w,
+                phys_h,
+                phys_w,
+                phys_h,
+                scale,
+            )
+        return (*self._virtual_screen_bounds(self.root), 0, 0, 1.0)
+
+    @staticmethod
+    def _monitor_dpi_scale(hmonitor):
+        """返回显示器 DPI 缩放系数（96 → 1.0）。失败返回 1.0。"""
+        if os.name != "nt" or not hmonitor:
+            return 1.0
+        try:
+            shcore = ctypes.windll.shcore
+            dpi_x = wintypes.UINT()
+            dpi_y = wintypes.UINT()
+            # MDT_EFFECTIVE_DPI = 0
+            if shcore.GetDpiForMonitor(hmonitor, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y)) == 0:
+                return dpi_x.value / 96.0
+        except Exception:
+            pass
+        return 1.0
 
     def _set_monitor_profile(self, monitor):
-        _left, _top, width, height = monitor
-        if width >= 2400 or height >= 1350:
-            self.window_width = 480
-            self.min_window_height = 760
-            self.max_window_height = min(1040, max(760, height - 40))
-        elif width >= 1800 and height >= 1000:
-            self.window_width = 440
-            self.min_window_height = 680
-            self.max_window_height = min(900, max(680, height - 40))
-        else:
-            self.window_width = WINDOW_WIDTH
-            self.min_window_height = 500
-            self.max_window_height = min(720, max(500, height - 32))
+        # 按目标显示器的分辨率档位重算 ui_scale / font_boost，
+        # 覆盖进程启动时由主屏 DPI 设定的初值。
+        # 这让浮窗在 1080p / 2K / 4K 三种显示器之间拖动时
+        # 都能拿到对应档位的缩放系数，而不是被主屏 DPI 锁死。
+        previous_ui_scale = getattr(self, "ui_scale", 1.0)
+        previous_window_scale = getattr(self, "window_scale", previous_ui_scale)
+        ui_scale, font_boost = _scale_for_monitor(monitor)
+        window_scale = _window_scale_for_monitor(monitor)
+        self.window_scale = window_scale
+        scale_changed = (
+            ui_scale != getattr(self, "ui_scale", 1.0)
+            or font_boost != getattr(self, "font_boost", 1.0)
+        )
+        if scale_changed:
+            self.ui_scale = ui_scale
+            self.font_boost = font_boost
+            self._apply_scaling()
+            # 注意：不能 clear IconFactory._cache。
+            # 已创建的 tk.Button/Label 持有旧 PhotoImage 的引用，一旦 cache
+            # 被清空、Python 层失去引用，PhotoImage 被 GC 后 Tk 层 image
+            # 失效，按钮图标会变空白（表现为右上角按钮消失）。
+            # 改为只更新 scale，让后续新查询的图标用新尺寸生成；
+            # 并手动刷新 title_bar 里初始化时创建、_render 不会重建的图标。
+            try:
+                self.icons.scale = self.ui_scale
+            except Exception:
+                pass
+            try:
+                self.title_bar_height = max(28, round(40 * self.ui_scale))
+                self.title_bar.config(height=self.title_bar_height)
+            except Exception:
+                pass
+            self._refresh_title_bar_icons()
+        (
+            self.window_width,
+            self.min_window_height,
+            self.max_window_height,
+        ) = _window_profile_for_monitor(monitor)
+        # 档位切换后只把"超出上限"的窗口强制缩小到 max_window_height，
+        # 保留用户主动调小过的高度（不强制拉回 min_h），避免"每次拖动
+        # 结束窗口就被拉大"的体验。注意：geometry 形如 "744x1500-2880+196"，
+        # X/Y 可能为负，不能用 replace("-","x") 拆分，否则负号变分隔符，
+        # 坐标变正，窗口被瞬移到屏幕另一边，表现为"无法移动"。
+        try:
+            current_geo = self.root.geometry()
+            m = re.match(r"^(\d+)x(-?\d+)([+-]\d+)([+-]\d+)$", current_geo)
+            if m:
+                cur_h = int(m.group(2))
+                target_h = cur_h
+                if (
+                    previous_window_scale > 0
+                    and window_scale != previous_window_scale
+                ):
+                    target_h = round(
+                        cur_h * window_scale / previous_window_scale
+                    )
+                target_h = max(
+                    self.min_window_height,
+                    min(target_h, self.max_window_height),
+                )
+                if target_h != cur_h or int(m.group(1)) != self.window_width:
+                    self.root.geometry(
+                        f"{self.window_width}x{target_h}{m.group(3)}{m.group(4)}"
+                    )
+        except Exception:
+            pass
+        if scale_changed:
+            self._rebuild_ui_for_scale()
+
+    def _rebuild_ui_for_scale(self):
+        if not hasattr(self, "shell") or not self.shell.winfo_exists():
+            return
+        raw_input = ""
+        input_fg = "#8a94a6"
+        try:
+            raw_input = self.input_box.get("1.0", "end-1c")
+            input_fg = self.input_box.cget("fg")
+        except Exception:
+            pass
+        self.shell.destroy()
+        self._build_ui()
+        if raw_input:
+            self.input_box.delete("1.0", "end")
+            self.input_box.insert("1.0", raw_input)
+            self.input_box.config(fg=input_fg)
+
+    def _refresh_title_bar_icons(self):
+        """切换显示器档位后，刷新 title_bar 里初始化时创建、_render 不重建的图标。
+
+        _render 会重建 capability_frame 和 send_btn 的图标，但 title_bar 里的
+        pin/close/chevron 按钮只在 _build_ui 时创建一次，需要手动刷新 image。
+        """
+        try:
+            self.top_btn.config(image=self.icons.get("pin", 16, "#0867f2" if self.is_topmost else "#657084"))
+        except Exception:
+            pass
+        try:
+            self.close_btn.config(image=self.icons.get("x", 16, "#263246"))
+        except Exception:
+            pass
+        try:
+            self.chevron_label.config(image=self.icons.get("chevron_down", 13))
+        except Exception:
+            pass
+
+    def _apply_scaling(self):
+        """把当前 ui_scale / font_boost 应用到 tk scaling。
+
+        开启 DPI 感知后让 Tk 按真实 DPI 把 pt 字号渲染为物理像素：
+        既消除 DWM 位图拉伸造成的字体发虚，又保持原有视觉大小。
+        在此基础上按分辨率档位额外放大字体一点点（font_boost），
+        让高分辨率下文字更易读；坐标/控件尺寸由 ui_scale 单独缩放。
+        切换显示器档位时重新调用以刷新字号。
+        """
+        try:
+            self.root.tk.call("tk", "scaling", self.ui_scale * 96.0 / 72.0 * self.font_boost)
+        except Exception:
+            pass
 
     def _apply_monitor_layout(self):
         monitor = self._monitor_work_area_at(
@@ -4115,11 +4620,13 @@ class FloatingWindowApp:
         previous = (self.window_width, self.min_window_height, self.max_window_height)
         self._set_monitor_profile(monitor)
         changed = previous != (self.window_width, self.min_window_height, self.max_window_height)
-        self.root.minsize(min(350, self.window_width), self.min_window_height)
+        # minsize 只限制宽度，高度给个小值（如 200），避免档位的 min_window_height
+        # 在2K/4K屏过大（760/1364）时强制把用户调小过的窗口拉大，表现为
+        # "拖动松手后窗口高度跳变"。高度上限由 _set_monitor_profile 末尾的
+        # resize 逻辑单独处理。
+        self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
         if changed and self.current_model:
             self._render(self.current_model)
-        else:
-            self._ensure_window_visible(self.root.winfo_height())
         return changed
 
     def _save_window_position(self):
@@ -4193,7 +4700,7 @@ class FloatingWindowApp:
         left, top, screen_width, screen_height = self._monitor_work_area_at(
             self.root.winfo_x() + self.root.winfo_width() // 2,
             self.root.winfo_y() + 20,
-        )
+        )[:4]
         x = max(left, min(self.root.winfo_x(), left + max(0, screen_width - self.window_width)))
         y = max(top, min(self.root.winfo_y(), top + max(0, screen_height - window_height)))
         if (x, y) != (self.root.winfo_x(), self.root.winfo_y()):
@@ -4207,6 +4714,7 @@ class FloatingWindowApp:
     def close(self):
         self._save_input_draft()
         self._save_window_position()
+        self._stop_quota_poll()
         self.root.destroy()
 
     def activate(self):
@@ -4349,6 +4857,7 @@ def close_floating_window(timeout=0.5):
 
 
 def main():
+    _enable_dpi_awareness()
     instance = SingleInstance()
     if not instance.acquire():
         send_window_signal("activate")

@@ -609,15 +609,6 @@ function renderTasksData(tasks) {
 
 
 
-    // Display dispatched IDE
-
-    const ideDisplay = t.target_ide && t.target_ide !== '—' 
-
-      ? t.target_ide.toUpperCase() 
-
-      : '—';
-
-
 
     // Extract "内容"
 
@@ -754,7 +745,7 @@ function renderTasksData(tasks) {
 
       <div style="font-size:11px;color:var(--text-secondary);max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(t.response_preview || '')}">${escapeHtml(t.response_preview || '—')}</div>
 
-      ${t.target_ide && t.target_ide !== '—' ? `<div style="margin-top:2px;"><span onclick="launchIde('${escapeHtml(t.target_ide)}')" title="点击启动" style="font-size:11px;color:var(--accent-blue);cursor:pointer;">🚀 ${escapeHtml(t.target_ide.toUpperCase())}</span></div>` : ''}
+      ${t.target_ide && t.target_ide !== '—' ? `<div style="margin-top:2px;">${ideBadgeHtml(t.target_ide).replace('<span ', `<span onclick="launchIde('${escapeHtml(t.target_ide)}')" title="点击启动" style="cursor:pointer;" `)}</div>` : ''}
 
     `;
 
@@ -1359,7 +1350,7 @@ function feedbackTask(taskId) {
 
       <div style="margin-bottom:12px;font-size:12px;color:var(--text-muted);">
 
-        🎯 目标 IDE: <span style="color:var(--accent-blue);font-weight:600;">${targetIde ? targetIde.toUpperCase() : '未分配'}</span>
+        🎯 目标 IDE: <span style="display:inline-flex;align-items:center;gap:4px;font-weight:600;">${targetIde ? (ideBadgeHtml(targetIde) || `<span style="color:var(--accent-blue);">${escapeHtml(targetIde.toUpperCase())}</span>`) : '<span style="color:var(--text-muted);">未分配</span>'}</span>
 
       </div>
 

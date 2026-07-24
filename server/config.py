@@ -26,6 +26,11 @@ SETTINGS_SCHEMA = {
     "xiaomengling_model": {"type": "string", "default": "free"},
     "desktop_ide": {"type": "string", "default": "auto"},
     "desktop_ide_path": {"type": "string", "default": ""},
+    # 桌面 IDE 白名单：与安卓端 SettingsRepository.desktopIdeList 语义保持一致。
+    # - null / 缺失 → 视为"尚未初始化"，全部启用（向后兼容旧设备）。
+    # - []         → 用户主动清空，全部禁用。
+    # - 非空列表   → 仅白名单中的 key 视为启用。
+    "desktop_ide_list": {"type": "list", "default": None, "nullable": True},
     "opencode_web_urls": {"type": "object", "default": {"lan": "", "frp": ""}},
     "opencode_web_mode": {"type": "string", "default": "auto"},
     "opencode_web_connection": {"type": "string", "default": "lan"},
@@ -116,6 +121,9 @@ def load_settings() -> dict:
         for k, meta in SETTINGS_SCHEMA.items():
             v = data.get(k, meta["default"])
             t = meta["type"]
+            if meta.get("nullable") and v is None:
+                clean[k] = None
+                continue
             if t == "boolean" and not isinstance(v, bool):
                 v = meta["default"]
             elif t == "integer" and not isinstance(v, int):
@@ -140,6 +148,9 @@ def save_settings(data: dict) -> bool:
         if k not in data:
             continue
         v = data[k]
+        if meta.get("nullable") and v is None:
+            clean[k] = None
+            continue
         if meta["type"] == "boolean" and not isinstance(v, bool):
             continue
         if meta["type"] == "integer" and not isinstance(v, int):
@@ -152,3 +163,55 @@ def save_settings(data: dict) -> bool:
             continue
         clean[k] = v
     return safe_write_json(SETTINGS_FILE, clean)
+
+
+def desktop_ide_allowlist(settings: dict) -> list[str] | None:
+    """返回 desktop_ide_list 的当前状态。
+
+    返回值用于区分"未初始化"与"用户主动清空"：
+    - None → 字段不存在或为 None（未初始化），调用方应**全部启用**。
+    - []   → 用户主动清空，调用方应**全部禁用**。
+    - list → 仅白名单中的 key 视为启用。
+    """
+    if not isinstance(settings, dict):
+        return None
+    raw = settings.get("desktop_ide_list", None)
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        return None
+    return [str(x) for x in raw if isinstance(x, (str,))]
+
+
+def is_ide_enabled(settings: dict, ide_key: str) -> bool:
+    """判断某个 IDE key 当前是否被启用。
+
+    - 未初始化（None）→ 全部启用（向后兼容旧设备）。
+    - 已初始化（list，**含空列表**）→ 仅当 key 在白名单中才视为启用。
+    """
+    allow = desktop_ide_allowlist(settings)
+    if allow is None:
+        return True
+    return ide_key in allow
+
+
+def apply_ide_allow_change(settings: dict, all_known_keys: list[str], ide_key: str, enabled: bool) -> list[str]:
+    """根据 IDE 启用态返回新的 desktop_ide_list（已初始化形态）。
+
+    - 若 allowlist 尚未初始化（None）：以"全量已知 IDE"为基线，再翻转目标 key。
+    - 若已初始化：在当前列表上翻转目标 key 的存在与否。
+
+    调用方需自行把 desktop_ide_list 写回 settings，使白名单进入"已初始化"状态。
+    """
+    allow = desktop_ide_allowlist(settings)
+    if allow is None:
+        base = [str(k) for k in (all_known_keys or []) if k]
+    else:
+        base = [str(k) for k in allow if k]
+    if enabled:
+        if ide_key not in base:
+            base.append(ide_key)
+    else:
+        base = [k for k in base if k != ide_key]
+    return base
+
