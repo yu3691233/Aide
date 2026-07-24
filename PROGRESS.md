@@ -23,9 +23,9 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | AI 协作层 | ✅ 可用，继续优化 | 支持任务派发、IDE 注入、模型调用、反馈通知等流程 |
 | 文档治理 | 🔄 进行中 | `TECH_DEBT.md` 已建立，`PROGRESS.md` 已精简为当前状态文档 |
 
-### 当前版本：0.9.17（Windows 产品化发布候选）
+### 当前版本：1.0.10（浮窗稳定性 / 跨屏体验）
 
-- **版本号**：`version.json` = 1.0.9；Android `versionCode` = 80，`versionName` = "1.0.9"
+- **版本号**：`version.json` = 1.0.10；Android `versionCode` = 81，`versionName` = "1.0.10"
 - **Windows 安装方式**：Release 安装包优先；内置 Python 运行时、依赖锁定、安装/卸载自检和单一托盘互斥已纳入发布流程。
 - **基线 tag**：`v0.8.0-productization-baseline`
 - **用途**：产品化工作（见 `docs/productization/productization-plan.md`）的回滚锚点。任何阶段把功能改坏时，`git checkout v0.8.0-productization-baseline` 可精确回到此基线。
@@ -267,6 +267,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | 2026-07-19 | 修复 wake_screen 误触 manager 重启：移除鼠标右键 + Enter 组合，仅保留 SetThreadExecutionState + 鼠标相对移动 | Trae |
 | 2026-07-19 | 修复关显示器后派发失败：ensure_screen_unlocked 改为无条件调用 wake_screen；新增 App 关闭显示器功能与 /screen/off 端点 | Trae |
 | 2026-07-19 | 修复方向锁定被关闭：server 安装后用 monkey 启动 App 会注入系统事件触发旋转，改用 cmd package resolve-activity + am start；版本升级到 1.0.4（versionCode 75） | Trae |
+| 2026-07-24 | 浮窗跨屏稳定性：手工调整大小落盘改为占显示器工作区比例（跨屏同比例）、拖动闪退改为 after_idle 延迟重建 UI、`SetWindowPos` 句柄失效用 `IsWindow` 校验、resize 按钮空白修复、状态栏跨屏重建保留、退出 resize 后标题栏拖动保留；Server 测试 89 通过；版本升级到 1.0.10（versionCode 81） | Codex |
 | 2026-07-23 | 项目界面地图接入运行态优先采集：Android 复用 UiAutomator，Windows 使用 UI Automation/原生控件树并回退源码扫描；浮窗组件定位可直接消费运行态边界与标识 | Codex |
 | 2026-07-23 | 浮窗创建任务改为项目级“修改目标池”：组件可长期保留、一键插入底部输入框；智能提示词按钮在未选目标时先从地图推荐候选，选定后再按需优化表达 | Codex |
 ```

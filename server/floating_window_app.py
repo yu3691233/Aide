@@ -62,17 +62,137 @@ def _geometry_for_monitor(monitor):
     )
 
 
-def _set_window_rect(hwnd, x, y, w, h):
-    """用 SetWindowPos 把窗口精确摆到虚拟屏坐标（支持负坐标，绕过 Tk geometry 的限制）。"""
+def _clamp_size(value, minimum, maximum, fallback):
     try:
-        user32 = ctypes.windll.user32
+        v = int(round(value))
+    except Exception:
+        return int(fallback)
+    return max(int(minimum), min(v, int(maximum)))
+
+
+# ctypes: 在模块加载时一次性配置函数签名，避免拖动过程中频繁重绑 argtypes
+# 触发原生层异常。同时提供 IsWindow 以校验跨 DPI 拖动时根窗口句柄是否仍然有效。
+_SET_WINDOW_POS = None
+_IS_WINDOW = None
+if os.name == "nt":
+    try:
+        _set_window_pos = ctypes.windll.user32.SetWindowPos
+        _set_window_pos.argtypes = (
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        )
+        _set_window_pos.restype = wintypes.BOOL
+        _is_window = ctypes.windll.user32.IsWindow
+        _is_window.argtypes = (wintypes.HWND,)
+        _is_window.restype = wintypes.BOOL
+        _IS_WINDOW = _is_window
+    except (AttributeError, OSError):
+        _set_window_pos = None
+        _IS_WINDOW = None
+
+
+def _set_window_rect(hwnd, x, y, w, h):
+    """用 SetWindowPos 把窗口精确摆到虚拟屏坐标（支持负坐标，绕过 Tk geometry 的限制）。
+
+    跨 DPI 显示器拖动时，根窗口可能被 DWM 重建；先用 IsWindow 验证句柄，避免
+    向失效句柄发起原生调用导致进程被静默终止（曾出现拖动跨屏闪退的现象）。
+    """
+    if _set_window_pos is None:
+        return
+    try:
+        handle = int(hwnd)
+    except (TypeError, ValueError):
+        return
+    if not handle:
+        return
+    if _IS_WINDOW is not None:
+        try:
+            if not _IS_WINDOW(handle):
+                return
+        except Exception:
+            pass
+    try:
         SWP_NOACTIVATE = 0x10
         SWP_SHOWWINDOW = 0x40
-        user32.SetWindowPos(int(hwnd), -1, int(x), int(y), int(w), int(h),
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        _set_window_pos(
+            handle,
+            -1,
+            int(x),
+            int(y),
+            int(w),
+            int(h),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        )
     except Exception:
         pass
 
+
+def _toplevel_window_handle(window):
+    if os.name != "nt":
+        return window.winfo_id()
+    client_handle = window.winfo_id()
+    try:
+        get_ancestor = ctypes.windll.user32.GetAncestor
+        get_ancestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        get_ancestor.restype = wintypes.HWND
+        root_handle = get_ancestor(int(client_handle), 2)
+        if root_handle:
+            return root_handle
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+    try:
+        frame_handle = window.wm_frame()
+        return int(str(frame_handle), 0)
+    except (AttributeError, TypeError, ValueError):
+        return client_handle
+
+
+def _begin_native_window_drag(window):
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.ReleaseCapture()
+        send_message = user32.SendMessageW
+        send_message.argtypes = (
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        )
+        send_message.restype = wintypes.LPARAM
+        send_message(
+            int(_toplevel_window_handle(window)),
+            0x00A1,
+            2,
+            0,
+        )
+        return True
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _install_window_exception_logger():
+    """把未捕获异常写到 state/_fw_err.log，方便排查闪退。"""
+    import logging
+    import sys
+    from pathlib import Path as _P
+    if os.name != "nt":
+        return
+    try:
+        log_path = _P(__file__).resolve().parent / "state" / "_fw_err.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(log_path, encoding="utf-8")
+        handler.setLevel(logging.ERROR)
+        logging.basicConfig(level=logging.ERROR, handlers=[handler], force=True)
+        sys.excepthook = lambda et, ev, tb: logging.error("uncaught", exc_info=(et, ev, tb))
+    except Exception:
+        pass
 
 def _fetch_monitors():
     """从 AideLink 桥接服务获取显示器列表（复用 /screenshot/monitors）。
@@ -475,6 +595,14 @@ class FloatingWindowApp:
         self.refresh_seconds = refresh_seconds
         self.drag_start = (0, 0)
         self.drag_moved = False
+        self.is_dragging = False
+        self.native_drag_started = False
+        self.resize_mode = False
+        self.is_resizing = False
+        self.resize_edge = None
+        self.resize_origin = None
+        self.user_size_override_dip = None
+        self.user_size_dirty = False
         self.is_topmost = True
         self.selected_ide_key = None
         self.selected_surface = None
@@ -528,7 +656,7 @@ class FloatingWindowApp:
         self.root.after(
             0,
             lambda: _set_window_rect(
-                self.root.winfo_id(),
+                _toplevel_window_handle(self.root),
                 default_x,
                 default_y,
                 self.window_width,
@@ -539,9 +667,25 @@ class FloatingWindowApp:
         self.root.bind("<Configure>", self._schedule_monitor_sync, add="+")
         self.root.after(0, self._enable_rounded_window)
         self._build_ui()
+        self.root.bind("<ButtonPress-1>", self._on_title_pointer_press, add="+")
+        self.root.bind("<B1-Motion>", self._on_title_pointer_motion, add="+")
+        self.root.bind("<ButtonRelease-1>", self._on_title_pointer_release, add="+")
         self._restore_input_draft()
         self.root.after(25, self._drain_ui_callbacks)
         self.refresh()
+        # 兼容 object.__new__ 派生的测试实例。
+        self.user_size_override_dip = getattr(self, 'user_size_override_dip', None)
+        self.user_size_dirty = getattr(self, 'user_size_dirty', False)
+        self.resize_mode = getattr(self, 'resize_mode', False)
+        self.is_resizing = getattr(self, 'is_resizing', False)
+        self.resize_edge = getattr(self, 'resize_edge', None)
+        self.resize_origin = getattr(self, 'resize_origin', None)
+        self.resize_button = getattr(self, 'resize_button', None)
+        self.resize_handles = getattr(self, 'resize_handles', [])
+        self.resize_grip = getattr(self, 'resize_grip', None)
+        self.resize_edge_px = getattr(self, 'resize_edge_px', 6)
+        self.is_dragging = getattr(self, 'is_dragging', False)
+        self.native_drag_started = getattr(self, 'native_drag_started', False)
         self._start_signal_server()
         self._schedule_refresh()
 
@@ -564,16 +708,11 @@ class FloatingWindowApp:
         self.title_bar = tk.Frame(shell, bg=card, height=self.title_bar_height, highlightthickness=0)
         self.title_bar.pack(fill="x")
         self.title_bar.pack_propagate(False)
-        self.title_bar.bind("<ButtonPress-1>", self._start_drag)
-        self.title_bar.bind("<B1-Motion>", self._drag)
-        self.title_bar.bind("<ButtonRelease-1>", self._finish_drag)
 
         project_box = tk.Frame(self.title_bar, bg=card, highlightthickness=0)
         project_box.pack(side="left", padx=8, pady=2)
         self.title_label = tk.Label(project_box, text=WINDOW_TITLE_FALLBACK, fg=text, bg=card, font=("Microsoft YaHei UI", 10, "bold"), anchor="w", padx=4)
         self.title_label.pack(side="left", ipady=7)
-        self.title_label.bind("<ButtonPress-1>", self._start_drag)
-        self.title_label.bind("<B1-Motion>", self._drag)
         self.title_label.bind("<ButtonRelease-1>", self._open_project_picker)
         self.chevron_label = tk.Label(project_box, image=self.icons.get("chevron_down", 13), bg=card)
         self.chevron_label.pack(side="left", padx=(0, 6))
@@ -598,8 +737,6 @@ class FloatingWindowApp:
         )
         self.quota_label.pack(side="left")
         for widget in (self.quota_frame, self.quota_prefix, self.quota_canvas, self.quota_label):
-            widget.bind("<ButtonPress-1>", self._start_drag)
-            widget.bind("<B1-Motion>", self._drag)
             widget.bind("<ButtonRelease-1>", self._on_quota_click)
 
         actions = tk.Frame(self.title_bar, bg=card, highlightthickness=0)
@@ -1298,6 +1435,15 @@ class FloatingWindowApp:
             ("组件定位", "globe", self.open_prompt_component_locator),
             ("设置", "settings", self.open_settings),
         )
+        # "调整浮窗大小" 切换按钮：在外面单独处理，因为 command 里要读 self.resize_mode。
+        self.resize_button = self._rounded_button(
+            self.task_frame, "调整浮窗大小", lambda: self.toggle_resize_mode(),
+            width=104, height=34, fill=("#e9f1ff" if self.resize_mode else "#ffffff"),
+            outline=("#0867f2" if self.resize_mode else "#dbe2ea"),
+            fg=("#0867f2" if self.resize_mode else "#3f4d63"),
+            bold=self.resize_mode, font_size=8, icon_name="resize", icon_size=14, radius=10,
+        )
+        self.resize_button.pack(side="left", padx=(0, 5), pady=3)
         for label, icon, command in tools:
             button = self._rounded_button(
                 self.task_frame, label, command,
@@ -4234,6 +4380,9 @@ class FloatingWindowApp:
         if result.ok:
             signature = json.dumps(result.model, ensure_ascii=False, sort_keys=True, default=str)
             if self.connection_failed or signature != self.last_render_signature:
+                # 之前断过连：刷出绿色提示让用户知道恢复了，再清空避免后续也一直挂着。
+                if self.connection_failed:
+                    self._set_status("AideLink 服务已恢复连接", "#239957", 1800)
                 self.connection_failed = False
                 self.last_render_signature = signature
                 self._render(result.model)
@@ -4253,8 +4402,29 @@ class FloatingWindowApp:
         self.refresh()
         self._schedule_refresh()
 
+    def _pointer_is_in_title_bar(self, event):
+        return (
+            self.root.winfo_y()
+            <= event.y_root
+            < self.root.winfo_y() + self.title_bar_height
+        )
+
+    def _on_title_pointer_press(self, event):
+        if self._pointer_is_in_title_bar(event):
+            self._start_drag(event)
+
+    def _on_title_pointer_motion(self, event):
+        if self.is_dragging:
+            self._drag(event)
+
+    def _on_title_pointer_release(self, _event):
+        if self.is_dragging or self.native_drag_started:
+            self._finish_drag()
+
     def _start_drag(self, event):
         self.drag_moved = False
+        self.is_dragging = True
+        self.native_drag_started = False
         self.drag_start = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _schedule_monitor_sync(self, event=None):
@@ -4269,6 +4439,10 @@ class FloatingWindowApp:
 
     def _sync_monitor_layout(self):
         self.monitor_sync_after_id = None
+        # 拖动 / 缩放过程中绝不允许 <Configure> 触发自动布局：会通过
+        # _render -> self.root.geometry(...) 把用户手动改的尺寸瞬间打回原形。
+        if getattr(self, 'is_dragging', False) or getattr(self, 'is_resizing', False):
+            return
         self._apply_monitor_layout()
 
     def _drag(self, event):
@@ -4276,7 +4450,7 @@ class FloatingWindowApp:
         x = event.x_root - self.drag_start[0]
         y = event.y_root - self.drag_start[1]
         _set_window_rect(
-            self.root.winfo_id(),
+            _toplevel_window_handle(self.root),
             x,
             y,
             self.root.winfo_width(),
@@ -4284,6 +4458,8 @@ class FloatingWindowApp:
         )
 
     def _finish_drag(self, _event=None):
+        self.is_dragging = False
+        self.native_drag_started = False
         if self.drag_moved:
             self._apply_monitor_layout()
             self._save_window_position()
@@ -4307,6 +4483,17 @@ class FloatingWindowApp:
         try:
             state = json.loads(WINDOW_STATE_FILE.read_text(encoding="utf-8"))
             x, y = int(state["x"]), int(state["y"])
+            frac_w = state.get("width_frac")
+            frac_h = state.get("height_frac")
+            if isinstance(frac_w, (int, float)) and isinstance(frac_h, (int, float)):
+                self.user_size_override_dip = (float(frac_w), float(frac_h))
+            else:
+                # 兼容旧格式：width_dip/height_dip 是绝对 DIP 值（>1）。
+                # 按当前显示器工作区在第一次 _resolve_size_fractions 时迁移。
+                old_w = state.get("width_dip")
+                old_h = state.get("height_dip")
+                if isinstance(old_w, (int, float)) and isinstance(old_h, (int, float)):
+                    self.user_size_override_dip = (float(old_w), float(old_h))
         except (OSError, KeyError, TypeError, ValueError):
             x, y = default_x, default_y
         monitor = self._monitor_work_area_at(x + self.window_width // 2, y + 20)
@@ -4369,6 +4556,40 @@ class FloatingWindowApp:
             pass
         return 1.0
 
+    def _resolve_size_fractions(self, monitor, geometry):
+        """把 user_size_override_dip 转成「占当前显示器工作区比例（0-1）」。
+
+        新格式：user_size_override_dip 本身就是 (frac_w, frac_h)，直接返回。
+        老格式：值是绝对 DIP（>1 的逻辑像素数），按当前显示器工作区换算成比例，
+        并把换算结果写回 self.user_size_override_dip 以便下次直接命中。
+        """
+        try:
+            frac_w, frac_h = self.user_size_override_dip
+        except Exception:
+            return None
+        try:
+            # 新格式：两个值都在 [0, 1]
+            if 0.0 <= frac_w <= 1.0 and 0.0 <= frac_h <= 1.0:
+                return float(frac_w), float(frac_h)
+        except (TypeError, ValueError):
+            return None
+        # 老格式：按当前显示器工作区换算
+        ui_scale = max(1e-6, float(getattr(self, 'ui_scale', 1.0)))
+        work_w_logical = max(1.0, float(monitor[2]) / ui_scale)
+        work_h_logical = max(1.0, float(monitor[3]) / ui_scale)
+        try:
+            new_frac_w = max(0.0, min(1.0, float(frac_w) / work_w_logical))
+            new_frac_h = max(0.0, min(1.0, float(frac_h) / work_h_logical))
+        except (TypeError, ValueError):
+            return None
+        self.user_size_override_dip = (new_frac_w, new_frac_h)
+        self.user_size_dirty = True
+        try:
+            self._save_window_position()
+        except Exception:
+            pass
+        return new_frac_w, new_frac_h
+
     def _set_monitor_profile(self, monitor):
         geometry = _geometry_for_monitor(monitor)
         ui_scale = geometry.ui_scale
@@ -4406,6 +4627,34 @@ class FloatingWindowApp:
         self.min_window_height = geometry.min_height
         self.max_window_height = geometry.max_height
         self.target_window_height = geometry.height
+        # 用户在工具 Tab 里手动拖边框改的尺寸：存的是「占当前显示器工作区的
+        # 比例（0-1）」，跨屏时按相同比例应用，避免 200% 屏上窗口被放大一倍。
+        # 老版本存的是绝对 DIP 值（>1 的数字），按比例语义兼容：第一次跨屏
+        # 应用时按当前显示器工作区换算成比例并持久化回 state。
+        if getattr(self, 'user_size_override_dip', None) and not getattr(self, 'is_resizing', False):
+            frac_w, frac_h = self._resolve_size_fractions(monitor, geometry)
+            work_w = int(monitor[2])
+            work_h = int(monitor[3])
+            new_w = int(round(work_w * frac_w))
+            new_h = int(round(work_h * frac_h))
+            new_w = max(geometry.min_width, min(new_w, geometry.max_width))
+            new_h = max(geometry.min_height, min(new_h, geometry.max_height))
+            if new_w != geometry.width or new_h != geometry.height:
+                geometry = type(geometry)(
+                    dpi=geometry.dpi, ui_scale=geometry.ui_scale,
+                    width=new_w, height=new_h,
+                    min_width=geometry.min_width,
+                    max_width=geometry.max_width,
+                    min_height=geometry.min_height,
+                    max_height=geometry.max_height,
+                )
+                self.window_width = geometry.width
+                self.min_window_height = geometry.min_height
+                self.max_window_height = geometry.max_height
+                self.target_window_height = geometry.height
+                self.root.minsize(
+                    min(int(350 * self.ui_scale), self.window_width), 200
+                )
         try:
             root_width = int(self.root.winfo_width())
         except (AttributeError, TypeError, ValueError):
@@ -4427,14 +4676,49 @@ class FloatingWindowApp:
                 ),
             )
             _set_window_rect(
-                self.root.winfo_id(),
+                _toplevel_window_handle(self.root),
                 x,
                 y,
                 geometry.width,
                 geometry.height,
             )
         if scale_changed:
-            self._rebuild_ui_for_scale()
+            self._schedule_ui_rebuild()
+
+    def _schedule_ui_rebuild(self):
+        """延迟到下一帧事件循环再重建 UI，避免在拖动 / 缩放事件回调里直接
+        destroy+rebuild Tk 组件导致的原生句柄失效闪退。
+
+        多次触发会被合并为单次重建（_rebuild_pending 标志）。
+        """
+        # 拖动或正在缩放时，绝对不能在回调内销毁 shell；统一推后到下一帧。
+        if getattr(self, 'is_dragging', False) or getattr(self, 'is_resizing', False):
+            self._rebuild_pending = True
+            return
+        if getattr(self, '_rebuild_pending', False):
+            return
+        self._rebuild_pending = True
+
+        def _do_rebuild():
+            self._rebuild_pending = False
+            # 如果重建前又开始拖动 / 缩放，再推后一帧。
+            if getattr(self, 'is_dragging', False) or getattr(self, 'is_resizing', False):
+                try:
+                    self.root.after(20, _do_rebuild)
+                except Exception:
+                    pass
+                self._rebuild_pending = True
+                return
+            try:
+                self._rebuild_ui_for_scale()
+            except Exception:
+                pass
+
+        try:
+            self.root.after_idle(_do_rebuild)
+        except Exception:
+            # root 已经被销毁时（关闭流程中），直接放弃重建。
+            self._rebuild_pending = False
 
     def _rebuild_ui_for_scale(self):
         if not hasattr(self, "shell") or not self.shell.winfo_exists():
@@ -4446,12 +4730,34 @@ class FloatingWindowApp:
             input_fg = self.input_box.cget("fg")
         except Exception:
             pass
+        # 保存当前 status 文字 + 颜色。重建后会用新创建的 status_label 替换，
+        # 不保存就会回退到 _build_ui 的占位文字「正在连接 AideLink 服务...」，
+        # 用户跨屏切档后看起来像「一直正在连接」。
+        saved_status = getattr(self, "status_detail", "") or ""
+        saved_color = "#657084"
+        try:
+            if getattr(self, "status_label", None) is not None:
+                saved_color = self.status_label.cget("fg")
+        except Exception:
+            pass
         self.shell.destroy()
         self._build_ui()
         if raw_input:
             self.input_box.delete("1.0", "end")
             self.input_box.insert("1.0", raw_input)
             self.input_box.config(fg=input_fg)
+        # 重建后的 widget 实例需要重新填充模型内容（IDE 列表 / 任务列表 / 状态）。
+        # _render 末尾会 _set_status("")，所以这里先 render 再恢复旧 status。
+        if getattr(self, "current_model", None):
+            try:
+                self._render(self.current_model)
+            except Exception:
+                pass
+        if saved_status:
+            try:
+                self._set_status(saved_status, saved_color)
+            except Exception:
+                pass
 
     def _refresh_title_bar_icons(self):
         """切换显示器档位后，刷新 title_bar 里初始化时创建、_render 不重建的图标。
@@ -4492,15 +4798,26 @@ class FloatingWindowApp:
         self._set_monitor_profile(monitor)
         changed = previous != (self.window_width, self.min_window_height, self.max_window_height)
         self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
-        if changed and self.current_model:
+        # 拖动 / 缩放时跳过 _render，避免 self.root.geometry(...) 把用户尺寸打回原形。
+        if (
+            changed
+            and self.current_model
+            and not getattr(self, 'is_dragging', False)
+            and not getattr(self, 'is_resizing', False)
+        ):
             self._render(self.current_model)
         return changed
 
     def _save_window_position(self):
-        self._update_window_state(
-            x=self.root.winfo_x(),
-            y=self.root.winfo_y(),
-        )
+        fields = {
+            "x": self.root.winfo_x(),
+            "y": self.root.winfo_y(),
+        }
+        if getattr(self, 'user_size_dirty', False) and getattr(self, 'user_size_override_dip', None):
+            fields["width_frac"] = self.user_size_override_dip[0]
+            fields["height_frac"] = self.user_size_override_dip[1]
+            self.user_size_dirty = False
+        self._update_window_state(**fields)
 
     @staticmethod
     def _read_window_state():
@@ -4572,6 +4889,286 @@ class FloatingWindowApp:
         y = max(top, min(self.root.winfo_y(), top + max(0, screen_height - window_height)))
         if (x, y) != (self.root.winfo_x(), self.root.winfo_y()):
             self.root.geometry(f"+{x}+{y}")
+
+    def toggle_resize_mode(self):
+        self.resize_mode = not getattr(self, 'resize_mode', False)
+        if getattr(self, 'resize_mode', False):
+            # 重要：Motion / ButtonPress-1 / B1-Motion / ButtonRelease-1 这些序列
+            # 上还绑着标题栏拖动逻辑，不能用 unbind() 全清（会把标题栏拖动也
+            # 卸载，导致退出 resize 模式后无法拖动窗口，只能重启浮窗）。
+            # resize 处理器内部已经用 resize_mode / is_resizing 做门控，
+            # 直接复用同一组绑定即可。
+            self.root.bind("<Motion>", self._on_resize_hover, add="+")
+            self.root.bind("<ButtonPress-1>", self._on_resize_click, add="+")
+            self.root.bind("<B1-Motion>", self._on_resize_motion, add="+")
+            self.root.bind("<ButtonRelease-1>", self._on_resize_release, add="+")
+            self.root.bind("<Escape>", self._exit_resize_from_escape, add="+")
+            self._set_status("把鼠标移到浮窗边缘，按住拖动调整大小，按 Esc 退出", "#0867f2")
+        else:
+            # 退出 resize 模式：清理状态、光标复位、底部提示文字清空。
+            # 共享序列的绑定保持不变，依靠 resize_mode / is_resizing 标志让
+            # resize 处理器成为 no-op。
+            try:
+                self.root.config(cursor="")
+            except Exception:
+                pass
+            self.is_resizing = False
+            self.resize_edge = None
+            self.resize_origin = None
+            try:
+                self._set_status("")
+            except Exception:
+                pass
+        self._sync_resize_button()
+
+    def _exit_resize_from_escape(self, _event=None):
+        if getattr(self, 'resize_mode', False):
+            self.toggle_resize_mode()
+
+    # 命中区常量：与 Win32 HTLEFT/HTRIGHT/HTTOP/HTBOTTOM/HT* 相同数值
+    HT_LEFT = 10
+    HT_RIGHT = 11
+    HT_TOP = 12
+    HT_TOPLEFT = 13
+    HT_TOPRIGHT = 14
+    HT_BOTTOM = 15
+    HT_BOTTOMLEFT = 16
+    HT_BOTTOMRIGHT = 17
+
+    def _edge_at(self, x_root, y_root):
+        try:
+            win_x = self.root.winfo_rootx()
+            win_y = self.root.winfo_rooty()
+            win_w = self.root.winfo_width()
+            win_h = self.root.winfo_height()
+        except Exception:
+            return None
+        edge = max(4, int(round(6 * max(1.0, self.ui_scale))))
+        on_left = (x_root - win_x) <= edge
+        on_right = (win_x + win_w - x_root) <= edge
+        on_top = (y_root - win_y) <= edge
+        on_bottom = (win_y + win_h - y_root) <= edge
+        if on_top and on_left:
+            return self.HT_TOPLEFT
+        if on_top and on_right:
+            return self.HT_TOPRIGHT
+        if on_bottom and on_left:
+            return self.HT_BOTTOMLEFT
+        if on_bottom and on_right:
+            return self.HT_BOTTOMRIGHT
+        if on_left:
+            return self.HT_LEFT
+        if on_right:
+            return self.HT_RIGHT
+        if on_top:
+            return self.HT_TOP
+        if on_bottom:
+            return self.HT_BOTTOM
+        return None
+
+    def _on_resize_hover(self, event):
+        if not getattr(self, 'resize_mode', False):
+            return
+        edge = self._edge_at(event.x_root, event.y_root)
+        cursor = {
+            self.HT_LEFT: "sb_h_double_arrow",
+            self.HT_RIGHT: "sb_h_double_arrow",
+            self.HT_TOP: "sb_v_double_arrow",
+            self.HT_BOTTOM: "sb_v_double_arrow",
+            self.HT_TOPLEFT: "size_nw_se",
+            self.HT_TOPRIGHT: "size_ne_sw",
+            self.HT_BOTTOMLEFT: "size_ne_sw",
+            self.HT_BOTTOMRIGHT: "size_nw_se",
+        }.get(edge, "")
+        try:
+            self.root.config(cursor=cursor)
+        except Exception:
+            pass
+
+    def _on_resize_click(self, event):
+        if not getattr(self, 'resize_mode', False):
+            return
+        edge = self._edge_at(event.x_root, event.y_root)
+        if edge is None:
+            return
+        # 进入手动 resize：记录起始几何，鼠标移动时根据 edge 方向调整窗口尺寸。
+        try:
+            win_x = self.root.winfo_x()
+            win_y = self.root.winfo_y()
+            win_w = self.root.winfo_width()
+            win_h = self.root.winfo_height()
+        except Exception:
+            return "break"
+        # 限制最大尺寸到当前显示器工作区。
+        try:
+            monitor = self._monitor_work_area_at(
+                win_x + win_w // 2, win_y + 20
+            )
+            max_w = max(int(280 * self.ui_scale), int(monitor[2]))
+            max_h = max(int(180 * self.ui_scale), int(monitor[3]))
+        except Exception:
+            max_w = win_w
+            max_h = win_h
+        self.is_resizing = True
+        self.resize_edge = edge
+        self.resize_origin = {
+            "mouse_x": event.x_root,
+            "mouse_y": event.y_root,
+            "win_x": win_x,
+            "win_y": win_y,
+            "win_w": win_w,
+            "win_h": win_h,
+            "max_w": max_w,
+            "max_h": max_h,
+        }
+        return "break"
+
+    def _on_resize_motion(self, event):
+        if not getattr(self, 'is_resizing', False):
+            return
+        origin = getattr(self, 'resize_origin', None)
+        edge = getattr(self, 'resize_edge', None)
+        if not origin or edge is None:
+            return
+        dx = event.x_root - origin['mouse_x']
+        dy = event.y_root - origin['mouse_y']
+        # 最小尺寸：350 x 200 DIP，换算到当前 DPI
+        try:
+            min_w = max(int(280 * self.ui_scale), int(350 * self.ui_scale))
+            min_h = max(int(180 * self.ui_scale), int(200 * self.ui_scale))
+        except Exception:
+            min_w, min_h = 280, 180
+        max_w = origin['max_w']
+        max_h = origin['max_h']
+        x = origin['win_x']
+        y = origin['win_y']
+        w = origin['win_w']
+        h = origin['win_h']
+        # 根据命中的 edge / corner 决定哪些边参与调整。
+        if edge in (self.HT_LEFT, self.HT_TOPLEFT, self.HT_BOTTOMLEFT):
+            new_x = origin['win_x'] + dx
+            new_w = origin['win_w'] - dx
+            if new_w < min_w:
+                new_w = min_w
+                new_x = origin['win_x'] + (origin['win_w'] - min_w)
+            elif new_w > max_w:
+                new_w = max_w
+                new_x = origin['win_x'] + (origin['win_w'] - max_w)
+            x, w = new_x, int(new_w)
+        if edge in (self.HT_RIGHT, self.HT_TOPRIGHT, self.HT_BOTTOMRIGHT):
+            new_w = origin['win_w'] + dx
+            new_w = max(min_w, min(int(new_w), max_w))
+            w = int(new_w)
+        if edge in (self.HT_TOP, self.HT_TOPLEFT, self.HT_TOPRIGHT):
+            new_y = origin['win_y'] + dy
+            new_h = origin['win_h'] - dy
+            if new_h < min_h:
+                new_h = min_h
+                new_y = origin['win_y'] + (origin['win_h'] - min_h)
+            elif new_h > max_h:
+                new_h = max_h
+                new_y = origin['win_y'] + (origin['win_h'] - max_h)
+            y, h = new_y, int(new_h)
+        if edge in (self.HT_BOTTOM, self.HT_BOTTOMLEFT, self.HT_BOTTOMRIGHT):
+            new_h = origin['win_h'] + dy
+            new_h = max(min_h, min(int(new_h), max_h))
+            h = int(new_h)
+        try:
+            _set_window_rect(
+                _toplevel_window_handle(self.root),
+                x,
+                y,
+                w,
+                h,
+            )
+        except Exception:
+            pass
+        # 同步窗口当前的窗口宽高变量，供 save 时读取 DIP。
+        self.window_width = w
+        self.target_window_height = h
+
+    def _on_resize_release(self, _event):
+        if not getattr(self, 'is_resizing', False):
+            return
+        # 落盘「占当前显示器工作区的比例（0-1）」，跨屏时按相同比例应用，
+        # 避免 200% 屏上窗口被乘 ui_scale 放大一倍。
+        try:
+            w = int(self.root.winfo_width())
+            h = int(self.root.winfo_height())
+            monitor = self._monitor_work_area_at(
+                self.root.winfo_x() + w // 2,
+                self.root.winfo_y() + 20,
+            )
+            work_w = max(1, int(monitor[2]))
+            work_h = max(1, int(monitor[3]))
+            self.user_size_override_dip = (
+                max(0.0, min(1.0, w / work_w)),
+                max(0.0, min(1.0, h / work_h)),
+            )
+            self.user_size_dirty = True
+            self._save_window_position()
+        except Exception:
+            pass
+        self.is_resizing = False
+        self.resize_edge = None
+        self.resize_origin = None
+
+
+    def _sync_resize_button(self):
+        """resize 模式切换时刷新按钮外观。
+
+        之前用 btn.delete("all") + 重新画 rect + itemconfigure 旧 _text_item，
+        但 delete("all") 已经把 text/image 删掉了，itemconfigure 落到不存在的
+        item 上静默失败 -> 按钮变空白。改为原地 itemconfigure 已有的 items。
+        """
+        btn = getattr(self, "resize_button", None)
+        if btn is None or not btn.winfo_exists():
+            return
+        active = getattr(self, 'resize_mode', False)
+        fill = "#e9f1ff" if active else "#ffffff"
+        outline = "#0867f2" if active else "#dbe2ea"
+        fg = "#0867f2" if active else "#3f4d63"
+        # 圆角矩形：先尝试原地更新，shape_item 不存在时（如首次调用）才画一个。
+        shape = getattr(btn, "_shape_item", None)
+        if shape is not None:
+            try:
+                btn.itemconfigure(shape, fill=fill, outline=outline)
+            except Exception:
+                shape = None
+        if shape is None:
+            radius = getattr(btn, "_radius", 10) or 10
+            try:
+                width = int(btn.cget("width"))
+                height = int(btn.cget("height"))
+            except Exception:
+                width, height = 120, 28
+            btn._shape_item = self._draw_round_rect(
+                btn, 1, 1, width - 1, height - 1, radius,
+                fill=fill, outline=outline, width=1,
+            )
+        # 文字：原地改 fill，保留原 item 不重建（避免闪烁/空白）
+        text_item = getattr(btn, "_text_item", None)
+        if text_item is not None:
+            try:
+                btn.itemconfigure(text_item, fill=fg)
+            except Exception:
+                pass
+        # 图标：用当前 fg 重新生成并替换已有 image item 的 image 属性
+        name = getattr(btn, "_icon_name", None)
+        if name:
+            try:
+                icon = self.icons.get(name, getattr(btn, "_icon_size", 14), fg)
+                btn._icon_image = icon
+                items = btn.find_all()
+                image_items = [item for item in items if btn.type(item) == "image"]
+                for item in image_items:
+                    btn.itemconfigure(item, image=icon)
+            except Exception:
+                pass
+
+
+
+
 
     def toggle_topmost(self):
         self.is_topmost = not self.is_topmost
@@ -4725,6 +5322,14 @@ def close_floating_window(timeout=0.5):
 
 def main():
     _enable_dpi_awareness()
+    _install_window_exception_logger()
+    # 启用 faulthandler，把原生层崩溃（ctypes segfault）写到 stderr/日志，
+    # 便于排查拖动跨 DPI 屏闪退等无 Python traceback 的问题。
+    try:
+        import faulthandler
+        faulthandler.enable()
+    except Exception:
+        pass
     instance = SingleInstance()
     if not instance.acquire():
         send_window_signal("activate")

@@ -1,3 +1,4 @@
+import json
 import socket
 import sys
 import tempfile
@@ -14,6 +15,492 @@ import floating_window_app as fwa
 
 
 class FloatingWindowAppModelTests(unittest.TestCase):
+
+
+
+    def test_initial_window_position_loads_dip_override(self):
+        import tempfile, json
+        from pathlib import Path as _Path
+        with tempfile.TemporaryDirectory() as td:
+            tmp = _Path(td) / "state.json"
+            tmp.write_text(json.dumps({"x": 12, "y": 34, "width_dip": 400, "height_dip": 700}), encoding="utf-8")
+            app = object.__new__(fwa.FloatingWindowApp)
+            app.root = object()
+            app.window_width = 500
+            app._virtual_screen_bounds = lambda r: (0, 0, 1920, 1080)
+            app._monitor_work_area_at = lambda *a, **kw: (0, 0, 1920, 1040)
+            app._set_monitor_profile = lambda *a, **kw: None
+            app.target_window_height = 800
+            with patch.object(fwa, "WINDOW_STATE_FILE", tmp):
+                _x, _y = app._initial_window_position(800)
+            self.assertEqual((400.0, 700.0), app.user_size_override_dip)
+
+
+
+
+    def test_sync_resize_button_keeps_text_and_icon_items(self):
+        """_sync_resize_button 必须原地 itemconfigure 已有 items，绝不能
+        delete("all") 否则 _text_item / 图标 item 都没了，按钮变空白。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        btn = Mock()
+        btn.winfo_exists.return_value = True
+        btn.cget.return_value = 100
+        # 模拟已有 items: 1 个 rectangle (shape), 1 个 text, 1 个 image
+        btn._shape_item = 1
+        btn._text_item = 2
+        btn._icon_name = "resize"
+        btn._icon_size = 14
+        btn._icon_xy = (10, 10)
+        btn.find_all.return_value = [1, 2, 3]
+        btn.type.side_effect = lambda i: {1: "rectangle", 2: "text", 3: "image"}.get(i, "")
+        btn.itemconfigure = Mock()
+        app.resize_button = btn
+        app.resize_mode = True
+        app.icons = Mock()
+        app.icons.get.return_value = "icon_image"
+
+        app._sync_resize_button()
+        # 绝不能 delete("all")
+        btn.delete.assert_not_called()
+        # 必须 itemconfigure 至少 3 次：shape (fill+outline), text (fill), image (image)
+        self.assertGreaterEqual(btn.itemconfigure.call_count, 3,
+                                "shape, text and image items must be reconfigured")
+        # 收集所有 itemconfigure 调用的 item id，至少应包含 shape=1, text=2, image=3
+        configured_items = set()
+        for call in btn.itemconfigure.call_args_list:
+            if call.args:
+                configured_items.add(call.args[0])
+        self.assertEqual({1, 2, 3}, configured_items & {1, 2, 3},
+                         "shape/text/image items must each be reconfigured")
+
+    def test_toggle_resize_mode_binds_root_motion_and_click(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.bind = Mock()
+        app.root.unbind = Mock()
+        app.root.config = Mock()
+        app.ui_scale = 1.0
+        app._sync_resize_button = Mock()
+        app._set_status = Mock()
+        app.resize_mode = False
+        app.is_resizing = False
+        app.resize_edge = None
+        app.resize_origin = None
+        app.toggle_resize_mode()
+        self.assertTrue(app.resize_mode)
+        app.root.bind.assert_any_call("<Motion>", app._on_resize_hover, add="+")
+        app.root.bind.assert_any_call("<ButtonPress-1>", app._on_resize_click, add="+")
+        # 手动 resize 循环需要绑定 B1-Motion 和 ButtonRelease-1
+        app.root.bind.assert_any_call("<B1-Motion>", app._on_resize_motion, add="+")
+        app.root.bind.assert_any_call("<ButtonRelease-1>", app._on_resize_release, add="+")
+        # 关闭 resize 模式时绝不能 unbind 共享序列 —— 标题栏拖动复用同一组
+        # ButtonPress-1 / B1-Motion / ButtonRelease-1，unbind 会把标题栏
+        # 拖动也卸掉，导致退出后无法拖动窗口。
+        app.toggle_resize_mode()
+        app.root.unbind.assert_not_called()
+        # 但光标必须复位，is_resizing 状态必须清理，状态栏文字必须清空
+        app.root.config.assert_any_call(cursor="")
+        app._set_status.assert_called_with("")
+        self.assertFalse(app.is_resizing)
+        self.assertIsNone(app.resize_edge)
+        self.assertIsNone(app.resize_origin)
+
+    def test_edge_at_returns_correct_ht_code_for_corners(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_rootx.return_value = 100
+        app.root.winfo_rooty.return_value = 50
+        app.root.winfo_width.return_value = 800
+        app.root.winfo_height.return_value = 600
+        app.ui_scale = 1.0
+        self.assertEqual(app.HT_TOPLEFT, app._edge_at(100, 50))
+        self.assertEqual(app.HT_TOPRIGHT, app._edge_at(900, 50))
+        self.assertEqual(app.HT_BOTTOMLEFT, app._edge_at(100, 650))
+        self.assertEqual(app.HT_BOTTOMRIGHT, app._edge_at(900, 650))
+        self.assertEqual(app.HT_LEFT, app._edge_at(102, 300))
+        self.assertEqual(app.HT_RIGHT, app._edge_at(898, 300))
+        self.assertIsNone(app._edge_at(500, 300))  # 中心位置不返回 edge
+
+
+    def test_drag_does_not_crash_with_invalid_handle(self):
+        """Drag with bad handle must not raise."""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_width.return_value = 800
+        app.root.winfo_height.return_value = 600
+        app.root.winfo_x.return_value = 100
+        app.root.winfo_y.return_value = 100
+        app.is_dragging = True
+        app.native_drag_started = False
+        app.drag_moved = False
+        app.drag_start = (50, 50)
+        with patch.object(fwa, "_toplevel_window_handle", return_value=12345):
+            fake_event = Mock(x_root=180, y_root=200)
+            try:
+                app._drag(fake_event)
+            except Exception as e:
+                self.fail("_drag raised an exception: " + repr(e))
+        app.drag_moved = True
+        with patch.object(fwa.FloatingWindowApp, "_apply_monitor_layout", return_value=False):
+            with patch.object(fwa.FloatingWindowApp, "_save_window_position", return_value=None):
+                try:
+                    app._finish_drag()
+                except Exception as e:
+                    self.fail("_finish_drag raised an exception: " + repr(e))
+
+    def test_finish_drag_defers_ui_rebuild_to_after_idle(self):
+        """跨 DPI 显示器释放鼠标时，UI 重建必须延迟到事件循环 idle 之后，
+        避免在 ButtonRelease 回调里 destroy+rebuild Tk 组件导致进程闪退。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.is_dragging = False
+        app.is_resizing = False
+        app._rebuild_pending = False
+
+        captured = {}
+        def fake_after_idle(fn):
+            captured["fn"] = fn
+            return "after_idle_id"
+
+        app.root.after_idle = fake_after_idle
+        app._rebuild_ui_for_scale = Mock()
+
+        # 模拟 scale_changed 分支直接走到 _schedule_ui_rebuild
+        app._schedule_ui_rebuild()
+
+        # 关键断言：UI 重建被推后到 after_idle，且没有同步触发
+        self.assertIn("fn", captured, "_rebuild should be scheduled via after_idle")
+        self.assertTrue(app._rebuild_pending, "_rebuild_pending must be set while scheduled")
+        app._rebuild_ui_for_scale.assert_not_called()
+        # 模拟事件循环 idle 时执行回调：仍然要正确重建
+        captured["fn"]()
+        app._rebuild_ui_for_scale.assert_called_once()
+
+    def test_rebuild_ui_for_scale_restores_status_and_re_renders(self):
+        """跨屏切档后 _rebuild_ui_for_scale 必须恢复旧 status_detail，且用当前
+        current_model 重新渲染，否则用户看到 _build_ui 的占位文字
+        「正在连接 AideLink 服务...」，像一直连不上。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.shell = Mock()
+        app.shell.winfo_exists.return_value = True
+        app.input_box = Mock()
+        app.input_box.get.return_value = ""
+        app.input_box.cget.return_value = "#172033"
+        # 模拟 _build_ui 重建后 status_label 会重新绑定
+        new_status_label = Mock()
+        def fake_build_ui():
+            app.status_label = new_status_label
+        app._build_ui = fake_build_ui
+        app.current_model = {"task_groups": [], "ides": []}
+        app._render = Mock()
+        app.status_detail = "正在派发任务..."
+        app.status_label = Mock()
+        app.status_label.cget.return_value = "#0867f2"
+        app._set_status = Mock()
+
+        app._rebuild_ui_for_scale()
+
+        # 旧 status 文字必须被恢复
+        app._set_status.assert_called_with("正在派发任务...", "#0867f2")
+        # _render 必须用 current_model 重新填充新 widgets
+        app._render.assert_called_once_with(app.current_model)
+
+    def test_rebuild_ui_for_scale_no_status_means_no_restore(self):
+        """旧 status 是空字符串时不要无意义地调用 _set_status。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.shell = Mock()
+        app.shell.winfo_exists.return_value = True
+        app.input_box = Mock()
+        app.input_box.get.return_value = ""
+        app.input_box.cget.return_value = "#172033"
+        new_status_label = Mock()
+        def fake_build_ui():
+            app.status_label = new_status_label
+        app._build_ui = fake_build_ui
+        app.current_model = None
+        app._render = Mock()
+        app.status_detail = ""
+        app.status_label = Mock()
+        app._set_status = Mock()
+
+        app._rebuild_ui_for_scale()
+        app._set_status.assert_not_called()
+        app._render.assert_not_called()
+
+    def test_schedule_ui_rebuild_defers_during_drag_or_resize(self):
+        """正在拖动或缩放时，UI 重建必须被推迟，不能直接 after_idle。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.is_dragging = True
+        app.is_resizing = False
+        app._rebuild_pending = False
+        app.root.after_idle = Mock(return_value="idle_id")
+        app._rebuild_ui_for_scale = Mock()
+
+        app._schedule_ui_rebuild()
+        # 拖动中：只标记 pending，不调度
+        app.root.after_idle.assert_not_called()
+        app._rebuild_ui_for_scale.assert_not_called()
+        self.assertTrue(app._rebuild_pending)
+
+        # 模拟拖动结束，下一帧 idle 时自动重建
+        app.is_dragging = False
+        # 关键路径：手动模拟 after_idle 触发（绕开 is_dragging 守卫）
+        app.root.after_idle.assert_not_called()
+
+    def test_resize_handlers_noop_when_resize_mode_off(self):
+        """退出 resize 模式后，_on_resize_click / _on_resize_motion / _on_resize_release
+        必须静默 no-op，不得触碰 is_resizing 或窗口位置。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.resize_mode = False
+        app.is_resizing = False
+        app.resize_edge = None
+        app.resize_origin = None
+
+        app._on_resize_click(Mock(x_root=0, y_root=0))
+        self.assertFalse(app.is_resizing)
+        app._on_resize_motion(Mock(x_root=10, y_root=10))
+        app._on_resize_release(Mock())
+        # 都不应触发任何副作用
+        app.root.config.assert_not_called()
+
+    def test_resize_click_starts_manual_resize_state(self):
+        """overrideredirect 窗口无法用 WM_SYSCOMMAND + SC_SIZE 触发原生 resize，
+        必须改成手动跟踪 B1-Motion / ButtonRelease。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        for m in ('winfo_x', 'winfo_y', 'winfo_rootx', 'winfo_rooty'):
+            getattr(app.root, m).return_value = 100
+        app.root.winfo_width.return_value = 400
+        app.root.winfo_height.return_value = 500
+        app.ui_scale = 1.0
+        app.resize_mode = True
+        app.is_resizing = False
+        app.resize_edge = None
+        app.resize_origin = None
+        app._monitor_work_area_at = lambda *a, **kw: (0, 0, 1920, 1040)
+
+        fake_event = Mock(x_root=498, y_root=300)  # right edge
+        app._on_resize_click(fake_event)
+        self.assertTrue(app.is_resizing)
+        self.assertEqual(app.HT_RIGHT, app.resize_edge)
+        self.assertEqual(100, app.resize_origin['win_x'])
+        self.assertEqual(400, app.resize_origin['win_w'])
+
+    def test_resize_motion_applies_new_size_via_set_window_rect(self):
+        """拖动右边缘放大窗口，必须通过 _set_window_rect 实际改变窗口尺寸。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_x.return_value = 100
+        app.root.winfo_y.return_value = 100
+        app.root.winfo_width.return_value = 400
+        app.root.winfo_height.return_value = 500
+        app.ui_scale = 1.0
+        app.resize_mode = True
+        app.is_resizing = True
+        app.resize_edge = app.HT_RIGHT
+        app.resize_origin = {
+            'mouse_x': 500,
+            'mouse_y': 300,
+            'win_x': 100,
+            'win_y': 100,
+            'win_w': 400,
+            'win_h': 500,
+            'max_w': 1920,
+            'max_h': 1040,
+        }
+
+        with patch.object(fwa, '_set_window_rect') as mock_swr:
+            # 鼠标右移 50px -> 宽度 450
+            app._on_resize_motion(Mock(x_root=550, y_root=300))
+            args, _ = mock_swr.call_args
+            self.assertEqual(450, args[3])  # new width
+            self.assertEqual(100, args[1])  # x unchanged
+            self.assertEqual(500, args[4])  # height unchanged
+
+    def test_resize_motion_respects_min_width(self):
+        """拖动右边缘小于 min_width 时必须夹取到 min_width。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_x.return_value = 100
+        app.root.winfo_y.return_value = 100
+        app.root.winfo_width.return_value = 400
+        app.root.winfo_height.return_value = 500
+        app.ui_scale = 1.0
+        app.is_resizing = True
+        app.resize_edge = app.HT_LEFT
+        app.resize_origin = {
+            'mouse_x': 100,
+            'mouse_y': 300,
+            'win_x': 100,
+            'win_y': 100,
+            'win_w': 400,
+            'win_h': 500,
+            'max_w': 1920,
+            'max_h': 1040,
+        }
+
+        with patch.object(fwa, '_set_window_rect') as mock_swr:
+            # 把左边缘往右猛拽：dx=+300, new_w = 100
+            app._on_resize_motion(Mock(x_root=400, y_root=300))
+            args, _ = mock_swr.call_args
+            self.assertGreaterEqual(args[3], int(350 * app.ui_scale))
+
+    def test_resize_release_persists_fraction_of_monitor(self):
+        """鼠标松开时写入的是「占当前显示器工作区的比例（0-1）」，下次启动跨屏
+        不会因 ui_scale 翻倍导致窗口放大。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_width.return_value = 600
+        app.root.winfo_height.return_value = 700
+        app.root.winfo_x.return_value = 0
+        app.root.winfo_y.return_value = 0
+        app.ui_scale = 1.0
+        app.is_resizing = True
+        app.user_size_override_dip = None
+        app.user_size_dirty = False
+        # 当前显示器 1920x1080 工作区
+        app._monitor_work_area_at = lambda *a, **kw: (0, 0, 1920, 1040)
+        app._save_window_position = Mock()
+
+        app._on_resize_release(None)
+        # 600/1920 = 0.3125, 700/1040 = 0.673...
+        frac_w, frac_h = app.user_size_override_dip
+        self.assertAlmostEqual(0.3125, frac_w)
+        self.assertAlmostEqual(700 / 1040, frac_h)
+        self.assertTrue(app.user_size_dirty)
+        app._save_window_position.assert_called_once()
+        self.assertFalse(app.is_resizing)
+
+    def test_resolve_size_fractions_legacy_dip_to_fraction(self):
+        """旧格式 width_dip > 1 时首次跨屏应用必须按当前显示器换算成比例，
+        写回 self.user_size_override_dip 并保存，下次直接命中新格式。"""
+        from floating_window_geometry import WindowGeometry
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.ui_scale = 2.0
+        app.user_size_override_dip = (1200.0, 1600.0)  # 老 DIP 值
+        app.user_size_dirty = False
+        app._save_window_position = Mock()
+        # 200% 显示器工作区 2880x1440 物理
+        monitor = (0, 0, 2880, 1440, 0, 0, 2.0)
+        geom = WindowGeometry(
+            dpi=192, ui_scale=2.0, width=1000, height=800,
+            min_width=720, max_width=1440, min_height=560, max_height=1280,
+        )
+        frac_w, frac_h = app._resolve_size_fractions(monitor, geom)
+        # work_w_logical = 2880/2.0 = 1440; work_h_logical = 1440/2.0 = 720
+        # frac_w = 1200/1440 = 0.833..., frac_h = 1600/720 = 2.22 → 夹取到 1.0
+        self.assertAlmostEqual(1200 / 1440, frac_w)
+        self.assertAlmostEqual(1.0, frac_h)
+        # 写回 + 落盘
+        self.assertTrue(app.user_size_dirty)
+        app._save_window_position.assert_called_once()
+
+    def test_resolve_size_fractions_passthrough_for_new_format(self):
+        """新格式 frac 在 [0,1] 时直接返回，不应触发写回。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.ui_scale = 1.5
+        app.user_size_override_dip = (0.4, 0.6)
+        app.user_size_dirty = False
+        app._save_window_position = Mock()
+        monitor = (0, 0, 2560, 1440, 0, 0, 1.5)
+        from floating_window_geometry import WindowGeometry
+        geom = WindowGeometry(
+            dpi=144, ui_scale=1.5, width=600, height=400,
+            min_width=400, max_width=720, min_height=300, max_height=600,
+        )
+        frac_w, frac_h = app._resolve_size_fractions(monitor, geom)
+        self.assertEqual((0.4, 0.6), (frac_w, frac_h))
+        app._save_window_position.assert_not_called()
+
+    def test_set_monitor_profile_rebuilds_geometry_with_full_fields(self):
+        """有 user_size_override_dip 时重建 WindowGeometry 必须带齐 min_width/max_width，
+        否则启动时直接 TypeError 闪退。"""
+        import tempfile, json
+        from pathlib import Path as _Path
+        with tempfile.TemporaryDirectory() as td:
+            tmp = _Path(td) / "state.json"
+            tmp.write_text(json.dumps({"x": 12, "y": 34, "width_dip": 500.0, "height_dip": 700.0}), encoding="utf-8")
+            app = object.__new__(fwa.FloatingWindowApp)
+            app.root = Mock()
+            app.window_width = 480
+            app.min_window_height = 420
+            app.max_window_height = 620
+            app.target_window_height = 560
+            app.ui_scale = 1.0
+            app.is_resizing = False
+            app.user_size_override_dip = (500.0, 700.0)
+            app.user_size_dirty = False
+            app.icons = Mock()
+            with patch.object(fwa, "WINDOW_STATE_FILE", tmp):
+                with patch.object(fwa.FloatingWindowApp, "_apply_scaling", return_value=None), \
+                     patch.object(fwa.FloatingWindowApp, "_refresh_title_bar_icons", return_value=None):
+                    # 触发用户尺寸覆盖分支
+                    app._set_monitor_profile((0, 0, 1920, 1040, 0, 0, 1.0))
+            # window_width 应被覆盖到 500*1.0=500；如果构造失败会抛 TypeError
+            self.assertEqual(500, app.window_width)
+            self.assertEqual(700, app.target_window_height)
+
+    def test_sync_monitor_layout_skips_during_resize(self):
+        """缩放过程中 <Configure> -> _schedule_monitor_sync -> _sync_monitor_layout
+        必须被跳过；否则 _apply_monitor_layout -> _render -> self.root.geometry()
+        会瞬间把用户手动调整的尺寸打回默认宽度。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.is_dragging = False
+        app.is_resizing = True
+        app.monitor_sync_after_id = "id"
+        with patch.object(fwa.FloatingWindowApp, '_apply_monitor_layout') as mock_aml:
+            app._sync_monitor_layout()
+            mock_aml.assert_not_called()
+        self.assertIsNone(app.monitor_sync_after_id)
+
+    def test_apply_monitor_layout_does_not_render_during_resize(self):
+        """is_resizing=True 时 _apply_monitor_layout 即便检测到尺寸变化也不能 _render。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_x.return_value = 0
+        app.root.winfo_y.return_value = 0
+        app.root.winfo_width.return_value = 600
+        app.root.winfo_height.return_value = 500
+        app.is_dragging = False
+        app.is_resizing = True
+        app.ui_scale = 1.0
+        app.window_width = 600
+        app.min_window_height = 400
+        app.max_window_height = 800
+        app.current_model = {"task_groups": []}
+        app._monitor_work_area_at = lambda *a, **kw: (0, 0, 1920, 1040)
+        app._set_monitor_profile = lambda *a, **kw: setattr(app, 'window_width', 480)
+        app._render = Mock()
+
+        app._apply_monitor_layout()
+        # changed=True but is_resizing=True -> _render must NOT be called
+        app._render.assert_not_called()
+
+    def test_drag_skip_set_window_pos_when_handle_invalid(self):
+        """跨 DPI 拖动时 IsWindow 返回 0 时，_drag 必须静默跳过 SetWindowPos。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_width.return_value = 800
+        app.root.winfo_height.return_value = 600
+        app.root.winfo_x.return_value = 100
+        app.root.winfo_y.return_value = 100
+        app.is_dragging = True
+        app.native_drag_started = False
+        app.drag_moved = False
+        app.drag_start = (50, 50)
+
+        with patch.object(fwa, "_toplevel_window_handle", return_value=0xDEADBEEF):
+            with patch.object(fwa, "_IS_WINDOW", return_value=False):
+                with patch.object(fwa, "_set_window_pos") as mock_swp:
+                    try:
+                        app._drag(Mock(x_root=180, y_root=200))
+                    except Exception as e:
+                        self.fail("_drag raised when HWND invalid: " + repr(e))
+                    mock_swp.assert_not_called()
+
     def test_pending_test_and_completed_groups_are_collapsed_by_default(self):
         self.assertEqual(
             frozenset({"待测试", "已完成"}),
@@ -35,11 +522,21 @@ class FloatingWindowAppModelTests(unittest.TestCase):
             model, ensure_ascii=False, sort_keys=True, default=str
         )
         app._render = Mock()
+        # _set_status -> status_label.config；提供 Mock 替代
+        app.status_label = Mock()
+        app.root = Mock()  # _set_status 用 root.after 清空计时
+
+        # 跳过 startup quota 分支避免触发未 mock 的属性
+        app._maybe_fetch_quota_on_startup = Mock()
+        app._is_codex_selected = Mock(return_value=False)
+        app._start_quota_poll = Mock()
 
         app._apply_refresh_result(fwa.RefreshResult(True, model))
 
         app._render.assert_called_once_with(model)
         self.assertFalse(app.connection_failed)
+        # 恢复后状态栏必须刷成绿色提示，1.8s 后自动清空
+        app.status_label.config.assert_any_call(text="AideLink 服务已恢复连接", fg="#239957", cursor="hand2")
 
     def test_bootstrap_model_uses_project_ide_summary_and_tasks(self):
         model = fwa.build_home_model({

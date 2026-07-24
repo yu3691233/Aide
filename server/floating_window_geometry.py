@@ -14,6 +14,8 @@ class WindowGeometry:
     ui_scale: float
     width: int
     height: int
+    min_width: int
+    max_width: int
     min_height: int
     max_height: int
 
@@ -50,6 +52,8 @@ def compute_window_geometry(work_width, work_height, dpi):
         ui_scale=ui_scale,
         width=width,
         height=height,
+        min_width=min_width,
+        max_width=max_width,
         min_height=min_height,
         max_height=max_height,
     )

@@ -92,6 +92,27 @@ class IconFactory:
 
     @staticmethod
     def _load_common(name, size, color):
+        if name == "resize":
+            scale = 4
+            image = Image.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(image)
+            inset = 3 * scale
+            thickness = max(1, scale)
+            # 右上角向内的双向箭头（lucide "arrow-down-left-from-square" 风格）。
+            right = size * scale - inset
+            top = inset
+            x_mid = size * scale // 2
+            y_mid = size * scale // 2
+            draw.line((right, top, x_mid, top), fill=color, width=thickness)
+            draw.line((right, top, right, y_mid), fill=color, width=thickness)
+            draw.line((right - 4 * scale, top + 4 * scale, right, top), fill=color, width=thickness)
+            draw.line((right - 4 * scale, top + 4 * scale, right, top + 8 * scale), fill=color, width=thickness)
+            draw.line((x_mid + 4 * scale, inset), fill=color, width=thickness) if False else None
+            draw.line((right - 8 * scale, top + 4 * scale, right, top + 12 * scale), fill=color, width=thickness)
+            draw.line((right - 8 * scale, top + 4 * scale, right - 4 * scale, top), fill=color, width=thickness)
+            draw.line((inset, size * scale - inset, x_mid, size * scale - inset), fill=color, width=thickness)
+            draw.line((inset, y_mid, inset, size * scale - inset), fill=color, width=thickness)
+            return image.resize((size, size), Image.Resampling.LANCZOS)
         if name == "windows":
             scale = 4
             image = Image.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
