@@ -17,6 +17,7 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from floating_icons import IconFactory
+from floating_window_geometry import compute_window_geometry
 
 import io
 
@@ -32,6 +33,13 @@ def _enable_dpi_awareness():
     if os.name != "nt":
         return
     try:
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(
+            ctypes.c_void_p(-4)
+        ):
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
         return
     except (AttributeError, OSError):
@@ -42,127 +50,16 @@ def _enable_dpi_awareness():
         pass
 
 
-def _system_dpi_scale():
-    """返回主屏 DPI 缩放系数（96 → 1.0）。DPI 感知后返回真实值，失败回退 1.0。"""
-    if os.name != "nt":
-        return 1.0
-    try:
-        dpi = ctypes.windll.user32.GetDpiForSystem()
-        if dpi and dpi > 0:
-            return dpi / 96.0
-    except (AttributeError, OSError):
-        pass
-    try:
-        hdc = ctypes.windll.user32.GetDC(0)
-        dpi = ctypes.windll.gdi32.GetDeviceCaps(hdc, 88)  # LOGPIXELSX
-        ctypes.windll.user32.ReleaseDC(0, hdc)
-        if dpi and dpi > 0:
-            return dpi / 96.0
-    except (AttributeError, OSError):
-        pass
-    return 1.0
-
-
-def _scale_for_monitor(monitor):
-    """根据显示器物理分辨率档位返回 (ui_scale, font_boost)。
-
-    多显示器场景下，不同屏 DPI 缩放不同（如 1080p 主屏 150%、2K 副 100%），
-    全局 GetDpiForSystem 只反映主屏，跨屏移动窗口时字号/控件大小会失真。
-    改为按显示器分辨率档位推算合适的缩放系数。
-
-    重要：必须用物理分辨率判定档位，不能用逻辑分辨率。例如 4K 屏在
-    Windows 200% 缩放下逻辑分辨率只有 1440×852，若按逻辑判定会被误判
-    为 2K 档，导致窗口尺寸超过屏幕逻辑尺寸（min_h > screen_height），
-    表现为"看不到顶部""拖动后跳位置"。_monitor_work_area_at 返回的
-    tuple 末两位是物理宽高，用于此处的档位判定。
-
-      - 4K/高分档 (物理 >= 3200x1800 或 >= 2800x1600) → 1.55x / 1.20
-      - 2K 档 (物理 >= 2400x1350 或宽度 >= 2000)      → 1.40x / 1.18
-      - 1080p 档 (其它)                                → 1.0x / 1.00
-    """
-    monitor_dpi_scale = 0.0
-    if monitor and len(monitor) >= 7:
-        try:
-            monitor_dpi_scale = float(monitor[6])
-        except (TypeError, ValueError):
-            monitor_dpi_scale = 0.0
-    if not monitor or len(monitor) < 6:
-        # 兼容旧格式（只有4元组）：回退到 width/height
-        if monitor and len(monitor) >= 4:
-            _l, _t, width, height = monitor[:4]
-            phys_w, phys_h = width, height
-        else:
-            return 1.0, 1.0
-    else:
-        _l, _t, _log_w, _log_h, phys_w, phys_h = monitor[:6]
-    if (
-        (phys_w >= 3200 and phys_h >= 1800)
-        or (phys_w >= 2800 and phys_h >= 1600)
-    ):
-        content_boost = 1.30 if monitor_dpi_scale >= 1.9 else 1.20
-        return (
-            (monitor_dpi_scale * content_boost, 1.0)
-            if monitor_dpi_scale
-            else (1.55, 1.20)
-        )
-    if (phys_w >= 2400 and phys_h >= 1350) or phys_w >= 2000:
-        return (
-            (monitor_dpi_scale * 1.12, 1.0)
-            if monitor_dpi_scale
-            else (1.40, 1.18)
-        )
-    return (monitor_dpi_scale * 0.92) if monitor_dpi_scale else 1.0, 1.0
-
-
-def _window_scale_for_monitor(monitor):
-    """Scale the outer window independently from its DPI-sized content."""
-    ui_scale, _font_boost = _scale_for_monitor(monitor)
-    if not monitor or len(monitor) < 7:
-        return ui_scale
-    _left, _top, _width, _height, phys_w, phys_h = monitor[:6]
-    monitor_dpi_scale = float(monitor[6] or 1.0)
-    if (
-        (phys_w >= 3200 and phys_h >= 1800)
-        or (phys_w >= 2800 and phys_h >= 1600)
-    ):
-        return monitor_dpi_scale * 1.40
-    if (phys_w >= 2400 and phys_h >= 1350) or phys_w >= 2000:
-        return monitor_dpi_scale * 1.25
-    return monitor_dpi_scale
-
-
-def _window_height_bases(monitor):
-    if monitor and len(monitor) >= 6:
-        phys_w, phys_h = monitor[4:6]
-        if (
-            (phys_w >= 3200 and phys_h >= 1800)
-            or (phys_w >= 2800 and phys_h >= 1600)
-        ):
-            if len(monitor) >= 7:
-                monitor_dpi_scale = float(monitor[6] or 1.0)
-                if monitor_dpi_scale >= 1.9:
-                    return 560, 560, 936
-                if monitor_dpi_scale >= 1.4:
-                    return 625, 912.5, 975
-            return 500, 730, 780
-        if (phys_w >= 2400 and phys_h >= 1350) or phys_w >= 2000:
-            return 460, 650, 700
-    return 420, 560, 620
-
-
-def _window_width_base(monitor):
-    if monitor and len(monitor) >= 7:
-        phys_w, phys_h = monitor[4:6]
-        monitor_dpi_scale = float(monitor[6] or 1.0)
-        is_high_resolution = (
-            (phys_w >= 3200 and phys_h >= 1800)
-            or (phys_w >= 2800 and phys_h >= 1600)
-        )
-        if is_high_resolution and monitor_dpi_scale >= 1.9:
-            return 370 * 0.75
-        if is_high_resolution and monitor_dpi_scale >= 1.4:
-            return 440 * 7 / 6
-    return 440
+def _geometry_for_monitor(monitor):
+    if not monitor or len(monitor) < 4:
+        return compute_window_geometry(1920, 1040, 96)
+    _left, _top, work_width, work_height = monitor[:4]
+    dpi_scale = float(monitor[6] or 1.0) if len(monitor) >= 7 else 1.0
+    return compute_window_geometry(
+        work_width,
+        work_height,
+        round(dpi_scale * 96),
+    )
 
 
 def _set_window_rect(hwnd, x, y, w, h):
@@ -256,40 +153,8 @@ PLATFORM_SPECS = (
 
 
 def _window_profile_for_monitor(monitor):
-    """Return a balanced floating-window size for the target work area."""
-    if not monitor or len(monitor) < 4:
-        return 440, 420, 620
-    _left, _top, work_width, work_height = monitor[:4]
-    window_scale = _window_scale_for_monitor(monitor)
-    min_height_base, _initial_height_base, max_height_base = (
-        _window_height_bases(monitor)
-    )
-    horizontal_margin = max(24, round(32 * window_scale))
-    monitor_dpi_scale = (
-        float(monitor[6] or 1.0)
-        if monitor and len(monitor) >= 7
-        else 1.0
-    )
-    vertical_margin = (
-        8
-        if monitor_dpi_scale >= 1.9
-        else max(16, round(16 * window_scale))
-    )
-    available_width = max(320, int(work_width) - horizontal_margin)
-    available_height = max(320, int(work_height) - vertical_margin)
-    window_width = min(
-        round(_window_width_base(monitor) * window_scale),
-        available_width,
-    )
-    max_window_height = min(
-        round(max_height_base * window_scale),
-        available_height,
-    )
-    min_window_height = min(
-        round(min_height_base * window_scale),
-        max_window_height,
-    )
-    return window_width, min_window_height, max_window_height
+    geometry = _geometry_for_monitor(monitor)
+    return geometry.width, geometry.min_height, geometry.max_height
 
 
 def _project_name(project):
@@ -634,6 +499,7 @@ class FloatingWindowApp:
         self.connection_failed = False
         self._startup_quota_done = False
         self._quota_poll_after_id = None
+        self.monitor_sync_after_id = None
         self.status_detail = ""
         self.ui_callbacks = queue.Queue()
         self.editing_task_id = None
@@ -643,43 +509,34 @@ class FloatingWindowApp:
         self.test_feedback_context = ""
         self.current_model = {}
         self.root = tk.Tk()
-        # 初始 ui_scale / font_boost 在 _initial_window_position → _set_monitor_profile
-        # 期间会按窗口所在显示器分辨率档位重算；这里先给个合理默认值。
         self.ui_scale = 1.0
-        self.window_scale = 1.0
-        self.font_boost = 1.0
         self._apply_scaling()
         self.icons = IconFactory(self.root)
-        # 让所有 IconFactory.get/ide/ide_badge 调用方传入的逻辑像素尺寸
-        # 自动按当前显示器分辨率档位放大；_set_monitor_profile 切屏时会同步更新。
         self.icons.scale = self.ui_scale
         self.root.title(WINDOW_TITLE_FALLBACK)
         self.window_width = WINDOW_WIDTH
         self.min_window_height = 420
         self.max_window_height = 620
-        default_x, default_y = self._initial_window_position(700)
-        _min_height_base, initial_height_base, _max_height_base = (
-            _window_height_bases(
-                self._monitor_work_area_at(
-                    default_x + self.window_width // 2,
-                    default_y + 20,
-                )
-            )
-        )
-        initial_height = max(
-            self.min_window_height,
-            min(
-                int(initial_height_base * self.window_scale),
-                self.max_window_height,
-            ),
-        )
+        default_x, default_y = self._initial_window_position(560)
+        initial_height = getattr(self, "target_window_height", 560)
         self.initial_window_height = initial_height
-        self.root.geometry(f"{self.window_width}x{initial_height}{default_x:+d}{default_y:+d}")
+        self.root.geometry(f"{self.window_width}x{initial_height}+0+0")
         self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#ffffff")
+        self.root.after(
+            0,
+            lambda: _set_window_rect(
+                self.root.winfo_id(),
+                default_x,
+                default_y,
+                self.window_width,
+                initial_height,
+            ),
+        )
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.bind("<Configure>", self._schedule_monitor_sync, add="+")
         self.root.after(0, self._enable_rounded_window)
         self._build_ui()
         self._restore_input_draft()
@@ -972,10 +829,6 @@ class FloatingWindowApp:
         return canvas
 
     def _navigation_font_size(self):
-        if self.ui_scale >= 2.2:
-            return 11
-        if self.ui_scale >= 1.5:
-            return 10
         return 8
 
     def _draw_group_header(self, canvas, width, fill, outline, fg, name, count, icon, collapsed=False, show_chevron=True):
@@ -4404,11 +4257,31 @@ class FloatingWindowApp:
         self.drag_moved = False
         self.drag_start = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
+    def _schedule_monitor_sync(self, event=None):
+        if event is not None and event.widget is not self.root:
+            return
+        if self.monitor_sync_after_id is not None:
+            self.root.after_cancel(self.monitor_sync_after_id)
+        self.monitor_sync_after_id = self.root.after(
+            100,
+            self._sync_monitor_layout,
+        )
+
+    def _sync_monitor_layout(self):
+        self.monitor_sync_after_id = None
+        self._apply_monitor_layout()
+
     def _drag(self, event):
         self.drag_moved = True
         x = event.x_root - self.drag_start[0]
         y = event.y_root - self.drag_start[1]
-        self.root.geometry(f"+{x}+{y}")
+        _set_window_rect(
+            self.root.winfo_id(),
+            x,
+            y,
+            self.root.winfo_width(),
+            self.root.winfo_height(),
+        )
 
     def _finish_drag(self, _event=None):
         if self.drag_moved:
@@ -4440,7 +4313,11 @@ class FloatingWindowApp:
         self._set_monitor_profile(monitor)
         monitor_left, monitor_top, monitor_width, monitor_height = monitor[:4]
         max_x = monitor_left + max(0, monitor_width - self.window_width)
-        max_y = monitor_top + max(0, monitor_height - min(window_height, monitor_height))
+        target_height = getattr(self, "target_window_height", window_height)
+        max_y = monitor_top + max(
+            0,
+            monitor_height - min(target_height, monitor_height),
+        )
         return max(monitor_left, min(x, max_x)), max(monitor_top, min(y, max_y))
 
     def _monitor_work_area_at(self, x, y):
@@ -4493,22 +4370,21 @@ class FloatingWindowApp:
         return 1.0
 
     def _set_monitor_profile(self, monitor):
-        # 按目标显示器的分辨率档位重算 ui_scale / font_boost，
-        # 覆盖进程启动时由主屏 DPI 设定的初值。
-        # 这让浮窗在 1080p / 2K / 4K 三种显示器之间拖动时
-        # 都能拿到对应档位的缩放系数，而不是被主屏 DPI 锁死。
-        previous_ui_scale = getattr(self, "ui_scale", 1.0)
-        previous_window_scale = getattr(self, "window_scale", previous_ui_scale)
-        ui_scale, font_boost = _scale_for_monitor(monitor)
-        window_scale = _window_scale_for_monitor(monitor)
-        self.window_scale = window_scale
-        scale_changed = (
-            ui_scale != getattr(self, "ui_scale", 1.0)
-            or font_boost != getattr(self, "font_boost", 1.0)
+        geometry = _geometry_for_monitor(monitor)
+        ui_scale = geometry.ui_scale
+        monitor_signature = (
+            *monitor[:4],
+            geometry.dpi,
         )
+        monitor_changed = monitor_signature != getattr(
+            self,
+            "monitor_signature",
+            None,
+        )
+        self.monitor_signature = monitor_signature
+        scale_changed = ui_scale != getattr(self, "ui_scale", 1.0)
         if scale_changed:
             self.ui_scale = ui_scale
-            self.font_boost = font_boost
             self._apply_scaling()
             # 注意：不能 clear IconFactory._cache。
             # 已创建的 tk.Button/Label 持有旧 PhotoImage 的引用，一旦 cache
@@ -4526,39 +4402,37 @@ class FloatingWindowApp:
             except Exception:
                 pass
             self._refresh_title_bar_icons()
-        (
-            self.window_width,
-            self.min_window_height,
-            self.max_window_height,
-        ) = _window_profile_for_monitor(monitor)
-        # 档位切换后只把"超出上限"的窗口强制缩小到 max_window_height，
-        # 保留用户主动调小过的高度（不强制拉回 min_h），避免"每次拖动
-        # 结束窗口就被拉大"的体验。注意：geometry 形如 "744x1500-2880+196"，
-        # X/Y 可能为负，不能用 replace("-","x") 拆分，否则负号变分隔符，
-        # 坐标变正，窗口被瞬移到屏幕另一边，表现为"无法移动"。
+        self.window_width = geometry.width
+        self.min_window_height = geometry.min_height
+        self.max_window_height = geometry.max_height
+        self.target_window_height = geometry.height
         try:
-            current_geo = self.root.geometry()
-            m = re.match(r"^(\d+)x(-?\d+)([+-]\d+)([+-]\d+)$", current_geo)
-            if m:
-                cur_h = int(m.group(2))
-                target_h = cur_h
-                if (
-                    previous_window_scale > 0
-                    and window_scale != previous_window_scale
-                ):
-                    target_h = round(
-                        cur_h * window_scale / previous_window_scale
-                    )
-                target_h = max(
-                    self.min_window_height,
-                    min(target_h, self.max_window_height),
-                )
-                if target_h != cur_h or int(m.group(1)) != self.window_width:
-                    self.root.geometry(
-                        f"{self.window_width}x{target_h}{m.group(3)}{m.group(4)}"
-                    )
-        except Exception:
-            pass
+            root_width = int(self.root.winfo_width())
+        except (AttributeError, TypeError, ValueError):
+            root_width = 0
+        if monitor_changed and root_width > 1:
+            left, top, work_width, work_height = monitor[:4]
+            x = max(
+                left,
+                min(
+                    self.root.winfo_x(),
+                    left + max(0, work_width - geometry.width),
+                ),
+            )
+            y = max(
+                top,
+                min(
+                    self.root.winfo_y(),
+                    top + max(0, work_height - geometry.height),
+                ),
+            )
+            _set_window_rect(
+                self.root.winfo_id(),
+                x,
+                y,
+                geometry.width,
+                geometry.height,
+            )
         if scale_changed:
             self._rebuild_ui_for_scale()
 
@@ -4599,16 +4473,13 @@ class FloatingWindowApp:
             pass
 
     def _apply_scaling(self):
-        """把当前 ui_scale / font_boost 应用到 tk scaling。
-
-        开启 DPI 感知后让 Tk 按真实 DPI 把 pt 字号渲染为物理像素：
-        既消除 DWM 位图拉伸造成的字体发虚，又保持原有视觉大小。
-        在此基础上按分辨率档位额外放大字体一点点（font_boost），
-        让高分辨率下文字更易读；坐标/控件尺寸由 ui_scale 单独缩放。
-        切换显示器档位时重新调用以刷新字号。
-        """
+        """Apply the target monitor's real DPI to Tk font rendering."""
         try:
-            self.root.tk.call("tk", "scaling", self.ui_scale * 96.0 / 72.0 * self.font_boost)
+            self.root.tk.call(
+                "tk",
+                "scaling",
+                self.ui_scale * 96.0 / 72.0,
+            )
         except Exception:
             pass
 
@@ -4620,10 +4491,6 @@ class FloatingWindowApp:
         previous = (self.window_width, self.min_window_height, self.max_window_height)
         self._set_monitor_profile(monitor)
         changed = previous != (self.window_width, self.min_window_height, self.max_window_height)
-        # minsize 只限制宽度，高度给个小值（如 200），避免档位的 min_window_height
-        # 在2K/4K屏过大（760/1364）时强制把用户调小过的窗口拉大，表现为
-        # "拖动松手后窗口高度跳变"。高度上限由 _set_monitor_profile 末尾的
-        # resize 逻辑单独处理。
         self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
         if changed and self.current_model:
             self._render(self.current_model)

@@ -148,18 +148,18 @@ class FloatingWindowAppModelTests(unittest.TestCase):
             with patch("floating_window_app.WINDOW_STATE_FILE", state_file):
                 position = app._initial_window_position(560)
 
-        self.assertEqual((1000, 340), position)
+        self.assertEqual((1080, 340), position)
 
     def test_monitor_profile_balances_width_and_height(self):
         app = object.__new__(fwa.FloatingWindowApp)
 
         app._set_monitor_profile((0, 0, 1440, 900))
-        self.assertEqual((440, 420, 620), (
+        self.assertEqual((360, 560, 900), (
             app.window_width, app.min_window_height, app.max_window_height,
         ))
 
         app._set_monitor_profile((1440, 0, 2560, 1440))
-        self.assertEqual((616, 588, 868), (
+        self.assertEqual((589, 560, 1280), (
             app.window_width, app.min_window_height, app.max_window_height,
         ))
 
@@ -168,7 +168,7 @@ class FloatingWindowAppModelTests(unittest.TestCase):
             (-2880, 98, 1440, 852, 2880, 1704),
         )
 
-        self.assertEqual((682, 775, 827), profile)
+        self.assertEqual((360, 560, 852), profile)
 
     def test_monitor_profile_uses_per_monitor_dpi_scale(self):
         left_profile = fwa._window_profile_for_monitor(
@@ -178,37 +178,41 @@ class FloatingWindowAppModelTests(unittest.TestCase):
             (0, 0, 3840, 2088, 3840, 2088, 1.5),
         )
 
-        self.assertEqual((777, 1568, 1696), left_profile)
-        self.assertEqual((1078, 1312, 2047), primary_profile)
-        self.assertEqual(
-            (2.6, 1.0),
-            fwa._scale_for_monitor(
-                (-2880, 196, 2880, 1704, 2880, 1704, 2.0),
-            ),
-        )
+        self.assertEqual((778, 1120, 1704), left_profile)
+        self.assertEqual((1037, 840, 1920), primary_profile)
 
     def test_monitor_profile_scales_current_height_across_displays(self):
         app = object.__new__(fwa.FloatingWindowApp)
         app.root = Mock()
-        app.root.geometry.return_value = "440x560+3840+537"
+        app.root.winfo_width.return_value = 440
+        app.root.winfo_x.return_value = 100
+        app.root.winfo_y.return_value = 100
+        app.root.winfo_id.return_value = 123
         app.ui_scale = 1.0
         app.font_boost = 1.0
 
-        app._set_monitor_profile(
-            (0, 0, 3840, 2088, 3840, 2088, 1.5),
-        )
+        with patch("floating_window_app._set_window_rect") as set_window_rect:
+            app._set_monitor_profile(
+                (0, 0, 3840, 2088, 3840, 2088, 1.5),
+            )
 
-        app.root.geometry.assert_called_with("1078x1312+3840+537")
+        set_window_rect.assert_called_once_with(
+            123,
+            100,
+            100,
+            1037,
+            1920,
+        )
 
     def test_navigation_font_size_increases_on_high_dpi_display(self):
         app = object.__new__(fwa.FloatingWindowApp)
 
-        app.ui_scale = 0.92
+        app.ui_scale = 1.0
         self.assertEqual(8, app._navigation_font_size())
-        app.ui_scale = 1.8
-        self.assertEqual(10, app._navigation_font_size())
-        app.ui_scale = 2.6
-        self.assertEqual(11, app._navigation_font_size())
+        app.ui_scale = 1.5
+        self.assertEqual(8, app._navigation_font_size())
+        app.ui_scale = 2.0
+        self.assertEqual(8, app._navigation_font_size())
 
     def test_expanded_task_actions_add_pending_test_only_for_running_task(self):
         expected = (

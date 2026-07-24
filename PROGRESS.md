@@ -74,6 +74,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | ChatGPT → Codex 紧凑接力探针 | `plugins/aidelink-handoff/`、`.agents/plugins/marketplace.json` | ✅ 八字段接力包、UTF-8 深链、解码完整性、长度矩阵和复制兜底；只预填不自动发送，普通 Chat 插件可见性仍按客户端实测 |
 | MCP 委派任务证据死锁恢复 | `task_monitor.py`、`mcp_server.py` | ✅ `result_ref_required` 的只读/空文件范围任务不再被旧提交自动完成；合法代码提交自动携带 `commit:` 证据；历史 `pending_test + result_ref=null` 可安全补报或失败释放，已有证据禁止覆盖 |
 | MiniMax Code 定位为 Skill-only 员工 | `routes/ide_routes.py`、`static/js/config.js` | ✅ 移除虚假 MCP 安装支持：`/api/ide/install-mcp` 不再为 `minimax` 写入任何 mcp.json，返回 `success:false` 与明确非永久性提示；IDE 管理卡片对 MiniMax 改为不可点击的 🧩 Skill 模式 标签。MiniMax Code 不参与 AideLink MCP 自动任务闭环，任务和结果由用户人工转发；未来官方开放第三方 MCP 后再重新验证接入 |
+| Windows 浮窗统一 DPI 布局 | `floating_window_geometry.py`、`floating_window_app.py` | ✅ 使用 Per-Monitor V2 与连续 DIP 模型；窗口按工作区和 DPI 自适应，控件只按真实 DPI 缩放，跨屏自动重建常驻 UI，不再维护 1080p/2K/4K 特例 |
 
 ### 2.2 Android 客户端
 
