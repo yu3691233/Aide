@@ -1,5 +1,15 @@
 # 组件详解
 
+> ⚠️ **本文档最后更新于 2026-07-02，已严重过时。**
+>
+> 当前 Android 客户端的实际结构已大幅扩展（新增 idechat、sessions、webview 等屏幕，以及 domain/service/api/config/repository/model/bridge 等分层）。
+> 服务端组件也因浮窗、MCP、界面地图等功能的增加而变化。
+>
+> **请以本文件作为历史参考，当前结构直接看源码。** 后续如有精力再重写。
+
+---
+# 组件详解
+
 > 本文档详细描述 AideLink 各组件的职责、接口和实现。
 
 ---
@@ -444,3 +454,4 @@ Android App (SettingsRepository)
 - [数据流](data-flow.md) - 了解完整数据流
 - [设计决策记录](decisions.md) - 了解技术选型原因
 - [架构图表](diagrams.md) - 查看架构图
+
