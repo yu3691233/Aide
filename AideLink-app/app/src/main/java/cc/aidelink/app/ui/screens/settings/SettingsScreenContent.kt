@@ -481,6 +481,37 @@ internal fun LazyListScope.tabToolsItems(
         Card(shape = RoundedCornerShape(12.dp)) {
             Column(modifier = Modifier.padding(16.dp)) {
                 val s = adbStatus.value
+                Text("快捷开关", fontWeight = FontWeight.Medium)
+                Text(
+                    "点击桌面图标或状态栏磁贴：未开启时一键开启，已开启时关闭",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        val requested = cc.aidelink.app.service.WirelessAdbShortcutManager
+                            .requestDesktopShortcut(context)
+                        Toast.makeText(
+                            context,
+                            if (requested) "请确认添加无线调试桌面快捷方式" else "当前桌面不支持固定快捷方式",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }, modifier = Modifier.weight(1f)) { Text("发送到桌面") }
+                    OutlinedButton(onClick = {
+                        val requested = cc.aidelink.app.service.WirelessAdbShortcutManager
+                            .requestQuickSettingsTile(context)
+                        if (!requested) {
+                            try {
+                                context.startActivity(android.content.Intent(Settings.ACTION_SETTINGS))
+                                Toast.makeText(context, "请下拉状态栏，在编辑页手动添加“无线调试”磁贴", Toast.LENGTH_LONG).show()
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "请在状态栏编辑页添加“无线调试”磁贴", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }, modifier = Modifier.weight(1f)) { Text("添加到状态栏") }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 8.dp)) {
                     Box(modifier = Modifier.size(10.dp).background(if (s?.wirelessAdbEnabled == true) Color(0xFF4CAF50) else Color(0xFFF44336), CircleShape))
                     Spacer(modifier = Modifier.width(8.dp))
@@ -570,30 +601,6 @@ internal fun LazyListScope.tabToolsItems(
                             Toast.makeText(context, "未获取到有效的 IP:端口，请确认已开启无线调试", Toast.LENGTH_SHORT).show()
                         }
                     }, modifier = Modifier.weight(1f)) { Text("复制 IP:端口") }
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        val requested = cc.aidelink.app.service.WirelessAdbShortcutManager
-                            .requestDesktopShortcut(context)
-                        Toast.makeText(
-                            context,
-                            if (requested) "请确认添加无线调试桌面快捷方式" else "当前桌面不支持固定快捷方式",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }, modifier = Modifier.weight(1f)) { Text("发送到桌面") }
-                    OutlinedButton(onClick = {
-                        val requested = cc.aidelink.app.service.WirelessAdbShortcutManager
-                            .requestQuickSettingsTile(context)
-                        if (!requested) {
-                            try {
-                                context.startActivity(android.content.Intent(Settings.ACTION_SETTINGS))
-                                Toast.makeText(context, "请下拉状态栏，在编辑页手动添加“无线调试”磁贴", Toast.LENGTH_LONG).show()
-                            } catch (_: Exception) {
-                                Toast.makeText(context, "请在状态栏编辑页添加“无线调试”磁贴", Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    }, modifier = Modifier.weight(1f)) { Text("添加到状态栏") }
                 }
             }
         }
