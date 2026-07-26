@@ -73,6 +73,14 @@
             android:taskAffinity=""
             android:theme="@style/Theme.AideLink.Transparent" />
 
+        <activity
+            android:name=".service.WirelessAdbShortcutActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.AideLink.Transparent" />
+
         <service
             android:name=".service.ConnectionService"
             android:enabled="true"
@@ -84,6 +92,17 @@
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="dataSync|mediaProjection" />
+
+        <service
+            android:name=".service.WirelessAdbTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_wireless_adb"
+            android:label="无线调试"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
 
         <receiver
             android:name=".service.BootCompletedReceiver"

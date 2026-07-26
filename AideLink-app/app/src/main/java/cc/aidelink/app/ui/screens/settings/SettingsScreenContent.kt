@@ -571,6 +571,30 @@ internal fun LazyListScope.tabToolsItems(
                         }
                     }, modifier = Modifier.weight(1f)) { Text("复制 IP:端口") }
                 }
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        val requested = cc.aidelink.app.service.WirelessAdbShortcutManager
+                            .requestDesktopShortcut(context)
+                        Toast.makeText(
+                            context,
+                            if (requested) "请确认添加无线调试桌面快捷方式" else "当前桌面不支持固定快捷方式",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }, modifier = Modifier.weight(1f)) { Text("发送到桌面") }
+                    OutlinedButton(onClick = {
+                        val requested = cc.aidelink.app.service.WirelessAdbShortcutManager
+                            .requestQuickSettingsTile(context)
+                        if (!requested) {
+                            try {
+                                context.startActivity(android.content.Intent(Settings.ACTION_SETTINGS))
+                                Toast.makeText(context, "请下拉状态栏，在编辑页手动添加“无线调试”磁贴", Toast.LENGTH_LONG).show()
+                            } catch (_: Exception) {
+                                Toast.makeText(context, "请在状态栏编辑页添加“无线调试”磁贴", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }, modifier = Modifier.weight(1f)) { Text("添加到状态栏") }
+                }
             }
         }
     }
