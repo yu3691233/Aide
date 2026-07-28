@@ -49,6 +49,9 @@ class WirelessAdbShortcutActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 桌面快捷方式和快速设置磁贴都可能在 App 进程未运行时进入这里。
+        // 先恢复 AideLink 的 SSE/心跳连接，再切换无线 ADB，确保 PC 能获取最新 IP/端口。
+        ConnectionService.ensureStarted(this)
         setContent {
             AideLinkTheme {
                 WirelessAdbToggleScreen(uiState)

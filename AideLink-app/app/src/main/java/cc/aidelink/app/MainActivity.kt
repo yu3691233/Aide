@@ -213,12 +213,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startAndBindService() {
-        val intent = Intent(this, ConnectionService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
-        } else {
-            startService(intent)
-        }
+        val intent = ConnectionService.ensureStarted(this)
         bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
     }
 

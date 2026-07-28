@@ -697,5 +697,22 @@ class ConnectionService : Service() {
         private const val ADB_PORT_CHECK_INTERVAL_MS = 180_000L
         const val ACTION_WAKE_ON_LAN = "ACTION_WAKE_ON_LAN"
         const val EXTRA_MAC_ADDRESS = "mac_address"
+
+        /**
+         * 确保 AideLink 的前台连接服务运行。
+         *
+         * 所有能独立启动进程的入口（主界面、开机广播、桌面快捷方式、快速设置磁贴）
+         * 都必须调用这里，避免只完成局部动作却没有恢复服务端心跳。
+         */
+        fun ensureStarted(context: Context): Intent {
+            val appContext = context.applicationContext
+            val intent = Intent(appContext, ConnectionService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                appContext.startForegroundService(intent)
+            } else {
+                appContext.startService(intent)
+            }
+            return intent
+        }
     }
 }
