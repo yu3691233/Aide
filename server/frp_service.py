@@ -13,18 +13,18 @@ def _find_running_frp_process():
     try:
         import psutil
 
-        bridge_dir = os.path.normcase(os.path.abspath(str(BRIDGE_DIR)))
+        aidelink_configs = tuple(
+            os.path.normcase(os.path.abspath(os.path.join(str(BRIDGE_DIR), name)))
+            for name in ("frpc_run.toml", "frpc_run.ini")
+        )
         for proc in psutil.process_iter(attrs=["pid", "name", "cmdline"]):
             try:
                 name = (proc.info.get("name") or "").lower()
                 if name not in {"frpc.exe", "frpc"}:
                     continue
-                cmdline = " ".join(proc.info.get("cmdline") or [])
-                normalized_cmdline = os.path.normcase(cmdline)
-                if bridge_dir in normalized_cmdline:
-                    return proc
-                cwd = os.path.normcase(os.path.abspath(proc.cwd()))
-                if cwd == bridge_dir:
+                cmdline = proc.info.get("cmdline") or []
+                normalized_cmdline = os.path.normcase(" ".join(cmdline))
+                if any(config_path in normalized_cmdline for config_path in aidelink_configs):
                     return proc
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue

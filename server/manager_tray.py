@@ -706,6 +706,11 @@ def build_tray_menu():
             _tray_start_frp_now,
             enabled=not frp_status["running"],
         ),
+        MenuItem(
+            f"{'停止' if _get_devspace_status() else '启动'} DevSpace",
+            lambda _icon, _item: threading.Thread(target=_tray_toggle_devspace, daemon=True).start(),
+            enabled=True,
+        ),
         Menu.SEPARATOR,
         MenuItem("选择目标项目", _build_project_menu()),
         Menu.SEPARATOR,

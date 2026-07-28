@@ -2,6 +2,7 @@ import os
 import socket
 import subprocess
 import signal
+import psutil
 from flask import Blueprint, jsonify
 
 from paths import BRIDGE_DIR
@@ -24,11 +25,67 @@ def _get_user_path():
 
 devspace_bp = Blueprint('devspace_mcp', __name__)
 
-_devspace_proc = None
+_devspace_proc = None  # subprocess.Popen or psutil.Process
 _frpc_sg_proc = None
 SG_FRPS_HOST = os.environ.get("AIDELINK_FRPS_HOST", "")
 SG_FRPS_PORT = 7000
 DEVSPACE_PORT = 7676
+
+
+def _is_devspace_proc(proc):
+    """Check if a process object is still the tracked devspace."""
+    if proc is None:
+        return False
+    try:
+        if isinstance(proc, subprocess.Popen):
+            return proc.poll() is None
+        return proc.is_running() and proc.status() != "zombie"
+    except Exception:
+        return False
+
+
+def _find_running_devspace_proc():
+    """Find a running devspace process: either tracked externally."""
+    global _devspace_proc
+
+    if _is_devspace_proc(_devspace_proc):
+        return _devspace_proc
+
+    # Scan for external DevSpace: listener must belong to the official npm package command.
+    for pid in _netstat_pids_for_port(DEVSPACE_PORT):
+        try:
+            proc = psutil.Process(int(pid))
+            cmdline = " ".join(proc.cmdline()).lower()
+            name = proc.name().lower()
+            if "devspace" in cmdline and ("@waishnav/devspace" in cmdline or "devspace" in name):
+                _devspace_proc = proc
+                return proc
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+    return None
+
+
+def _find_running_frpc_sg_proc():
+    """Adopt the DevSpace FRPC after Flask reloads so status/start/stop stay accurate."""
+    global _frpc_sg_proc
+
+    if _is_devspace_proc(_frpc_sg_proc):
+        return _frpc_sg_proc
+
+    config_path = os.path.normcase(
+        os.path.abspath(os.path.join(str(BRIDGE_DIR), "frpc_sg.toml"))
+    )
+    for proc in psutil.process_iter(attrs=["pid", "name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            cmdline = os.path.normcase(" ".join(proc.info.get("cmdline") or []))
+            if name in {"frpc.exe", "frpc"} and config_path in cmdline:
+                _frpc_sg_proc = proc
+                return proc
+        except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            continue
+    return None
 
 
 def _find_devspace_cmd():
@@ -71,6 +128,8 @@ def _netstat_lines():
             capture_output=True,
             text=True,
             timeout=5,
+            encoding="utf-8",
+            errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
         return result.stdout.splitlines()
@@ -113,15 +172,21 @@ def devspace_start():
     global _devspace_proc, _frpc_sg_proc
 
     msgs = []
-    # 如果端口被占但跟踪丢失，先清理
-    if _is_port_listening(DEVSPACE_PORT) and (_devspace_proc is None or _devspace_proc.poll() is not None):
+
+    # Adopt external devspace if found (e.g. started manually or by another IDE)
+    existing = _find_running_devspace_proc()
+    if existing:
+        _devspace_proc = existing
+
+    # Only treat port as conflict if NOT a devspace process
+    if not _is_devspace_proc(_devspace_proc) and _is_port_listening(DEVSPACE_PORT):
         return jsonify({
             "success": False,
             "message": f"端口 {DEVSPACE_PORT} 已被其他进程占用，请关闭占用它的项目或修改 DevSpace 配置",
         }), 409
 
     # 1. 启动 DevSpace
-    if _devspace_proc and _devspace_proc.poll() is None:
+    if _is_devspace_proc(_devspace_proc):
         msgs.append("DevSpace MCP 已在运行中")
     else:
         cmd = _find_devspace_cmd()
@@ -140,11 +205,12 @@ def devspace_start():
         except Exception as e:
             return jsonify({"success": False, "message": f"DevSpace 启动失败: {e}"}), 500
 
-    # 2. 启动新加坡 frpc
+    # 2. 启动或接管新加坡 frpc
     frpc_cfg = os.path.join(BRIDGE_DIR, "frpc_sg.toml")
     frpc_bin = os.path.join(BRIDGE_DIR, "frpc.exe")
     if os.path.exists(frpc_bin) and os.path.exists(frpc_cfg):
-        if _frpc_sg_proc is None or _frpc_sg_proc.poll() is not None:
+        existing_frpc = _find_running_frpc_sg_proc()
+        if existing_frpc is None:
             _frpc_sg_proc = subprocess.Popen(
                 [frpc_bin, "-c", frpc_cfg],
                 cwd=BRIDGE_DIR,
@@ -164,17 +230,19 @@ def devspace_start():
 def devspace_stop():
     global _devspace_proc, _frpc_sg_proc
 
-    if _devspace_proc and _devspace_proc.poll() is None:
+    devspace_proc = _find_running_devspace_proc()
+    if devspace_proc is not None:
         try:
-            subprocess.call(["taskkill", "/F", "/T", "/PID", str(_devspace_proc.pid)],
+            subprocess.call(["taskkill", "/F", "/T", "/PID", str(devspace_proc.pid)],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
     _devspace_proc = None
 
-    if _frpc_sg_proc and _frpc_sg_proc.poll() is None:
+    frpc_proc = _find_running_frpc_sg_proc()
+    if frpc_proc is not None:
         try:
-            _frpc_sg_proc.terminate()
+            frpc_proc.terminate()
         except Exception:
             pass
     _frpc_sg_proc = None
@@ -186,19 +254,20 @@ def devspace_stop():
 def devspace_status():
     global _devspace_proc, _frpc_sg_proc
 
-    # 侦查：端口是否在监听
-    port_listening = _is_port_listening(DEVSPACE_PORT)
+    devspace_proc = _find_running_devspace_proc()
+    devspace_running = devspace_proc is not None
 
-    # 侦查：frpc 是否与新加坡有连接
-    sg_connected = _find_orphan_frpc_sg()
+    frpc_proc = _find_running_frpc_sg_proc()
+    frpc_running = frpc_proc is not None
 
-    # 修补进程跟踪
-    if port_listening and (_devspace_proc is None or _devspace_proc.poll() is not None):
-        pass
-    devspace_running = (_devspace_proc is not None and _devspace_proc.poll() is None) or port_listening
-    frpc_running = (_frpc_sg_proc is not None and _frpc_sg_proc.poll() is None) or sg_connected
+    devspace_pid = None
+    if devspace_running:
+        try:
+            devspace_pid = devspace_proc.pid
+        except Exception:
+            pass
 
     return jsonify({
-        "devspace": {"running": devspace_running, "pid": _devspace_proc.pid if devspace_running and _devspace_proc else None},
-        "frpc_sg": {"running": frpc_running, "pid": _frpc_sg_proc.pid if frpc_running and _frpc_sg_proc else None},
+        "devspace": {"running": devspace_running, "pid": devspace_pid},
+        "frpc_sg": {"running": frpc_running, "pid": frpc_proc.pid if frpc_running else None},
     })

@@ -102,7 +102,7 @@ async function saveFrpServerConfig() {
 
   data.frp.enabled = document.getElementById('cfg-frp-enabled').checked;
 
-  data.frp.server_addr = document.getElementById('cfg-frp-server-addr').value;
+  data.frp.server_addr = (document.getElementById('cfg-frp-server-addr').value || '').trim();
 
   data.frp.server_port = parseInt(document.getElementById('cfg-frp-server-port').value) || 7000;
 

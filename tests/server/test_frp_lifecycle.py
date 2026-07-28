@@ -33,6 +33,23 @@ class FrpLifecycleTests(unittest.TestCase):
         ):
             self.assertIs(process, frp_service._find_running_frp_process())
 
+    def test_ignores_same_config_filename_from_another_project(self):
+        process = Mock()
+        process.info = {
+            "pid": 456,
+            "name": "frpc.exe",
+            "cmdline": [r"C:\other\frpc.exe", "-c", r"C:\other\frpc_run.toml"],
+        }
+        psutil = Mock()
+        psutil.process_iter.return_value = [process]
+        psutil.NoSuchProcess = RuntimeError
+        psutil.AccessDenied = PermissionError
+
+        with patch.dict(sys.modules, {"psutil": psutil}), patch.object(
+            frp_service, "BRIDGE_DIR", Path(r"F:\aide\server")
+        ):
+            self.assertIsNone(frp_service._find_running_frp_process())
+
     def test_auto_start_checkbox_only_updates_persisted_setting(self):
         config = {"frp": {"enabled": False, "server_addr": "example"}}
 
