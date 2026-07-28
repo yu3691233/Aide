@@ -491,7 +491,7 @@ internal fun LazyListScope.tabToolsItems(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = {
                         val requested = cc.aidelink.app.service.WirelessAdbShortcutManager
-                            .requestDesktopShortcut(context)
+                            .requestDesktopShortcut(context, adbStatus.value?.wirelessAdbEnabled == true)
                         Toast.makeText(
                             context,
                             if (requested) "请确认添加无线调试桌面快捷方式" else "当前桌面不支持固定快捷方式",

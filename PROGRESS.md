@@ -102,7 +102,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | 项目级灵感与跨 IDE 任务筛选 | `OfflineTaskCache.kt`、`TaskListPanel.kt`、`ChatViewModel.kt` | ✅ “全部”展示当前项目所有 IDE 任务；本地灵感按项目隔离且不绑定 IDE，派发时再选择目标；卡片标题显示项目名，版本优先显示 AideLink 版本 |
 | 项目与 IDE 功能入口收敛 | `ChatScreen.kt`、`ChatDialogs.kt` | ✅ 左上角统一切换 AideLink 当前项目；IDE 下拉只切目标，独立弹窗负责启动、关闭、项目、历史和适配功能 |
 | OpenCode 统一会话入口 | `MainScreen.kt`、`SessionListScreen.kt`、`OpenCodeApi.kt` | ✅ 用户侧合并桌面/Web 身份，旧 `oc` 自动迁移；主页显示并自动刷新会话列表，输入首条消息后创建会话并进入官方 Web；兼容 OpenCode 1.17.4 的项目目录查询参数 |
-| 无线调试快捷开关 | `WirelessAdbShortcutActivity.kt`、`WirelessAdbTileService.kt`、`SettingsScreenContent.kt` | ✅ 支持发送到桌面与添加系统快速设置磁贴；点击时未开启则一键开启，已开启则关闭 |
+| 无线调试快捷开关 | `WirelessAdbShortcutActivity.kt`、`WirelessAdbTileService.kt`、`SettingsScreenContent.kt` | ✅ 支持桌面与系统快速设置磁贴；点击显示启动/关闭动画，按状态更新快捷方式名称和图标，磁贴通过可见 Activity 可靠执行切换 |
 
 ### 2.3 管理面板 / Web
 
@@ -224,6 +224,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | 日期 | 更新 | 执行方 |
 |---|---|---|
+| 2026-07-28 | 完善无线调试快捷开关：新增切换动画、启停双图标与动态名称，修复快速设置磁贴点击无效 | Codex |
 | 2026-07-26 | Android 无线调试新增桌面快捷方式和系统快速设置磁贴，统一按当前状态切换开启/关闭 | Codex |
 | 2026-07-09 | 将 `PROGRESS.md` 从长日志重构为当前状态文档 | ChatGPT / DevSpace |
 | 2026-07-09 | 建立 `TECH_DEBT.md`，将技术债从进度文档中分离 | ChatGPT / DevSpace |

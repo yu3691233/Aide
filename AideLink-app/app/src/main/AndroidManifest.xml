@@ -79,7 +79,7 @@
             android:exported="true"
             android:noHistory="true"
             android:taskAffinity=""
-            android:theme="@style/Theme.AideLink.Transparent" />
+            android:theme="@style/Theme.AideLink" />
 
         <service
             android:name=".service.ConnectionService"
@@ -96,12 +96,15 @@
         <service
             android:name=".service.WirelessAdbTileService"
             android:exported="true"
-            android:icon="@drawable/ic_wireless_adb"
-            android:label="无线调试"
+            android:icon="@drawable/ic_wireless_adb_tile_off"
+            android:label="启动无线调试"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
             <intent-filter>
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
         </service>
 
         <receiver
