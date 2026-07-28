@@ -25,7 +25,7 @@ from device_manager import (
     add_alias_ip,
 )
 from network_utils import ADB_PATH
-from connected_devices import get_connected, get_active_ips
+from connected_devices import get_connected, get_active_ips, update_device_alias
 from android_project import resolve_project_apk
 from config import load_settings as _load_settings, normalize_project_path, project_path_key
 
@@ -892,9 +892,18 @@ def api_adb_report():
     ip = data.get("ip")
     port = data.get("port")
     enabled = data.get("enabled", False)
+    device_id = data.get("device_id")
+    model = data.get("model")
 
     if not ip:
         return jsonify({"ok": False, "error": "Missing ip"}), 400
+
+    resolved_alias = update_device_alias(
+        ip,
+        device_serial=device_id,
+        device_model=model,
+        port=int(port) if port else None,
+    )
 
     if enabled and port:
         port = int(port)
@@ -920,7 +929,13 @@ def api_adb_report():
                     pass
         threading.Thread(target=_bg_connect, daemon=True).start()
 
-        return jsonify({"ok": True, "message": f"Port reported and connecting: {ip}:{port}"})
+        return jsonify({
+            "ok": True,
+            "alias": resolved_alias,
+            "ip": ip,
+            "port": port,
+            "message": f"Port reported and connecting: {ip}:{port}",
+        })
 
     # enabled=false：App 关闭了无线调试，清理服务端 ADB 死连接
     if not enabled:
@@ -935,7 +950,13 @@ def api_adb_report():
                 pass
         threading.Thread(target=_bg_disconnect, daemon=True).start()
 
-    return jsonify({"ok": True, "message": "Status received"})
+    return jsonify({
+        "ok": True,
+        "alias": resolved_alias,
+        "ip": ip,
+        "port": int(port) if port else 0,
+        "message": "Status received",
+    })
 
 
 @device_bp.route("/api/adb/root/install", methods=["POST"])

@@ -34,8 +34,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.put
-import cc.aidelink.app.domain.model.bridge.*
-
+import cc.aidelink.app.domain.model.bridge.*
+
+data class AdbReportInfo(
+    val ok: Boolean,
+    val alias: String? = null,
+    val ip: String = "",
+    val port: Int = 0,
+)
+
 /**
  * AideLink 桥接 API - 调用本机 Flask phone_chat_bridge.py
  *
@@ -1114,20 +1121,33 @@ class BridgeApi(
         else -> false
     }
 
-    suspend fun reportAdbStatus(ip: String, port: Int, enabled: Boolean): Boolean = try {
-        val body = buildJsonObject {
-            put("ip", ip)
-            put("port", port)
-            put("enabled", enabled)
-        }
-        val resp = client.post("$baseUrl/api/adb/report") {
-            contentType(ContentType.Application.Json)
-            setBody(body.toString())
-        }
-        resp.status.isSuccess()
-    } catch (e: Exception) {
-        false
-    }
+    suspend fun reportAdbStatusDetails(ip: String, port: Int, enabled: Boolean): AdbReportInfo = try {
+        val body = buildJsonObject {
+            put("ip", ip)
+            put("port", port)
+            put("enabled", enabled)
+            deviceSerial?.let { put("device_id", it) }
+            put("model", android.os.Build.MODEL.orEmpty())
+            put("brand", android.os.Build.BRAND.orEmpty())
+        }
+        val resp = client.post("$baseUrl/api/adb/report") {
+            contentType(ContentType.Application.Json)
+            setBody(body.toString())
+        }
+        val raw = resp.bodyAsText()
+        val payload = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+        AdbReportInfo(
+            ok = resp.status.isSuccess() && payload?.get("ok")?.jsonPrimitive?.booleanOrNull != false,
+            alias = payload?.get("alias")?.jsonPrimitive?.contentOrNull,
+            ip = payload?.get("ip")?.jsonPrimitive?.contentOrNull ?: ip,
+            port = payload?.get("port")?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: port,
+        )
+    } catch (e: Exception) {
+        AdbReportInfo(ok = false, ip = ip, port = port)
+    }
+
+    suspend fun reportAdbStatus(ip: String, port: Int, enabled: Boolean): Boolean =
+        reportAdbStatusDetails(ip, port, enabled).ok
 
     // ─── App 更新 ─────────────────────────────────────────────
 

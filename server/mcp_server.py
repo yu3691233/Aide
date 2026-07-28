@@ -586,31 +586,46 @@ def handle_adb_install_project_apk(arguments):
     aliases = (devices_payload or {}).get("aliases") or {}
     device_entry = aliases.get(alias) if alias else None
 
-    resolved_alias = None
-    resolved_ip = None
-    resolved_port = None
-
-    if device_entry:
-        resolved_alias = alias
-        resolved_ip = device_entry.get("ip") or explicit_ip
-        resolved_port = device_entry.get("port")
-    else:
-        # fallback：查活跃 IP 列表
+    # 无别名或别名保存了多个历史 IP 时读取实时心跳；单 IP 别名保持原快速路径。
+    entry_known_ips = {
+        value for value in (
+            [device_entry.get("ip")] + (device_entry.get("ips") or [])
+            if device_entry else []
+        ) if value
+    }
+    active_payload = {}
+    if not device_entry or len(entry_known_ips) > 1:
         try:
             active_payload = _bridge_get_json("/api/debug/connected", timeout=10)
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
             active_payload = {}
-        # active_payload: {ip: "Ns ago"}，过滤出 120s 内活跃的
-        active_ips = []
-        for ip_key, ago_text in (active_payload or {}).items():
-            try:
-                seconds = float(str(ago_text).split("s")[0])
-            except (ValueError, IndexError):
-                seconds = 999
-            if seconds <= 120:
-                active_ips.append((ip_key, seconds))
-        active_ips.sort(key=lambda x: x[1])  # 最近活跃优先
+    active_ips = []
+    for ip_key, ago_text in (active_payload or {}).items():
+        try:
+            seconds = float(str(ago_text).split("s")[0])
+        except (ValueError, IndexError):
+            seconds = 999
+        if seconds <= 120:
+            active_ips.append((ip_key, seconds))
+    active_ips.sort(key=lambda x: x[1])
 
+    resolved_alias = None
+    resolved_ip = None
+    resolved_port = None
+    resolved_from_active_history = False
+
+    if device_entry:
+        resolved_alias = alias
+        active_known_ips = [item for item in active_ips if item[0] in entry_known_ips]
+        resolved_ip = explicit_ip or (
+            active_known_ips[0][0] if active_known_ips else device_entry.get("ip")
+        )
+        resolved_from_active_history = bool(
+            active_known_ips and resolved_ip != device_entry.get("ip")
+        )
+        resolved_port = device_entry.get("port")
+    else:
+        # fallback：使用实时活跃 IP 列表
         if explicit_ip:
             resolved_ip = explicit_ip
             for a, info in aliases.items():
@@ -696,7 +711,7 @@ def handle_adb_install_project_apk(arguments):
     # alias 优先传给服务端（让 _ensure_adb_device 走 alias 的 ips 候选）；
     # 否则用 ip + port 直接走服务端的 _publish_wireless_request 链路。
     connect_request = {"timeout": timeout}
-    if resolved_alias:
+    if resolved_alias and not resolved_from_active_history:
         connect_request["alias"] = resolved_alias
     else:
         connect_request["ip"] = resolved_ip

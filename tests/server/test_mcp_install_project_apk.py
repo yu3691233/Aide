@@ -158,7 +158,7 @@ class AdbInstallProjectApkTests(unittest.TestCase):
         self.assertEqual(5, len(recorder.calls))
         urls = [_suffix(c[0]) for c in recorder.calls]
         self.assertEqual(
-            ["/api/devices", "/api/debug/connected", "/api/settings", "/api/adb/connect", "/api/adb/project-install"],
+            ["/api/devices", "/api/debug/connected", "/settings", "/api/adb/connect", "/api/adb/project-install"],
             urls,
         )
         # connect payload 用 ip+port（alias 未解析到）
@@ -166,6 +166,47 @@ class AdbInstallProjectApkTests(unittest.TestCase):
         self.assertNotIn("alias", connect_payload)
         self.assertEqual("192.168.1.10", connect_payload["ip"])
         self.assertEqual(5555, connect_payload["port"])
+
+    def test_alias_prefers_active_historical_ip_over_stale_primary_ip(self):
+        recorder = _Recorder([
+            _FakeResponse({"ok": True, "aliases": {
+                "手机": {
+                    "ip": "192.168.3.31",
+                    "ips": ["192.168.3.31", "192.168.1.31"],
+                    "port": 5555,
+                },
+            }}),
+            _FakeResponse({"192.168.1.31": "1s ago"}),
+            _FakeResponse({"ok": True, "settings": {
+                "current_project": "F:\\aide",
+                "projects": [{"path": "F:\\aide", "name": "aide"}],
+            }}),
+            _FakeResponse({
+                "ok": True,
+                "device": "192.168.1.31:5555",
+                "ip": "192.168.1.31",
+                "port": 5555,
+                "method": "already_connected",
+            }),
+            _FakeResponse({
+                "ok": True,
+                "message": "目标项目 APK 安装完成",
+                "apk_path": "F:\\aide\\app-debug.apk",
+                "application_id": "cc.aidelink.app",
+                "output": "Success",
+            }),
+        ])
+        with patch("mcp_server.urllib.request.urlopen", side_effect=recorder):
+            result = mcp_server.handle_adb_install_project_apk({
+                "alias": "手机",
+                "project_path": "F:\\aide",
+                "user_confirmed": True,
+            })
+        self.assertFalse(result.get("isError", False), result)
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual("192.168.1.31", payload["ip"])
+        connect_payload = recorder.calls[3][1]
+        self.assertEqual("192.168.1.31", connect_payload["ip"])
 
     def test_alias_not_found_falls_back_to_active_ip(self):
         """alias 提供但未找到 + /api/debug/connected 有活跃 IP → 自动选用活跃 IP。"""
@@ -234,7 +275,7 @@ class AdbInstallProjectApkTests(unittest.TestCase):
         self.assertIn("settings.projects", result["content"][0]["text"])
         # alias 路径不调 /api/debug/connected
         urls = [_suffix(c[0]) for c in recorder.calls]
-        self.assertEqual(["/api/devices", "/api/settings"], urls)
+        self.assertEqual(["/api/devices", "/settings"], urls)
 
     def test_install_failure_returns_stage_install_error(self):
         recorder = _Recorder([
@@ -301,7 +342,7 @@ class AdbInstallProjectApkTests(unittest.TestCase):
         self.assertEqual(4, len(recorder.calls))
         urls = [_suffix(c[0]) for c in recorder.calls]
         self.assertEqual(
-            ["/api/devices", "/api/settings", "/api/adb/connect", "/api/adb/project-install"],
+            ["/api/devices", "/settings", "/api/adb/connect", "/api/adb/project-install"],
             urls,
         )
         # connect payload uses alias path.
@@ -345,6 +386,7 @@ class AdbInstallProjectApkTests(unittest.TestCase):
                 "projects": [{"path": "F:\\aide", "name": "aide"}],
             }}),
             _FakeResponse({"ok": False, "error": "等待超时(30s)，App 未回报或连接失败"}),
+            _FakeResponse({"ok": True, "devices": []}),
         ])
         with patch("mcp_server.urllib.request.urlopen", side_effect=recorder):
             result = mcp_server.handle_adb_install_project_apk({
