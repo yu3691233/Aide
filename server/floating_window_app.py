@@ -363,10 +363,16 @@ def _task_test_result(task):
 def _latest_task_id(tasks):
     if not tasks:
         return None
+    return _latest_task(tasks).get("task_id")
+
+
+def _latest_task(tasks):
+    if not tasks:
+        return None
     return max(
         tasks,
         key=lambda task: str(task.get("updated_at") or task.get("created_at") or ""),
-    ).get("task_id")
+    )
 
 
 def _task_title(task):
@@ -597,6 +603,8 @@ class FloatingWindowApp:
         self.drag_moved = False
         self.is_dragging = False
         self.native_drag_started = False
+        self.compact_mode = False
+        self._full_window_height_before_compact = None
         self.resize_mode = False
         self.is_resizing = False
         self.resize_edge = None
@@ -745,15 +753,19 @@ class FloatingWindowApp:
 
         actions = tk.Frame(self.title_bar, bg=card, highlightthickness=0)
         actions.pack(side="right", padx=5, pady=2)
+        self.compact_btn = self._icon_button(actions, "minus", self.toggle_compact_mode, size=16)
+        self.compact_btn.pack(side="left", padx=1)
         self.top_btn = self._icon_button(actions, "pin", self.toggle_topmost, size=16)
         self.top_btn.pack(side="left", padx=1)
         self.close_btn = self._icon_button(actions, "x", self.close, size=16)
         self.close_btn.pack(side="left", padx=1)
 
         composer = tk.Frame(shell, bg=bg)
+        self.composer = composer
         composer.pack(side="bottom", fill="x", padx=10, pady=(0, 8))
 
         ide_row = tk.Frame(composer, bg=bg)
+        self.ide_row = ide_row
         ide_row.pack(fill="x", pady=(0, 3))
         self.ide_frame = tk.Frame(ide_row, bg=bg)
         self.ide_frame.pack(side="left", fill="x", expand=True)
@@ -809,14 +821,17 @@ class FloatingWindowApp:
         input_shell.bind("<Configure>", _resize_input)
 
         body = tk.Frame(shell, bg=bg)
+        self.body = body
         body.pack(fill="both", expand=True)
         task_section = tk.Frame(body, bg=bg)
+        self.task_section = task_section
         task_section.pack(fill="both", expand=True, padx=12, pady=(10, 0))
         self.summary_frame = tk.Frame(task_section, bg=bg)
         self.summary_frame.pack_forget()
         self.context_tools_frame = tk.Frame(task_section, bg=bg)
         self.context_tools_frame.pack(fill="x", pady=(0, 3))
         tabs = tk.Frame(task_section, bg=bg)
+        self.tabs = tabs
         tabs.pack(fill="x", pady=(0, 3))
         self.tab_buttons = {}
         self.tab_lines = {}
@@ -1310,6 +1325,82 @@ class FloatingWindowApp:
             ).pack(fill="x", padx=3, pady=(3, 8))
         self._render_prompt_builder()
 
+    def _render_compact_pending_task(self, task):
+        if not task:
+            return
+        # 精简模式只展示一张任务卡，不允许再展开更多操作撑高窗口。
+        self.expanded_task_id = None
+        type_labels = {
+            "android": ("Android", "#effaf3", "#24864b", "smartphone"),
+            "web": ("Web", "#eff6ff", "#0867f2", "globe"),
+            "general": ("通用", "#f4f1ff", "#7657d9", "bot"),
+        }
+        task_card = self.tk.Canvas(
+            self.task_frame,
+            height=self._task_card_height(task),
+            bg="#ffffff",
+            highlightthickness=0,
+            cursor="arrow",
+        )
+        task_card.pack(fill="x")
+        task_card.bind(
+            "<Configure>",
+            lambda event, canvas=task_card, item=task, labels=type_labels:
+                self._draw_task_card(canvas, event.width, item, labels),
+        )
+
+    def _compact_window_height(self, pending_task=None):
+        input_height = (
+            self._input_shell_height_expanded
+            if self.input_expanded
+            else self._input_shell_height
+        )
+        height = self.title_bar_height + input_height + round(12 * self.ui_scale)
+        if pending_task:
+            height += self._task_card_height(pending_task) + round(8 * self.ui_scale)
+        return max(round(108 * self.ui_scale), height)
+
+    def _current_compact_pending_task(self):
+        tasks = [
+            task for task in (self.current_model.get("tasks", []) if self.current_model else [])
+            if task.get("content_kind") != "inspiration"
+            and _task_group_name(task) == "待派发"
+        ]
+        return _latest_task(tasks)
+
+    def _minimum_window_height(self):
+        if getattr(self, "compact_mode", False):
+            return self._compact_window_height(self._current_compact_pending_task())
+        return 200
+
+    def _apply_compact_widget_layout(self, has_pending_task):
+        if self.compact_mode:
+            self.ide_row.pack_forget()
+            self.context_tools_frame.pack_forget()
+            self.tabs.pack_forget()
+            self.status_label.pack_forget()
+            if has_pending_task:
+                if not self.body.winfo_manager():
+                    self.body.pack(fill="both", expand=True)
+                if not self.task_canvas.winfo_manager():
+                    self.task_canvas.pack(fill="both", expand=True)
+            else:
+                self.body.pack_forget()
+            return
+
+        if not self.body.winfo_manager():
+            self.body.pack(fill="both", expand=True)
+        if not self.ide_row.winfo_manager():
+            self.ide_row.pack(fill="x", pady=(0, 3), before=self.input_frame)
+        if not self.context_tools_frame.winfo_manager():
+            self.context_tools_frame.pack(fill="x", pady=(0, 3), before=self.task_canvas)
+        if not self.tabs.winfo_manager():
+            self.tabs.pack(fill="x", pady=(0, 3), before=self.task_canvas)
+        if not self.task_canvas.winfo_manager():
+            self.task_canvas.pack(fill="both", expand=True)
+        if not self.status_label.winfo_manager():
+            self.status_label.pack(fill="x", pady=(4, 0))
+
     def _render_prompt_builder(self):
         tk = self.tk
         panel = tk.Frame(
@@ -1477,19 +1568,27 @@ class FloatingWindowApp:
         )
         self.root.title(model["title"])
         visible_tasks = [task for task in model["tasks"] if task.get("content_kind") != "inspiration"]
+        pending_tasks = [
+            task for task in visible_tasks
+            if _task_group_name(task) == "待派发"
+        ]
+        compact_pending_task = _latest_task(pending_tasks) if self.compact_mode else None
         pending_ids = {
             task.get("task_id") for task in visible_tasks
             if _task_group_name(task) == "待测试" and task.get("task_id")
         }
         self.selected_test_task_ids.intersection_update(pending_ids)
-        if self.active_tab == "create":
-            pending = [
-                task for task in visible_tasks
-                if _task_group_name(task) == "待派发"
-            ]
+        if self.compact_mode:
+            compact_height = self._compact_window_height(compact_pending_task)
+            self.root.minsize(
+                min(int(350 * self.ui_scale), self.window_width),
+                compact_height,
+            )
+            target_h = compact_height
+        elif self.active_tab == "create":
             content_height = (
-                sum(self._task_card_height(task) + 4 for task in pending)
-                + (24 if pending else 28)
+                sum(self._task_card_height(task) + 4 for task in pending_tasks)
+                + (24 if pending_tasks else 28)
                 + 185
                 + min(3, len(getattr(self, "prompt_candidates", []) or [])) * 38
             )
@@ -1517,22 +1616,26 @@ class FloatingWindowApp:
             )
         else:
             content_height = 42
-        compact_height = max(self.min_window_height, min(self.max_window_height, int(260 * self.ui_scale) + content_height))
-        # 首次渲染使用内容所需的紧凑高度；之后保留用户当前窗口高度。
-        try:
-            cur_h = self.root.winfo_height()
-        except Exception:
-            cur_h = 0
-        target_h = (
-            cur_h
-            if cur_h > 1
-            else getattr(self, "initial_window_height", compact_height)
-        )
+        if not self.compact_mode:
+            compact_height = max(self.min_window_height, min(self.max_window_height, int(260 * self.ui_scale) + content_height))
+            # 首次渲染使用内容所需的紧凑高度；之后保留用户当前窗口高度。
+            try:
+                cur_h = self.root.winfo_height()
+            except Exception:
+                cur_h = 0
+            target_h = (
+                cur_h
+                if cur_h > 1
+                else getattr(self, "initial_window_height", compact_height)
+            )
+            self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
         self.root.geometry(f"{self.window_width}x{target_h}")
         self.title_label.config(text=model["project_name"])
         self._render_capability_icons(model["capabilities"])
         self._render_context_tools(model["capabilities"])
         self._set_status("")
+        self._apply_compact_widget_layout(compact_pending_task is not None)
+        self._sync_compact_button()
 
         self._clear_rows(self.ide_frame)
         running = [ide for ide in model["ides"] if ide["running"]]
@@ -1572,7 +1675,9 @@ class FloatingWindowApp:
             self.tab_lines[key].config(bg="#0867f2" if active else "#dbe2ea")
         self._clear_rows(self.task_frame)
         tasks = [task for task in model["tasks"] if task.get("content_kind") != "inspiration"]
-        if self.active_tab == "create":
+        if self.compact_mode:
+            self._render_compact_pending_task(compact_pending_task)
+        elif self.active_tab == "create":
             self._render_create_tab(tasks, summary_styles)
         elif self.active_tab == "tools":
             self._render_tools_tab()
@@ -3410,6 +3515,43 @@ class FloatingWindowApp:
         self.active_tab = tab
         self._render(self.current_model)
 
+    def toggle_compact_mode(self):
+        entering = not getattr(self, "compact_mode", False)
+        if entering and getattr(self, "resize_mode", False):
+            self.toggle_resize_mode()
+        if entering:
+            try:
+                current_height = int(self.root.winfo_height())
+            except (AttributeError, TypeError, ValueError):
+                current_height = 0
+            self._full_window_height_before_compact = (
+                current_height if current_height > 1 else None
+            )
+        self.compact_mode = entering
+        self._update_window_state(compact_mode=self.compact_mode)
+        if not entering:
+            restore_height = self._full_window_height_before_compact
+            if not restore_height:
+                restore_height = getattr(
+                    self,
+                    "target_window_height",
+                    getattr(self, "initial_window_height", self.min_window_height),
+                )
+            restore_height = max(
+                self.min_window_height,
+                min(self.max_window_height, int(restore_height)),
+            )
+            self.root.minsize(
+                min(int(350 * self.ui_scale), self.window_width),
+                200,
+            )
+            self.root.geometry(f"{self.window_width}x{restore_height}")
+            self.root.update_idletasks()
+            self._full_window_height_before_compact = None
+        if self.current_model:
+            self._render(self.current_model)
+        self._sync_compact_button()
+
     def select_prompt_task_type(self, task_type):
         if task_type not in {key for key, _label in PROMPT_TASK_TYPES}:
             return
@@ -3430,6 +3572,8 @@ class FloatingWindowApp:
         self.input_box.focus_set()
 
     def toggle_task_more(self, task_id):
+        if getattr(self, "compact_mode", False):
+            return
         self.expanded_task_id = None if self.expanded_task_id == task_id else task_id
         self._render(self.current_model)
 
@@ -3495,6 +3639,8 @@ class FloatingWindowApp:
         self.input_expanded = bool(expanded)
         target_height = self._input_shell_height_expanded if self.input_expanded else self._input_shell_height
         self.input_shell.config(height=target_height)
+        if getattr(self, "compact_mode", False) and self.current_model:
+            self._render(self.current_model)
 
     def _auto_expand_input(self, _event=None):
         self.input_expand_after_id = None
@@ -4677,7 +4823,8 @@ class FloatingWindowApp:
                 self.max_window_height = geometry.max_height
                 self.target_window_height = geometry.height
                 self.root.minsize(
-                    min(int(350 * self.ui_scale), self.window_width), 200
+                    min(int(350 * self.ui_scale), self.window_width),
+                    self._minimum_window_height(),
                 )
         try:
             root_width = int(self.root.winfo_width())
@@ -4787,8 +4934,9 @@ class FloatingWindowApp:
         """切换显示器档位后，刷新 title_bar 里初始化时创建、_render 不重建的图标。
 
         _render 会重建 capability_frame 和 send_btn 的图标，但 title_bar 里的
-        pin/close/chevron 按钮只在 _build_ui 时创建一次，需要手动刷新 image。
+        compact/pin/close/chevron 按钮只在 _build_ui 时创建一次，需要手动刷新 image。
         """
+        self._sync_compact_button()
         try:
             self.top_btn.config(image=self.icons.get("pin", 16, "#0867f2" if self.is_topmost else "#657084"))
         except Exception:
@@ -4799,6 +4947,16 @@ class FloatingWindowApp:
             pass
         try:
             self.chevron_label.config(image=self.icons.get("chevron_down", 13))
+        except Exception:
+            pass
+
+    def _sync_compact_button(self):
+        button = getattr(self, "compact_btn", None)
+        if button is None:
+            return
+        try:
+            icon_name = "expand" if getattr(self, "compact_mode", False) else "minus"
+            button.config(image=self.icons.get(icon_name, 16, "#263246"))
         except Exception:
             pass
 
@@ -4821,7 +4979,10 @@ class FloatingWindowApp:
         previous = (self.window_width, self.min_window_height, self.max_window_height)
         self._set_monitor_profile(monitor)
         changed = previous != (self.window_width, self.min_window_height, self.max_window_height)
-        self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
+        self.root.minsize(
+            min(int(350 * self.ui_scale), self.window_width),
+            self._minimum_window_height(),
+        )
         # 拖动 / 缩放时跳过 _render，避免 self.root.geometry(...) 把用户尺寸打回原形。
         if (
             changed
@@ -4878,6 +5039,7 @@ class FloatingWindowApp:
         self._update_window_state(
             input_draft=self._input_text(),
             active_tab=getattr(self, "active_tab", "create"),
+            compact_mode=bool(getattr(self, "compact_mode", False)),
             prompt_task_type=getattr(self, "prompt_task_type", "unspecified"),
             prompt_component_name=getattr(self, "prompt_component_name", ""),
             prompt_component_location=getattr(self, "prompt_component_location", ""),
@@ -4891,6 +5053,8 @@ class FloatingWindowApp:
         restored_tab = str(state.get("active_tab") or "")
         if restored_tab in {"create", "manage", "tools"}:
             self.active_tab = restored_tab
+        self.compact_mode = state.get("compact_mode") is True
+        self._sync_compact_button()
         restored_type = str(state.get("prompt_task_type") or "")
         if restored_type in {key for key, _label in PROMPT_TASK_TYPES}:
             self.prompt_task_type = restored_type

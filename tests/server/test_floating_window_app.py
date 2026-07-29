@@ -589,6 +589,67 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         ]
         self.assertEqual("newer", fwa._latest_task_id(tasks))
 
+    def test_latest_task_returns_most_recent_pending_item(self):
+        tasks = [
+            {"task_id": "older", "updated_at": "2026-07-28T10:00:00"},
+            {"task_id": "newer", "updated_at": "2026-07-29T10:00:00"},
+        ]
+
+        self.assertEqual("newer", fwa._latest_task(tasks)["task_id"])
+        self.assertIsNone(fwa._latest_task([]))
+
+    def test_compact_height_only_adds_one_pending_card(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.ui_scale = 1.0
+        app.title_bar_height = 40
+        app._input_shell_height = 58
+        app._input_shell_height_expanded = 120
+        app.input_expanded = False
+        app._task_card_height = Mock(return_value=76)
+
+        without_task = app._compact_window_height()
+        with_task = app._compact_window_height({"task_id": "pending"})
+
+        self.assertEqual(110, without_task)
+        self.assertEqual(194, with_task)
+        app._task_card_height.assert_called_once()
+
+    def test_toggle_compact_mode_restores_previous_full_height(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_height.return_value = 680
+        app.compact_mode = False
+        app.current_model = {}
+        app.ui_scale = 1.0
+        app.window_width = 440
+        app.min_window_height = 420
+        app.max_window_height = 900
+        app._update_window_state = Mock()
+        app._sync_compact_button = Mock()
+
+        app.toggle_compact_mode()
+        self.assertTrue(app.compact_mode)
+        self.assertEqual(680, app._full_window_height_before_compact)
+        app._update_window_state.assert_called_with(compact_mode=True)
+
+        app.toggle_compact_mode()
+        self.assertFalse(app.compact_mode)
+        app.root.geometry.assert_called_with("440x680")
+        app.root.update_idletasks.assert_called_once_with()
+        app._update_window_state.assert_called_with(compact_mode=False)
+
+    def test_compact_pending_task_ignores_inspirations_and_non_pending(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.current_model = {
+            "tasks": [
+                {"task_id": "inspiration", "content_kind": "inspiration", "status": "待派发", "updated_at": "2026-07-29T12:00:00"},
+                {"task_id": "running", "content_kind": "task", "status": "执行中", "updated_at": "2026-07-29T11:00:00"},
+                {"task_id": "pending", "content_kind": "task", "status": "待派发", "updated_at": "2026-07-29T10:00:00"},
+            ]
+        }
+
+        self.assertEqual("pending", app._current_compact_pending_task()["task_id"])
+
     def test_task_surface_groups_android_and_web_tasks(self):
         model = fwa.build_home_model({
             "project": {"name": "AideLink", "capabilities": ["web", "android"]},
