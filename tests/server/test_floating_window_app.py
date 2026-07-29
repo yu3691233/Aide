@@ -647,6 +647,23 @@ class FloatingWindowAppModelTests(unittest.TestCase):
 
         self.assertEqual((1080, 340), position)
 
+    def test_show_initial_window_restores_saved_rect_after_mapping(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.after.side_effect = lambda _delay, callback: callback()
+
+        with (
+            patch("floating_window_app._toplevel_window_handle", return_value=12345),
+            patch("floating_window_app._set_window_rect") as set_window_rect,
+        ):
+            app._show_initial_window(320, 180, 560, 720)
+
+        app.root.update_idletasks.assert_called()
+        app.root.deiconify.assert_called_once_with()
+        self.assertEqual(2, set_window_rect.call_count)
+        set_window_rect.assert_called_with(12345, 320, 180, 560, 720)
+        app.root.after.assert_called_once()
+
     def test_monitor_profile_balances_width_and_height(self):
         app = object.__new__(fwa.FloatingWindowApp)
 

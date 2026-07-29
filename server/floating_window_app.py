@@ -637,6 +637,9 @@ class FloatingWindowApp:
         self.test_feedback_context = ""
         self.current_model = {}
         self.root = tk.Tk()
+        # 启动阶段先保持隐藏，避免 Tk 在 (0, 0) 映射窗口后再异步移动，
+        # 导致用户看到浮窗固定出现在左上角或出现明显闪动。
+        self.root.withdraw()
         self.ui_scale = 1.0
         self._apply_scaling()
         self.icons = IconFactory(self.root)
@@ -648,20 +651,21 @@ class FloatingWindowApp:
         default_x, default_y = self._initial_window_position(560)
         initial_height = getattr(self, "target_window_height", 560)
         self.initial_window_height = initial_height
-        self.root.geometry(f"{self.window_width}x{initial_height}+0+0")
+        # 非负坐标可以先交给 Tk，确保主屏启动时请求位置就是保存位置；
+        # 负坐标副屏仍由映射后的 SetWindowPos 精确校正。
+        initial_x = default_x if default_x >= 0 else 0
+        initial_y = default_y if default_y >= 0 else 0
+        self.root.geometry(
+            f"{self.window_width}x{initial_height}{initial_x:+d}{initial_y:+d}"
+        )
         self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
         self.root.configure(bg="#ffffff")
-        self.root.after(
-            0,
-            lambda: _set_window_rect(
-                _toplevel_window_handle(self.root),
-                default_x,
-                default_y,
-                self.window_width,
-                initial_height,
-            ),
+        self.root.after_idle(
+            lambda: self._show_initial_window(
+                default_x, default_y, self.window_width, initial_height
+            )
         )
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Configure>", self._schedule_monitor_sync, add="+")
@@ -4506,6 +4510,26 @@ class FloatingWindowApp:
             monitor_height - min(target_height, monitor_height),
         )
         return max(monitor_left, min(x, max_x)), max(monitor_top, min(y, max_y))
+
+    def _show_initial_window(self, x, y, width, height):
+        """窗口完成初始化后，在保存位置显示并复核一次原生坐标。"""
+        self.root.update_idletasks()
+        self.root.deiconify()
+        self.root.update_idletasks()
+
+        def apply_saved_rect():
+            _set_window_rect(
+                _toplevel_window_handle(self.root),
+                x,
+                y,
+                width,
+                height,
+            )
+
+        apply_saved_rect()
+        # Tk/Windows 可能在首次 MapWindow 后再次应用请求 geometry；下一帧复核，
+        # 防止它把已经恢复的坐标覆盖回左上角。
+        self.root.after(50, apply_saved_rect)
 
     def _monitor_work_area_at(self, x, y):
         if os.name != "nt":
