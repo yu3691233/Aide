@@ -16,6 +16,118 @@ import floating_window_app as fwa
 
 class FloatingWindowAppModelTests(unittest.TestCase):
 
+    def test_foreground_ide_matches_running_executable(self):
+        ides = [
+            {"path": r"C:\\Apps\\Trae\\Trae.exe", "running": True},
+            {"path": r"C:\\Apps\\Codex\\Codex.exe", "running": False},
+        ]
+        self.assertTrue(fwa._is_foreground_ide(ides, r"c:\\apps\\trae\\TRAE.EXE"))
+        self.assertFalse(fwa._is_foreground_ide(ides, r"C:\\Apps\\Codex\\Codex.exe"))
+        self.assertFalse(fwa._is_foreground_ide(ides, r"C:\\Windows\\explorer.exe"))
+
+    @patch.object(fwa, "_is_foreground_ide")
+    def test_contextual_topmost_only_pins_while_ide_is_foreground(self, is_foreground):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.is_topmost = True
+        app._contextual_topmost_active = False
+        app._applied_topmost = False
+        app.current_model = {"ides": [{"path": r"C:\\Apps\\Trae\\Trae.exe", "running": True}]}
+
+        is_foreground.return_value = True
+        self.assertTrue(app._apply_contextual_topmost())
+        app.root.attributes.assert_called_with("-topmost", True)
+
+        is_foreground.return_value = False
+        self.assertFalse(app._apply_contextual_topmost())
+        app.root.attributes.assert_called_with("-topmost", False)
+
+        app.is_topmost = False
+        is_foreground.return_value = True
+        self.assertFalse(app._apply_contextual_topmost())
+        app.root.attributes.assert_called_with("-topmost", False)
+
+    @patch.object(fwa, "_foreground_window_handle", return_value=123)
+    @patch.object(fwa, "_toplevel_window_handle", return_value=123)
+    @patch.object(fwa, "_is_foreground_ide", return_value=False)
+    def test_float_focus_preserves_existing_contextual_topmost(
+        self, _is_ide, _float_handle, _foreground_handle
+    ):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.is_topmost = True
+        app._contextual_topmost_active = True
+        app._applied_topmost = True
+        app.current_model = {"ides": []}
+
+        self.assertTrue(app._apply_contextual_topmost())
+        app.root.attributes.assert_not_called()
+
+    @patch.object(fwa, "_foreground_window_handle", return_value=456)
+    @patch.object(fwa, "_toplevel_window_handle", return_value=123)
+    @patch.object(fwa, "_is_foreground_ide", return_value=False)
+    def test_other_app_focus_clears_contextual_topmost(
+        self, _is_ide, _float_handle, _foreground_handle
+    ):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.is_topmost = True
+        app._contextual_topmost_active = True
+        app._applied_topmost = True
+        app.current_model = {"ides": []}
+
+        self.assertFalse(app._apply_contextual_topmost())
+        app.root.attributes.assert_called_once_with("-topmost", False)
+
+    @patch.object(fwa, "_is_foreground_ide", return_value=True)
+    def test_unchanged_topmost_does_not_rewrite_window_z_order(self, _is_ide):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.is_topmost = True
+        app._contextual_topmost_active = True
+        app._applied_topmost = True
+        app.current_model = {"ides": []}
+
+        self.assertTrue(app._apply_contextual_topmost())
+        app.root.attributes.assert_not_called()
+
+    @patch.object(fwa, "_ide_window_rect", return_value=(2000, 100, 3800, 1000))
+    @patch.object(fwa, "_set_window_rect")
+    def test_single_running_ide_moves_float_to_same_monitor(self, set_rect, _ide_rect):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_x.return_value = 1520
+        app.root.winfo_y.return_value = 20
+        app.root.winfo_width.return_value = 400
+        app.root.winfo_height.return_value = 600
+        app.current_model = {"ides": [{"path": r"C:\\Trae.exe", "running": True}]}
+        app.is_dragging = False
+        app.is_resizing = False
+        app.window_width = 400
+        app.target_window_height = 600
+        app._monitor_work_area_at = Mock(side_effect=[
+            (1920, 0, 1920, 1040, 1920, 1080, 1.0),
+            (0, 0, 1920, 1040, 1920, 1080, 1.0),
+        ])
+        app._set_monitor_profile = Mock()
+        app._save_window_position = Mock()
+
+        self.assertTrue(app._follow_single_ide_monitor())
+        self.assertGreaterEqual(set_rect.call_args.args[1], 1920)
+        app._save_window_position.assert_called_once()
+
+    @patch.object(fwa, "_ide_window_rect")
+    def test_multiple_running_ides_do_not_move_float(self, ide_rect):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.current_model = {"ides": [
+            {"path": r"C:\\Trae.exe", "running": True},
+            {"path": r"C:\\Codex.exe", "running": True},
+        ]}
+        app.is_dragging = False
+        app.is_resizing = False
+        self.assertFalse(app._follow_single_ide_monitor())
+        ide_rect.assert_not_called()
+
 
 
     def test_initial_window_position_loads_dip_override(self):
@@ -192,7 +304,9 @@ class FloatingWindowAppModelTests(unittest.TestCase):
             app.status_label = new_status_label
         app._build_ui = fake_build_ui
         app.current_model = {"task_groups": [], "ides": []}
+        app.current_quota = {"available": True, "remaining_percent": 73}
         app._render = Mock()
+        app._render_codex_quota = Mock()
         app.status_detail = "正在派发任务..."
         app.status_label = Mock()
         app.status_label.cget.return_value = "#0867f2"
@@ -204,6 +318,7 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         app._set_status.assert_called_with("正在派发任务...", "#0867f2")
         # _render 必须用 current_model 重新填充新 widgets
         app._render.assert_called_once_with(app.current_model)
+        app._render_codex_quota.assert_called_once_with(app.current_quota)
 
     def test_rebuild_ui_for_scale_no_status_means_no_restore(self):
         """旧 status 是空字符串时不要无意义地调用 _set_status。"""
@@ -218,6 +333,7 @@ class FloatingWindowAppModelTests(unittest.TestCase):
             app.status_label = new_status_label
         app._build_ui = fake_build_ui
         app.current_model = None
+        app.current_quota = {}
         app._render = Mock()
         app.status_detail = ""
         app.status_label = Mock()
@@ -226,6 +342,14 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         app._rebuild_ui_for_scale()
         app._set_status.assert_not_called()
         app._render.assert_not_called()
+
+    def test_build_ui_status_placeholder_is_not_shown_implicitly(self):
+        source = Path(fwa.__file__).read_text(encoding="utf-8")
+        self.assertIn('self.status_label = tk.Label(task_section, text=""', source)
+        self.assertNotIn(
+            'self.status_label = tk.Label(task_section, text="正在连接 AideLink 服务..."',
+            source,
+        )
 
     def test_schedule_ui_rebuild_defers_during_drag_or_resize(self):
         """正在拖动或缩放时，UI 重建必须被推迟，不能直接 after_idle。"""
@@ -518,6 +642,7 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         app = object.__new__(fwa.FloatingWindowApp)
         model = fwa.build_home_model({})
         app.connection_failed = True
+        app._connection_status_visible = True
         app.last_render_signature = __import__("json").dumps(
             model, ensure_ascii=False, sort_keys=True, default=str
         )
@@ -537,6 +662,83 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         self.assertFalse(app.connection_failed)
         # 恢复后状态栏必须刷成绿色提示，1.8s 后自动清空
         app.status_label.config.assert_any_call(text="AideLink 服务已恢复连接", fg="#239957", cursor="hand2")
+
+    def test_success_always_clears_stale_connecting_status(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        model = fwa.build_home_model({})
+        app.connection_failed = False
+        app._connection_status_visible = True
+        app.status_detail = "正在连接 AideLink 服务..."
+        app.last_render_signature = json.dumps(
+            model, ensure_ascii=False, sort_keys=True, default=str
+        )
+        app._render = Mock()
+        app._set_status = Mock(side_effect=lambda value, *_args: setattr(app, "status_detail", value))
+        app.status_label = Mock()
+        app.status_label.cget.return_value = ""
+        app.root = Mock()
+        app._startup_quota_done = True
+
+        app._apply_refresh_result(fwa.RefreshResult(True, model))
+
+        app._render.assert_not_called()
+        app._set_status.assert_called_once_with("")
+        self.assertFalse(app._connection_status_visible)
+
+    def test_success_clears_live_connecting_widget_even_if_internal_state_is_empty(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        model = fwa.build_home_model({})
+        app.connection_failed = False
+        app._connection_status_visible = False
+        app.status_detail = ""
+        app.last_render_signature = json.dumps(
+            model, ensure_ascii=False, sort_keys=True, default=str
+        )
+        app._render = Mock()
+        app._set_status = Mock()
+        app.status_label = Mock()
+        app.status_label.cget.return_value = "正在连接 AideLink 服务..."
+        app.root = Mock()
+        app._startup_quota_done = True
+
+        app._apply_refresh_result(fwa.RefreshResult(True, model))
+
+        app._set_status.assert_called_once_with("")
+        self.assertFalse(app._connection_status_visible)
+
+    def test_quota_render_caches_value_for_monitor_rebuild(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.quota_canvas = Mock()
+        app.quota_label = Mock()
+        quota = {"available": True, "remaining_percent": 64}
+
+        app._render_codex_quota(quota)
+
+        self.assertEqual(quota, app.current_quota)
+        app.quota_label.config.assert_called_with(text="64%", fg="#239957")
+
+    def test_recent_startup_quota_timestamp_reads_server_cache(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app._is_codex_selected = Mock(return_value=True)
+        app.root = Mock()
+        app.root.after.side_effect = lambda _delay, callback: callback()
+        app._render_codex_quota = Mock()
+        cached = {"available": True, "remaining_percent": 61}
+
+        with tempfile.TemporaryDirectory() as td:
+            timestamp_file = Path(td) / "quota.json"
+            timestamp_file.write_text(
+                json.dumps({"last_fetch_at": __import__("time").time()}),
+                encoding="utf-8",
+            )
+            with patch.object(fwa, "QUOTA_LAST_FETCH_FILE", timestamp_file), \
+                 patch.object(fwa, "api_request", return_value={"quota": cached}) as request, \
+                 patch.object(fwa.threading, "Thread") as thread_cls:
+                thread_cls.side_effect = lambda target, **_kwargs: Mock(start=target)
+                app._maybe_fetch_quota_on_startup()
+
+        request.assert_called_once_with("api/codex/quota", timeout=10)
+        app._render_codex_quota.assert_called_once_with(cached)
 
     def test_bootstrap_model_uses_project_ide_summary_and_tasks(self):
         model = fwa.build_home_model({

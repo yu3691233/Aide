@@ -70,6 +70,119 @@ def _clamp_size(value, minimum, maximum, fallback):
     return max(int(minimum), min(v, int(maximum)))
 
 
+def _process_path(pid):
+    """Return a process executable path using only the Win32 API."""
+    if os.name != "nt" or not pid:
+        return ""
+    process_handle = None
+    try:
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        process_handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+        )
+        if not process_handle:
+            return ""
+        path_buffer = ctypes.create_unicode_buffer(32768)
+        path_length = wintypes.DWORD(len(path_buffer))
+        if not kernel32.QueryFullProcessImageNameW(
+            process_handle, 0, path_buffer, ctypes.byref(path_length)
+        ):
+            return ""
+        return os.path.normcase(os.path.abspath(path_buffer.value))
+    except (AttributeError, OSError):
+        return ""
+    finally:
+        if process_handle:
+            try:
+                ctypes.windll.kernel32.CloseHandle(process_handle)
+            except (AttributeError, OSError):
+                pass
+
+
+def _foreground_process_path():
+    """Return the foreground window executable path without activating it."""
+    if os.name != "nt":
+        return ""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return _process_path(pid.value)
+    except (AttributeError, OSError):
+        return ""
+
+
+def _foreground_window_handle():
+    if os.name != "nt":
+        return 0
+    try:
+        return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except (AttributeError, OSError):
+        return 0
+
+
+def _ide_window_rect(executable_path):
+    """Return the largest visible top-level window owned by an executable."""
+    if os.name != "nt" or not executable_path:
+        return None
+    target_path = os.path.normcase(os.path.abspath(executable_path))
+    target_name = os.path.basename(target_path)
+    candidates = []
+    try:
+        user32 = ctypes.windll.user32
+        callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def visit(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            pid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            actual_path = _process_path(pid.value)
+            if not actual_path:
+                return True
+            if actual_path != target_path and os.path.basename(actual_path) != target_name:
+                return True
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                width = max(0, rect.right - rect.left)
+                height = max(0, rect.bottom - rect.top)
+                if width and height:
+                    candidates.append((width * height, rect.left, rect.top, rect.right, rect.bottom))
+            return True
+
+        user32.EnumWindows(callback_type(visit), 0)
+    except (AttributeError, OSError):
+        return None
+    if not candidates:
+        return None
+    _area, left, top, right, bottom = max(candidates)
+    return left, top, right, bottom
+
+
+def _is_foreground_ide(ides, foreground_path=None):
+    """Whether the foreground executable matches an enabled, running IDE."""
+    actual_path = os.path.normcase(os.path.abspath(
+        foreground_path if foreground_path is not None else _foreground_process_path()
+    )) if (foreground_path is not None or os.name == "nt") else ""
+    if not actual_path:
+        return False
+    actual_name = os.path.basename(actual_path)
+    for ide in ides or []:
+        if not ide.get("running"):
+            continue
+        target = ide.get("path") or ""
+        if not target:
+            continue
+        target_path = os.path.normcase(os.path.abspath(target))
+        if actual_path == target_path or actual_name == os.path.basename(target_path):
+            return True
+    return False
+
+
 # ctypes: 在模块加载时一次性配置函数签名，避免拖动过程中频繁重绑 argtypes
 # 触发原生层异常。同时提供 IsWindow 以校验跨 DPI 拖动时根窗口句柄是否仍然有效。
 _SET_WINDOW_POS = None
@@ -117,16 +230,17 @@ def _set_window_rect(hwnd, x, y, w, h):
         except Exception:
             pass
     try:
+        SWP_NOZORDER = 0x04
         SWP_NOACTIVATE = 0x10
         SWP_SHOWWINDOW = 0x40
         _set_window_pos(
             handle,
-            -1,
+            0,
             int(x),
             int(y),
             int(w),
             int(h),
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
     except Exception:
         pass
@@ -612,6 +726,8 @@ class FloatingWindowApp:
         self.user_size_override_dip = None
         self.user_size_dirty = False
         self.is_topmost = True
+        self._contextual_topmost_active = False
+        self._applied_topmost = False
         self.selected_ide_key = None
         self.selected_surface = None
         self.surface_project_key = None
@@ -633,8 +749,10 @@ class FloatingWindowApp:
         self.refresh_in_progress = False
         self.last_render_signature = None
         self.connection_failed = False
+        self._connection_status_visible = True
         self._startup_quota_done = False
         self._quota_poll_after_id = None
+        self.current_quota = {}
         self.monitor_sync_after_id = None
         self.status_detail = ""
         self.ui_callbacks = queue.Queue()
@@ -668,7 +786,9 @@ class FloatingWindowApp:
         )
         self.root.minsize(min(int(350 * self.ui_scale), self.window_width), 200)
         self.root.overrideredirect(True)
-        self.root.attributes("-topmost", True)
+        # 置顶状态由前台 IDE 轮询决定；避免浏览器、文档等非开发场景中浮窗
+        # 仍覆盖在用户当前工作的窗口之上。
+        self.root.attributes("-topmost", False)
         self.root.configure(bg="#ffffff")
         self.root.after_idle(
             lambda: self._show_initial_window(
@@ -679,6 +799,8 @@ class FloatingWindowApp:
         self.root.bind("<Configure>", self._schedule_monitor_sync, add="+")
         self.root.after(0, self._enable_rounded_window)
         self._build_ui()
+        self._set_status("正在连接 AideLink 服务...", "#657084")
+        self._sync_contextual_topmost()
         self.root.bind("<ButtonPress-1>", self._on_title_pointer_press, add="+")
         self.root.bind("<B1-Motion>", self._on_title_pointer_motion, add="+")
         self.root.bind("<ButtonRelease-1>", self._on_title_pointer_release, add="+")
@@ -872,8 +994,9 @@ class FloatingWindowApp:
             lambda event: self.task_canvas.itemconfigure(self.task_canvas_window, width=event.width),
         )
         self.root.bind("<MouseWheel>", self._on_task_scroll)
-        self.status_label = tk.Label(task_section, text="正在连接 AideLink 服务...", fg=muted, bg=bg, anchor="w")
-        self.status_label.pack(fill="x", pady=(4, 0))
+        # 重建 UI 时不能重新显示“正在连接”的占位文案；状态统一由
+        # _set_status 驱动，避免服务恢复后占位控件永久残留。
+        self.status_label = tk.Label(task_section, text="", fg=muted, bg=bg, anchor="w")
 
     def _enable_rounded_window(self):
         if os.name != "nt":
@@ -3389,9 +3512,10 @@ class FloatingWindowApp:
         ).start()
 
     def _render_codex_quota(self, quota):
+        self.current_quota = dict(quota or {})
         self.quota_canvas.delete("all")
-        remaining = quota.get("remaining_percent")
-        if not quota.get("available") or not isinstance(remaining, (int, float)):
+        remaining = self.current_quota.get("remaining_percent")
+        if not self.current_quota.get("available") or not isinstance(remaining, (int, float)):
             self.quota_canvas.create_rectangle(0, 2, 40, 6, fill="#e5e9ef", outline="")
             self.quota_label.config(text="--%", fg="#8a94a6")
             return
@@ -3413,7 +3537,7 @@ class FloatingWindowApp:
         self._render_codex_quota(quota)
 
     def _maybe_fetch_quota_on_startup(self):
-        """浮窗启动且首次连接成功后获取一次额度；10 分钟内重启不重复获取。"""
+        """启动时恢复额度；10 分钟内读服务端缓存，过期才强制刷新。"""
         # 只在选中 Codex 时获取，非 Codex 不浪费一次请求。
         if not self._is_codex_selected():
             return
@@ -3424,22 +3548,23 @@ class FloatingWindowApp:
                 last = float(data.get("last_fetch_at") or 0.0)
         except (OSError, ValueError, json.JSONDecodeError):
             last = 0.0
-        if (time.time() - last) < QUOTA_STARTUP_FETCH_INTERVAL:
-            return
+        force_refresh = (time.time() - last) >= QUOTA_STARTUP_FETCH_INTERVAL
 
         def worker():
             try:
-                resp = api_request("api/codex/quota?force=1", timeout=10)
+                endpoint = "api/codex/quota?force=1" if force_refresh else "api/codex/quota"
+                resp = api_request(endpoint, timeout=10)
                 quota = resp.get("quota") or {}
             except Exception:
                 quota = {}
-            try:
-                QUOTA_LAST_FETCH_FILE.parent.mkdir(parents=True, exist_ok=True)
-                QUOTA_LAST_FETCH_FILE.write_text(
-                    json.dumps({"last_fetch_at": time.time()}), encoding="utf-8"
-                )
-            except OSError:
-                pass
+            if force_refresh:
+                try:
+                    QUOTA_LAST_FETCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+                    QUOTA_LAST_FETCH_FILE.write_text(
+                        json.dumps({"last_fetch_at": time.time()}), encoding="utf-8"
+                    )
+                except OSError:
+                    pass
             self.root.after(0, lambda: self._render_codex_quota(quota))
 
         threading.Thread(target=worker, daemon=True, name="AideLinkQuotaStartup").start()
@@ -4479,6 +4604,7 @@ class FloatingWindowApp:
 
     def _render_error(self, message):
         self.connection_failed = True
+        self._connection_status_visible = True
         # Force a full redraw after reconnection even when the server data is
         # identical to the last successful response.
         self.last_render_signature = None
@@ -4530,12 +4656,22 @@ class FloatingWindowApp:
         if result.ok:
             signature = json.dumps(result.model, ensure_ascii=False, sort_keys=True, default=str)
             if self.connection_failed or signature != self.last_render_signature:
-                # 之前断过连：刷出绿色提示让用户知道恢复了，再清空避免后续也一直挂着。
-                if self.connection_failed:
-                    self._set_status("AideLink 服务已恢复连接", "#239957", 1800)
+                recovered = self.connection_failed
                 self.connection_failed = False
                 self.last_render_signature = signature
                 self._render(result.model)
+                # _render 会清理旧的连接错误；恢复提示必须在渲染后写入。
+                if recovered:
+                    self._set_status("AideLink 服务已恢复连接", "#239957", 1800)
+            # 成功响应本身就是连接已建立的依据。即使模型签名没有变化、
+            # 或某次局部重建没有触发完整 _render，也必须结束连接占位状态。
+            if getattr(self, "_connection_status_visible", False):
+                self._connection_status_visible = False
+                if not self.connection_failed and self.status_detail.startswith(
+                    ("正在连接 AideLink", "AideLink 服务连接失败")
+                ):
+                    self._set_status("")
+            self._clear_stale_connection_label()
             if hasattr(self, "root") and not getattr(self, "_startup_quota_done", False):
                 self._startup_quota_done = True
                 self._maybe_fetch_quota_on_startup()
@@ -4544,6 +4680,22 @@ class FloatingWindowApp:
                     self._start_quota_poll()
         else:
             self._render_error(result.error or "AideLink 服务连接失败")
+
+    def _clear_stale_connection_label(self):
+        """Hide a connecting label left behind by a Tk shell rebuild.
+
+        The widget and status_detail can briefly diverge while a monitor/DPI
+        rebuild overlaps an async refresh, so inspect the live widget itself.
+        """
+        try:
+            visible_text = str(self.status_label.cget("text") or "").strip()
+        except Exception:
+            return False
+        if visible_text.startswith(("正在连接 AideLink", "AideLink 服务正在启动或重启")):
+            self._set_status("")
+            self._connection_status_visible = False
+            return True
+        return False
 
     def _schedule_refresh(self):
         self.root.after(int(self.refresh_seconds * 1000), self._refresh_timer)
@@ -4922,6 +5074,12 @@ class FloatingWindowApp:
         if getattr(self, "current_model", None):
             try:
                 self._render(self.current_model)
+            except Exception:
+                pass
+        # 标题栏额度控件也随 shell 一起被销毁，必须从应用状态恢复。
+        if getattr(self, "current_quota", None):
+            try:
+                self._render_codex_quota(self.current_quota)
             except Exception:
                 pass
         if saved_status:
@@ -5360,8 +5518,87 @@ class FloatingWindowApp:
 
     def toggle_topmost(self):
         self.is_topmost = not self.is_topmost
-        self.root.attributes("-topmost", self.is_topmost)
+        self._apply_contextual_topmost()
         self.top_btn.config(image=self.icons.get("pin", 18, "#0867f2" if self.is_topmost else "#657084"))
+
+    def _apply_contextual_topmost(self):
+        should_pin = False
+        if self.is_topmost:
+            ides = (getattr(self, "current_model", {}) or {}).get("ides", [])
+            if _is_foreground_ide(ides):
+                should_pin = True
+            else:
+                # 点击浮窗自身时不要先撤销置顶。否则下一次点击 IDE 会经历
+                # “浮窗落到后面 -> 识别到 IDE -> 再置顶”的可见闪烁。
+                try:
+                    float_hwnd = int(_toplevel_window_handle(self.root) or 0)
+                except (TypeError, ValueError, AttributeError):
+                    float_hwnd = 0
+                if float_hwnd and _foreground_window_handle() == float_hwnd:
+                    should_pin = getattr(self, "_contextual_topmost_active", False)
+        self._contextual_topmost_active = should_pin
+        # 对相同值反复调用 Tk -topmost 会让 Windows 重排 Z 序；在跨屏后
+        # 点击 IDE 时表现为窗口短暂隐藏再出现。只在有效状态变化时写入。
+        if should_pin != getattr(self, "_applied_topmost", None):
+            try:
+                self.root.attributes("-topmost", should_pin)
+                self._applied_topmost = should_pin
+            except Exception:
+                pass
+        return should_pin
+
+    def _sync_contextual_topmost(self):
+        self._apply_contextual_topmost()
+        self._follow_single_ide_monitor()
+        try:
+            self.root.after(500, self._sync_contextual_topmost)
+        except Exception:
+            pass
+
+    def _follow_single_ide_monitor(self):
+        """Move to the IDE's monitor only when exactly one IDE is running."""
+        if (
+            os.name != "nt"
+            or getattr(self, "is_dragging", False)
+            or getattr(self, "is_resizing", False)
+        ):
+            return False
+        ides = (getattr(self, "current_model", {}) or {}).get("ides", [])
+        running = [ide for ide in ides if ide.get("running") and ide.get("path")]
+        if len(running) != 1:
+            return False
+        ide_rect = _ide_window_rect(running[0]["path"])
+        if not ide_rect:
+            return False
+        ide_x = (ide_rect[0] + ide_rect[2]) // 2
+        ide_y = (ide_rect[1] + ide_rect[3]) // 2
+        target_monitor = self._monitor_work_area_at(ide_x, ide_y)
+        current_monitor = self._monitor_work_area_at(
+            self.root.winfo_x() + self.root.winfo_width() // 2,
+            self.root.winfo_y() + self.root.winfo_height() // 2,
+        )
+        if tuple(target_monitor[:4]) == tuple(current_monitor[:4]):
+            return False
+
+        current_x_range = max(1, current_monitor[2] - self.root.winfo_width())
+        current_y_range = max(1, current_monitor[3] - self.root.winfo_height())
+        x_ratio = (self.root.winfo_x() - current_monitor[0]) / current_x_range
+        y_ratio = (self.root.winfo_y() - current_monitor[1]) / current_y_range
+        x_ratio = max(0.0, min(1.0, x_ratio))
+        y_ratio = max(0.0, min(1.0, y_ratio))
+
+        self._set_monitor_profile(target_monitor)
+        width = self.window_width
+        height = self.target_window_height
+        target_x_range = max(0, target_monitor[2] - width)
+        target_y_range = max(0, target_monitor[3] - height)
+        x = target_monitor[0] + round(target_x_range * x_ratio)
+        y = target_monitor[1] + round(target_y_range * y_ratio)
+        _set_window_rect(
+            _toplevel_window_handle(self.root), x, y, width, height
+        )
+        self._save_window_position()
+        return True
 
     def close(self):
         self._save_input_draft()
@@ -5372,8 +5609,7 @@ class FloatingWindowApp:
     def activate(self):
         self.root.deiconify()
         self.root.lift()
-        if self.is_topmost:
-            self.root.attributes("-topmost", True)
+        self._apply_contextual_topmost()
 
     def activate_focus(self):
         """置顶浮窗并把键盘焦点收到输入框。
