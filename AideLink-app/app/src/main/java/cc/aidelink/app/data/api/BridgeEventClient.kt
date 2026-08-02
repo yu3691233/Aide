@@ -29,6 +29,13 @@ import kotlinx.serialization.json.jsonObject
 import javax.inject.Inject
 import javax.inject.Singleton
 
+
+internal fun bridgeDeviceHeaders(deviceIp: String?, deviceSerial: String?): Map<String, String> =
+    buildMap {
+        deviceIp?.trim()?.takeIf { it.isNotEmpty() }?.let { put("X-Device-IP", it) }
+        deviceSerial?.trim()?.takeIf { it.isNotEmpty() }?.let { put("X-Device-Serial", it) }
+    }
+
 /**
  * 桥接服务器 SSE 客户端
  *
@@ -230,6 +237,9 @@ class BridgeEventClient @Inject constructor(
         val statement = client.prepareGet(url) {
             header(HttpHeaders.Accept, "text/event-stream")
             header(HttpHeaders.CacheControl, "no-cache")
+            bridgeDeviceHeaders(bridgeApi.deviceIp, bridgeApi.deviceSerial).forEach { (name, value) ->
+                header(name, value)
+            }
         }
 
         statement.execute { response ->

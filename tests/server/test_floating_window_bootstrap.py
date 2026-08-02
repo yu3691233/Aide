@@ -42,6 +42,33 @@ class FloatingWindowBootstrapTests(unittest.TestCase):
         )
         return task["task_id"]
 
+    def test_android_bootstrap_includes_shared_device_snapshot(self):
+        snapshot = {
+            "ok": True,
+            "devices": [{
+                "alias": "tablet",
+                "is_online": True,
+                "is_adb_connected": True,
+            }],
+            "aliases": {},
+        }
+        with patch("routes.floating_window_routes.load_settings", return_value={}), \
+             patch("routes.floating_window_routes._current_project", return_value={
+                 "path": self.project,
+                 "name": "Project",
+                 "capabilities": ["android"],
+             }), \
+             patch("shared_runtime.runtime", self.runtime), \
+             patch("ide_scanner.get_all_ides", return_value=[]), \
+             patch("dispatch_utils.get_ide_running_statuses", return_value={}), \
+             patch("routes.device_routes.get_device_snapshot", return_value=snapshot), \
+             patch("apk_install_queue.get_queue_snapshot", return_value={
+                 "items": [], "devices": [], "authorized_devices": [],
+             }):
+            data = self.app.test_client().get("/api/floating-window/bootstrap").get_json()
+
+        self.assertEqual(snapshot, data["android_devices"])
+
     def test_bootstrap_excludes_legacy_tasks_from_strict_project_home(self):
         self._create_task("pending_test", project=self.project)
         self._create_task("running", project="")

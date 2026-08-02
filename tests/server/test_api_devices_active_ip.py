@@ -150,6 +150,48 @@ class ApiDevicesActiveIpFallbackTests(unittest.TestCase):
         finally:
             teardown()
 
+    def test_saved_serial_matches_authorized_usb_transport_without_app_heartbeat(self):
+        """真实 ADB 握手可用时，SSE 心跳过期也不能误报完全离线。"""
+        aliases = {
+            "phone": {
+                "ip": "192.168.3.31",
+                "port": 5555,
+                "ips": ["192.168.3.31"],
+                "serial": "664903fe",
+                "model": "22061218C",
+            },
+        }
+        adb_stdout = "List of devices attached\n664903fe\tdevice product:zizhan model:22061218C device:zizhan\n"
+        client, teardown = _make_client(aliases, {}, adb_devices_stdout=adb_stdout)
+        try:
+            device = client.get("/api/devices").get_json()["devices"][0]
+            self.assertFalse(device["is_online"])
+            self.assertTrue(device["is_adb_connected"])
+            self.assertEqual("664903fe", device["device_id"])
+        finally:
+            teardown()
+
+    def test_saved_serial_matches_authorized_mdns_transport(self):
+        aliases = {
+            "tablet": {
+                "ip": "192.168.3.52",
+                "port": 35685,
+                "ips": ["192.168.3.52"],
+                "serial": "S4CYKV8D6XOR9T79",
+                "model": "25079RPDCC",
+            },
+        }
+        mdns_id = "adb-S4CYKV8D6XOR9T79-Qhpv9W._adb-tls-connect._tcp"
+        adb_stdout = f"List of devices attached\n{mdns_id}\tdevice product:turner model:25079RPDCC device:turner\n"
+        client, teardown = _make_client(aliases, {}, adb_devices_stdout=adb_stdout)
+        try:
+            device = client.get("/api/devices").get_json()["devices"][0]
+            self.assertFalse(device["is_online"])
+            self.assertTrue(device["is_adb_connected"])
+            self.assertEqual(mdns_id, device["device_id"])
+        finally:
+            teardown()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,10 +14,11 @@ misc_bp = Blueprint('misc', __name__)
 
 
 def _refresh_connected_devices(remote_addr, device_ip=""):
-    from connected_devices import track_ip, update_device_alias
+    from connected_devices import track_app_heartbeat, track_ip, update_device_alias
     track_ip(remote_addr)
     if device_ip:
         update_device_alias(device_ip)
+    track_app_heartbeat(device_ip or remote_addr)
 
 
 def _get_event_bus():
@@ -48,8 +49,8 @@ def _parse_event_types_from_args():
 
 @misc_bp.route("/api/connected-devices")
 def api_connected_devices():
-    from connected_devices import get_connected
-    conn = get_connected()
+    from connected_devices import get_app_heartbeats
+    conn = get_app_heartbeats()
     now = time.time()
     cutoff = now - 300
     active = [ip for ip, ts in conn.items() if ts > cutoff]
@@ -327,9 +328,9 @@ def scheduler_stats():
 @misc_bp.route('/api/debug/connected')
 def debug_connected():
     import time
-    import connected_devices as _cd
+    from connected_devices import get_app_heartbeats
     now = time.time()
-    return jsonify({ip: f"{now-ts:.0f}s ago" for ip, ts in _cd._connected_devices.items()})
+    return jsonify({ip: f"{now-ts:.0f}s ago" for ip, ts in get_app_heartbeats().items()})
 
 
 @misc_bp.route('/debug/notify', methods=['POST'])

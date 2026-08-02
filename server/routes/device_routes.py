@@ -65,6 +65,52 @@ def _adb_devices():
     return devices
 
 
+def _parse_adb_device_records(stdout):
+    """Parse authorized ``adb devices -l`` rows into identity records."""
+    records = []
+    for line in (stdout or "").splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 2 or parts[1] != "device":
+            continue
+        attributes = dict(
+            token.split(":", 1) for token in parts[2:] if ":" in token
+        )
+        records.append({
+            "device_id": parts[0],
+            "model": str(attributes.get("model") or "").replace("_", " "),
+        })
+    return records
+
+
+def _adb_record_matches_alias(record, alias_info, model_counts):
+    """Match a real authorized ADB transport to a persisted device alias.
+
+    IP transports remain the strongest signal.  USB serials and Android's
+    mDNS transport names are then matched by the saved hardware serial.  A
+    model is only used when it is unique among aliases, mirroring the existing
+    IP-change recovery rule and avoiding guesses between identical devices.
+    """
+    device_id = str(record.get("device_id") or "")
+    known_ips = [alias_info.get("ip")] + (alias_info.get("ips") or [])
+    if any(ip and (device_id == ip or device_id.startswith(f"{ip}:")) for ip in known_ips):
+        return True
+
+    saved_serial = str(alias_info.get("serial") or "").strip()
+    if saved_serial:
+        folded_id = device_id.casefold()
+        folded_serial = saved_serial.casefold()
+        if folded_id == folded_serial or folded_id.startswith(f"adb-{folded_serial}-"):
+            return True
+
+    saved_model = str(alias_info.get("model") or "").strip().casefold()
+    record_model = str(record.get("model") or "").strip().casefold()
+    return bool(
+        saved_model
+        and record_model == saved_model
+        and model_counts.get(saved_model, 0) == 1
+    )
+
+
 def _connected_adb_device_for(ip=None, port=None):
     devices = _adb_devices()
     if not ip:
@@ -321,8 +367,8 @@ def _ensure_adb_device(alias=None, ip=None, port=None, auto_enable=True, timeout
 
 
 def _get_connected_devices():
-    from connected_devices import get_connected
-    return get_connected()
+    from connected_devices import get_app_heartbeats
+    return get_app_heartbeats()
 
 
 def _resolve_alias(ip=None, alias=None):
@@ -338,123 +384,128 @@ def _resolve_alias(ip=None, alias=None):
     return alias, ip
 
 
+def get_device_snapshot():
+    """Return the shared device-state snapshot used by API and floating bootstrap."""
+    aliases = _load_device_aliases()
+    now = _time.time()
+    online_cutoff = now - 120
+    conn = _get_connected_devices()
+
+    adb_records = []
+    try:
+        res = _run_adb(["devices", "-l"], timeout=3)
+        if res.returncode == 0:
+            adb_records = _parse_adb_device_records(res.stdout)
+    except Exception:
+        pass
+    adb_set = {record["device_id"] for record in adb_records}
+    model_counts = {}
+    for info in aliases.values():
+        model = str(info.get("model") or "").strip().casefold()
+        if model:
+            model_counts[model] = model_counts.get(model, 0) + 1
+
+    result = []
+    matched_ips = set()
+    for alias, info in aliases.items():
+        ip = info.get("ip", "")
+        ips = info.get("ips") or []
+        port = info.get("port", 5555)
+        device_id_ip = None
+        is_adb = False
+        matching_record = next(
+            (
+                record for record in adb_records
+                if _adb_record_matches_alias(record, info, model_counts)
+            ),
+            None,
+        )
+        if matching_record:
+            device_id_ip = matching_record["device_id"]
+            is_adb = True
+            if ":" in device_id_ip:
+                try:
+                    port = int(device_id_ip.rsplit(":", 1)[-1])
+                except (TypeError, ValueError):
+                    pass
+
+        is_online = False
+        online_ip = None
+        for dip in [ip] + ips:
+            ts = conn.get(dip, 0)
+            if ts > online_cutoff:
+                is_online = True
+                online_ip = dip
+                matched_ips.add(dip)
+                break
+
+        if is_online and online_ip and online_ip != ip:
+            add_alias_ip(alias, online_ip)
+            if online_ip not in ips:
+                ips.append(online_ip)
+
+        result.append({
+            "device_id": device_id_ip,
+            "ip": info.get("ip"),
+            "online_ip": online_ip,
+            "adb_port": port,
+            "alias": alias,
+            "serial": info.get("serial"),
+            "model": info.get("model"),
+            "brand": info.get("brand"),
+            "is_adb_connected": is_adb,
+            "is_online": is_online,
+            "is_active": is_online,
+            "ip_changed": is_online and online_ip != ip,
+            "ips": ips,
+            "last_active": max(conn.get(d, 0) for d in [ip] + ips) if ips else conn.get(ip, 0),
+        })
+
+    # 补齐活跃但未配置 alias 的设备，避免 App 在线却不出现在设备列表。
+    for active_ip, ts in conn.items():
+        if ts <= online_cutoff or active_ip in matched_ips:
+            continue
+        already = any(
+            active_ip == info.get("ip") or active_ip in (info.get("ips") or [])
+            for info in aliases.values()
+        )
+        if already:
+            continue
+        device_id_ip = None
+        is_adb = False
+        port = 5555
+        matching_adb = next((x for x in adb_set if x == active_ip or x.startswith(f"{active_ip}:")), None)
+        if matching_adb:
+            device_id_ip = matching_adb
+            is_adb = True
+            if ":" in matching_adb:
+                try:
+                    port = int(matching_adb.rsplit(":", 1)[-1])
+                except (TypeError, ValueError):
+                    pass
+        result.append({
+            "device_id": device_id_ip,
+            "ip": active_ip,
+            "online_ip": active_ip,
+            "adb_port": port,
+            "alias": None,
+            "serial": None,
+            "model": None,
+            "brand": None,
+            "is_adb_connected": is_adb,
+            "is_online": True,
+            "is_active": True,
+            "ip_changed": False,
+            "ips": [active_ip],
+            "last_active": ts,
+        })
+    return {"ok": True, "devices": result, "aliases": aliases}
+
+
 @device_bp.route("/api/devices", methods=["GET"])
 def api_get_devices():
     try:
-        aliases = _load_device_aliases()
-        now = _time.time()
-        online_cutoff = now - 120
-
-        conn = _get_connected_devices()
-
-        adb_set = set()
-        try:
-            res = _run_adb(["devices"], timeout=3)
-            if res.returncode == 0:
-                for line in res.stdout.splitlines()[1:]:
-                    parts = line.split()
-                    if len(parts) >= 2 and parts[1] == "device":
-                        adb_set.add(parts[0])
-        except Exception:
-            pass
-
-        result = []
-        matched_ips = set()
-
-        for alias, info in aliases.items():
-            ip = info.get("ip", "")
-            ips = info.get("ips") or []
-            port = info.get("port", 5555)
-            device_id_ip = None
-            is_adb = False
-            for dip in [ip] + ips:
-                matching_adb = next((x for x in adb_set if x == dip or x.startswith(f"{dip}:")), None)
-                if matching_adb:
-                    device_id_ip = matching_adb
-                    is_adb = True
-                    if ":" in matching_adb:
-                        try:
-                            port = int(matching_adb.split(":")[-1])
-                        except Exception:
-                            pass
-                    break
-
-            is_online = False
-            online_ip = None
-            for dip in [ip] + ips:
-                ts = conn.get(dip, 0)
-                if ts > online_cutoff:
-                    is_online = True
-                    online_ip = dip
-                    matched_ips.add(dip)
-                    break
-
-            if is_online and online_ip and online_ip != ip:
-                add_alias_ip(alias, online_ip)
-                if online_ip not in ips:
-                    ips.append(online_ip)
-
-            result.append({
-                "device_id": device_id_ip,
-                "ip": info.get("ip"),
-                "online_ip": online_ip,
-                "adb_port": port,
-                "alias": alias,
-                "serial": info.get("serial"),
-                "model": info.get("model"),
-                "brand": info.get("brand"),
-                "is_adb_connected": is_adb,
-                "is_online": is_online,
-                "is_active": is_online,
-                "ip_changed": is_online and online_ip != ip,
-                "ips": ips,
-                "last_active": max(conn.get(d, 0) for d in [ip] + ips) if ips else conn.get(ip, 0),
-            })
-
-        # 补齐活跃但未配置 alias 的设备：App 在线但用户没在 device_aliases.json 配过别名
-        # 这类设备也要在 web 端显示，否则会出现「设备管理页空」但 /api/debug/connected 有数据
-        for active_ip, ts in conn.items():
-            if ts <= online_cutoff:
-                continue
-            if active_ip in matched_ips:
-                continue
-            # 检查该 IP 是否已被任何 alias 的 ips 列表收过（避免重复）
-            already = any(
-                active_ip == info.get("ip") or active_ip in (info.get("ips") or [])
-                for info in aliases.values()
-            )
-            if already:
-                continue
-            device_id_ip = None
-            is_adb = False
-            port = 5555
-            matching_adb = next((x for x in adb_set if x == active_ip or x.startswith(f"{active_ip}:")), None)
-            if matching_adb:
-                device_id_ip = matching_adb
-                is_adb = True
-                if ":" in matching_adb:
-                    try:
-                        port = int(matching_adb.split(":")[-1])
-                    except Exception:
-                        pass
-            result.append({
-                "device_id": device_id_ip,
-                "ip": active_ip,
-                "online_ip": active_ip,
-                "adb_port": port,
-                "alias": None,
-                "serial": None,
-                "model": None,
-                "brand": None,
-                "is_adb_connected": is_adb,
-                "is_online": True,
-                "is_active": True,
-                "ip_changed": False,
-                "ips": [active_ip],
-                "last_active": ts,
-            })
-
-        return jsonify({"ok": True, "devices": result, "aliases": aliases})
+        return jsonify(get_device_snapshot())
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
 

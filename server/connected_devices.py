@@ -1,6 +1,7 @@
 import time
 
 _connected_devices = {}
+_app_heartbeats = {}
 
 
 def track_ip(ip):
@@ -10,6 +11,18 @@ def track_ip(ip):
 
 def get_connected():
     return _connected_devices
+
+
+def track_app_heartbeat(ip):
+    """Record only evidence from the App's live SSE stream."""
+    if ip and ip != "127.0.0.1" and ip != "::1":
+        now = time.time()
+        _app_heartbeats[ip] = now
+        _connected_devices[ip] = now
+
+
+def get_app_heartbeats():
+    return _app_heartbeats
 
 
 def get_active_ips(timeout=120):

@@ -127,6 +127,158 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         app.is_resizing = False
         self.assertFalse(app._follow_single_ide_monitor())
         ide_rect.assert_not_called()
+    def test_apk_drop_candidates_only_accept_apk_and_deduplicate(self):
+        accepted, rejected = fwa.apk_drop_candidates([
+            r"F:\build\demo.apk",
+            r"F:\build\demo.apk",
+            r"F:\build\bundle.aab",
+        ])
+        self.assertEqual([r"F:\build\demo.apk"], accepted)
+        self.assertEqual([r"F:\build\bundle.aab"], rejected)
+
+    def test_file_drop_uses_safe_subclass_helper_instead_of_replacing_tk_wndproc(self):
+        source = Path(fwa.__file__).read_text(encoding="utf-8")
+        self.assertIn("SetWindowSubclass", source)
+        self.assertIn("DefSubclassProc", source)
+        self.assertNotIn("SetWindowLongPtrW", source)
+
+    def test_native_drop_callback_queues_work_without_reentering_tk(self):
+        source = Path(fwa.__file__).read_text(encoding="utf-8")
+        start = source.index("    def _enable_file_drop(self):")
+        end = source.index("    def _disable_file_drop(self):", start)
+        drop_callback = source[start:end]
+        self.assertIn("self._post_ui(", drop_callback)
+        self.assertNotIn("self.root.after(", drop_callback)
+
+    def test_home_model_preserves_additive_apk_queue_snapshot(self):
+        queue_snapshot = {
+            "items": [{"id": "q1"}],
+            "devices": [],
+            "authorized_devices": [],
+        }
+        model = fwa.build_home_model({"apk_install_queue": queue_snapshot})
+        self.assertEqual(queue_snapshot, model["apk_install_queue"])
+
+    def test_home_model_preserves_android_device_snapshot(self):
+        snapshot = {"ok": True, "devices": [{"alias": "tablet", "is_online": True}]}
+        model = fwa.build_home_model({"android_devices": snapshot})
+        self.assertEqual(snapshot, model["android_devices"])
+
+    def test_heartbeat_only_device_change_invalidates_render_signature(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        offline = fwa.build_home_model({
+            "android_devices": {
+                "ok": True,
+                "devices": [{"alias": "tablet", "is_online": False, "is_adb_connected": True}],
+            },
+        })
+        online = fwa.build_home_model({
+            "android_devices": {
+                "ok": True,
+                "devices": [{"alias": "tablet", "is_online": True, "is_adb_connected": True}],
+            },
+        })
+        app.connection_failed = False
+        app.last_render_signature = json.dumps(
+            offline, ensure_ascii=False, sort_keys=True, default=str,
+        )
+        app._startup_quota_done = True
+        app.root = Mock()
+        app._render = Mock()
+
+        app._apply_refresh_result(fwa.RefreshResult(True, online))
+
+        app._render.assert_called_once_with(online)
+
+    def test_device_snapshot_empty_state_replaces_loading_without_api_request(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.tk = Mock()
+        frame = Mock()
+        frame.winfo_exists.return_value = True
+        loading = Mock()
+        empty = Mock()
+        app.tk.Label.side_effect = [loading, empty]
+        frame.winfo_children.side_effect = [[], [loading]]
+        app._run_api = Mock()
+
+        app._render_android_devices(frame, {"ok": True, "devices": []})
+
+        loading.destroy.assert_called_once()
+        self.assertEqual("暂无已连接设备，请打开 AideLink App", app.tk.Label.call_args_list[1].kwargs["text"])
+        app._run_api.assert_not_called()
+
+    def test_device_snapshot_failure_replaces_loading_with_retry(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.tk = Mock()
+        frame = Mock()
+        frame.winfo_exists.return_value = True
+        loading = Mock()
+        failed = Mock()
+        app.tk.Label.side_effect = [loading, failed]
+        frame.winfo_children.side_effect = [[], [loading]]
+        app._run_api = Mock()
+
+        app._render_android_devices(frame, {"ok": False, "error": "ADB timeout"})
+
+        loading.destroy.assert_called_once()
+        self.assertIn("设备状态读取失败", app.tk.Label.call_args_list[1].kwargs["text"])
+        self.assertIn("ADB timeout", app.tk.Label.call_args_list[1].kwargs["text"])
+        failed.bind.assert_called_once()
+
+    def test_run_api_failure_invokes_ui_error_callback(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app._set_status = Mock()
+        app._post_ui = lambda callback: callback()
+        on_error = Mock()
+
+        class ImmediateThread:
+            def __init__(self, target, **_kwargs):
+                self.target = target
+
+            def start(self):
+                self.target()
+
+        with patch.object(fwa, "api_request", return_value={"ok": False, "error": "timeout"}), \
+             patch.object(fwa.threading, "Thread", ImmediateThread):
+            app._run_api("/api/devices", on_error=on_error)
+
+        on_error.assert_called_once_with({"ok": False, "error": "timeout"})
+
+    def test_multiple_authorized_devices_require_explicit_target_menu(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.current_model = {
+            "apk_install_queue": {
+                "authorized_devices": [
+                    {"serial": "usb-1", "label": "Pixel (usb-1)"},
+                    {"serial": "usb-2", "label": "Tablet (usb-2)"},
+                ],
+            },
+        }
+        menu = Mock()
+        app.tk = Mock()
+        app.tk.Menu.return_value = menu
+        app.root = Mock()
+        app.root.winfo_pointerx.return_value = 10
+        app.root.winfo_pointery.return_value = 20
+        app._confirm_apk_install = Mock()
+
+        app.choose_apk_install_target({"id": "q1"})
+
+        self.assertEqual(2, menu.add_command.call_count)
+        menu.tk_popup.assert_called_once_with(10, 20)
+
+    def test_install_confirmation_names_target_device_before_request(self):
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app._request_apk_install = Mock()
+        with patch("tkinter.messagebox.askyesno", return_value=True) as confirm:
+            app._confirm_apk_install(
+                {"id": "q1", "app_name": "Demo"},
+                {"serial": "usb-2", "label": "Tablet (usb-2)"},
+            )
+
+        self.assertIn("Tablet (usb-2)", confirm.call_args.args[1])
+        app._request_apk_install.assert_called_once()
 
 
 
@@ -1442,6 +1594,24 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         self.assertEqual(
             "phone",
             fwa.FloatingWindowApp._pick_android_device(result)["alias"],
+        )
+
+    def test_authorized_adb_without_heartbeat_maps_to_adb_online_not_offline(self):
+        self.assertEqual(
+            "adb_only",
+            fwa.android_device_connection_state({
+                "is_online": False,
+                "is_active": False,
+                "is_adb_connected": True,
+            }),
+        )
+        self.assertEqual(
+            "offline",
+            fwa.android_device_connection_state({
+                "is_online": False,
+                "is_active": False,
+                "is_adb_connected": False,
+            }),
         )
 
     def test_created_task_is_optimistically_added_without_replacing_previous_pending(self):

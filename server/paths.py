@@ -57,6 +57,7 @@ WINDOW_BINDINGS_FILE = STATE_DIR / "ide_window_bindings.json"
 CROPS_FILE = STATE_DIR / "crops.json"
 DEVICE_ALIASES_FILE = STATE_DIR / "device_aliases.json"
 SCREEN_CONFIG_FILE = STATE_DIR / "screen_settings.json"
+APK_INSTALL_QUEUE_FILE = STATE_DIR / "apk_install_queue.json"
 LOG_DIR = Path(os.environ.get("AIDELINK_LOG_DIR", str(BRIDGE_DIR)))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "flask_new.log"

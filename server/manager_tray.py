@@ -711,6 +711,11 @@ def build_tray_menu():
             lambda _icon, _item: threading.Thread(target=_tray_toggle_devspace, daemon=True).start(),
             enabled=True,
         ),
+        MenuItem(
+            f"{'停止' if _get_cloudflared_status() else '启动'} Cloudflare Tunnel",
+            lambda _icon, _item: threading.Thread(target=_tray_toggle_cloudflared, daemon=True).start(),
+            enabled=_get_cloudflared_status() is not None,
+        ),
         Menu.SEPARATOR,
         MenuItem("选择目标项目", _build_project_menu()),
         Menu.SEPARATOR,
@@ -757,6 +762,31 @@ def _tray_toggle_devspace():
     except Exception as e:
         logger.error(f"DevSpace 切换失败: {e}")
     refresh_tray_menu()
+
+def _get_cloudflared_status():
+    """返回 True=Running, False=Stopped/中间态, None=未知或未注册"""
+    try:
+        r = _requests.get("http://127.0.0.1:5000/api/cloudflared/status", timeout=3)
+        j = r.json()
+        state = (j.get("service") or {}).get("state")
+        if state == "RUNNING":
+            return True
+        if state in ("STOPPED", "START_PENDING", "STOP_PENDING"):
+            return False
+        return None
+    except Exception:
+        return None
+
+def _tray_toggle_cloudflared():
+    try:
+        if _get_cloudflared_status():
+            _requests.post("http://127.0.0.1:5000/api/cloudflared/stop", timeout=10)
+        else:
+            _requests.post("http://127.0.0.1:5000/api/cloudflared/start", timeout=15)
+    except Exception as e:
+        logger.error(f"Cloudflare Tunnel 切换失败: {e}")
+    refresh_tray_menu()
+
 
 
 def on_tray_exit():

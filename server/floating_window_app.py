@@ -415,6 +415,37 @@ def _project_platforms(capabilities):
     return [key for key, _icon, _color, _label in PLATFORM_SPECS if key in available]
 
 
+def apk_drop_candidates(paths):
+    """Split a native file drop into supported APKs and rejected paths."""
+    accepted = []
+    rejected = []
+    seen = set()
+    for raw_path in paths or []:
+        path = os.path.abspath(str(raw_path or "").strip())
+        key = os.path.normcase(path)
+        if not path or key in seen:
+            continue
+        seen.add(key)
+        if Path(path).suffix.lower() == ".apk":
+            accepted.append(path)
+        else:
+            rejected.append(path)
+    return accepted, rejected
+
+
+def android_device_connection_state(device):
+    """Map only live App-heartbeat and authorized ADB evidence to UI state."""
+    aide_online = bool(device.get("is_online") or device.get("is_active"))
+    adb_online = bool(device.get("is_adb_connected"))
+    if aide_online and adb_online:
+        return "full_online"
+    if aide_online:
+        return "aidelink_only"
+    if adb_online:
+        return "adb_only"
+    return "offline"
+
+
 def _task_surface(task, project_capabilities):
     metadata = task.get("metadata") or {}
     component = metadata.get("component") or {}
@@ -573,6 +604,12 @@ def build_home_model(payload):
             "进行中": running,
             "已完成": completed,
         },
+        "apk_install_queue": payload.get("apk_install_queue") or {
+            "items": [],
+            "devices": [],
+            "authorized_devices": [],
+        },
+        "android_devices": payload.get("android_devices"),
         "tasks": [
             {
                 "title": _clean_task_text(_task_title(task)) or "无标题任务",
@@ -762,6 +799,9 @@ class FloatingWindowApp:
         self.input_draft_before_test_feedback = ""
         self.test_feedback_context = ""
         self.current_model = {}
+        self._drop_hwnd = None
+        self._drop_subclass_id = None
+        self._drop_wndproc = None
         self.root = tk.Tk()
         # 启动阶段先保持隐藏，避免 Tk 在 (0, 0) 映射窗口后再异步移动，
         # 导致用户看到浮窗固定出现在左上角或出现明显闪动。
@@ -801,6 +841,7 @@ class FloatingWindowApp:
         self._build_ui()
         self._set_status("正在连接 AideLink 服务...", "#657084")
         self._sync_contextual_topmost()
+        self.root.after_idle(self._enable_file_drop)
         self.root.bind("<ButtonPress-1>", self._on_title_pointer_press, add="+")
         self.root.bind("<B1-Motion>", self._on_title_pointer_motion, add="+")
         self.root.bind("<ButtonRelease-1>", self._on_title_pointer_release, add="+")
@@ -997,6 +1038,164 @@ class FloatingWindowApp:
         # 重建 UI 时不能重新显示“正在连接”的占位文案；状态统一由
         # _set_status 驱动，避免服务恢复后占位控件永久残留。
         self.status_label = tk.Label(task_section, text="", fg=muted, bg=bg, anchor="w")
+
+    def _enable_file_drop(self):
+        """Accept Explorer file drops without adding a Tk DnD dependency."""
+        if os.name != "nt" or getattr(self, "_drop_hwnd", None):
+            return
+        try:
+            hwnd = int(_toplevel_window_handle(self.root))
+            shell32 = ctypes.windll.shell32
+            comctl32 = ctypes.windll.comctl32
+            shell32.DragAcceptFiles.argtypes = (wintypes.HWND, wintypes.BOOL)
+            shell32.DragQueryFileW.argtypes = (
+                wintypes.HANDLE,
+                wintypes.UINT,
+                wintypes.LPWSTR,
+                wintypes.UINT,
+            )
+            shell32.DragQueryFileW.restype = wintypes.UINT
+            shell32.DragFinish.argtypes = (wintypes.HANDLE,)
+
+            long_ptr = ctypes.c_ssize_t
+            subclass_proc_type = ctypes.WINFUNCTYPE(
+                long_ptr,
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+            )
+            comctl32.SetWindowSubclass.argtypes = (
+                wintypes.HWND,
+                subclass_proc_type,
+                ctypes.c_size_t,
+                ctypes.c_size_t,
+            )
+            comctl32.SetWindowSubclass.restype = wintypes.BOOL
+            comctl32.DefSubclassProc.argtypes = (
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+            )
+            comctl32.DefSubclassProc.restype = long_ptr
+
+            def wndproc(window, message, wparam, lparam, _subclass_id, _ref_data):
+                if message == 0x0233:  # WM_DROPFILES
+                    paths = []
+                    try:
+                        count = shell32.DragQueryFileW(wparam, 0xFFFFFFFF, None, 0)
+                        for index in range(count):
+                            length = shell32.DragQueryFileW(wparam, index, None, 0)
+                            buffer = ctypes.create_unicode_buffer(length + 1)
+                            shell32.DragQueryFileW(wparam, index, buffer, length + 1)
+                            paths.append(buffer.value)
+                    finally:
+                        shell32.DragFinish(wparam)
+                    # Do not call into Tcl/Tk while its native WNDPROC is still
+                    # dispatching WM_DROPFILES.  Re-entering Tk here aborts the
+                    # process in ucrtbase (0xc0000409).  The existing UI queue
+                    # is drained by Tk's normal event loop every 25 ms.
+                    self._post_ui(
+                        lambda values=tuple(paths): self._handle_dropped_files(values)
+                    )
+                    return 0
+                return comctl32.DefSubclassProc(window, message, wparam, lparam)
+
+            callback = subclass_proc_type(wndproc)
+            subclass_id = id(self)
+            if not comctl32.SetWindowSubclass(hwnd, callback, subclass_id, 0):
+                return
+            shell32.DragAcceptFiles(hwnd, True)
+            self._drop_hwnd = hwnd
+            self._drop_subclass_id = subclass_id
+            self._drop_wndproc = callback
+        except (AttributeError, OSError, TypeError, ValueError):
+            self._drop_hwnd = None
+            self._drop_subclass_id = None
+            self._drop_wndproc = None
+
+    def _disable_file_drop(self):
+        if os.name != "nt" or not getattr(self, "_drop_hwnd", None):
+            return
+        try:
+            hwnd = int(self._drop_hwnd)
+            ctypes.windll.shell32.DragAcceptFiles(hwnd, False)
+            comctl32 = ctypes.windll.comctl32
+            comctl32.RemoveWindowSubclass.argtypes = (
+                wintypes.HWND,
+                type(self._drop_wndproc),
+                ctypes.c_size_t,
+            )
+            comctl32.RemoveWindowSubclass.restype = wintypes.BOOL
+            comctl32.RemoveWindowSubclass(
+                hwnd, self._drop_wndproc, self._drop_subclass_id
+            )
+        except (AttributeError, OSError, TypeError, ValueError):
+            pass
+        finally:
+            self._drop_hwnd = None
+            self._drop_subclass_id = None
+            self._drop_wndproc = None
+
+    def _handle_dropped_files(self, paths):
+        capabilities = set((self.current_model or {}).get("capabilities") or [])
+        if "android" not in capabilities:
+            self._set_status("当前项目不是 Android 项目，未接收 APK", "#b42318", 2400)
+            return
+        accepted, rejected = apk_drop_candidates(paths)
+        if rejected:
+            self._set_status("第一版仅支持 APK，已忽略 AAB 或其他文件", "#b42318", 2400)
+        if not accepted:
+            return
+        self.selected_surface = "android" if len(_project_platforms(capabilities)) > 1 else self.selected_surface
+        self.active_tab = "tools"
+        self._enqueue_apk_paths(accepted)
+
+    def choose_apk_files(self):
+        from tkinter import filedialog
+
+        paths = filedialog.askopenfilenames(
+            title="选择要加入待安装队列的 APK",
+            parent=self.root,
+            filetypes=(("Android APK", "*.apk"), ("所有文件", "*.*")),
+        )
+        if paths:
+            self._handle_dropped_files(paths)
+
+    def _enqueue_apk_paths(self, paths):
+        self._set_status(f"正在解析 {len(paths)} 个 APK…")
+
+        def worker():
+            added = 0
+            errors = []
+            for path in paths:
+                try:
+                    result = api_request(
+                        "/api/floating-window/apk-queue",
+                        method="POST",
+                        payload={"path": path},
+                        timeout=30,
+                    )
+                except Exception as exc:
+                    errors.append(f"{os.path.basename(path)}：{exc}")
+                    continue
+                if result.get("ok"):
+                    added += 1
+                else:
+                    errors.append(
+                        f"{os.path.basename(path)}：{result.get('error') or result.get('message') or '解析失败'}"
+                    )
+
+            def finish():
+                if added:
+                    self._set_status(f"已加入 {added} 个 APK 待安装任务", "#239957", 2200)
+                    self.refresh()
+                elif errors:
+                    self._set_status(errors[0], "#b42318", 3200)
+
+            self._post_ui(finish)
+
+        threading.Thread(target=worker, daemon=True, name="AideLinkApkQueueAdd").start()
 
     def _enable_rounded_window(self):
         if os.name != "nt":
@@ -1648,6 +1847,11 @@ class FloatingWindowApp:
                 button.pack(fill="x", padx=9, pady=(0, 3))
 
     def _render_tools_tab(self):
+        if self._active_tool_surface((self.current_model or {}).get("capabilities")) == "android":
+            self._render_apk_queue_cards()
+
+        actions_frame = self.tk.Frame(self.task_frame, bg="#ffffff")
+        actions_frame.pack(fill="x", pady=(5, 0))
         tools = (
             ("快捷回复", "more", self.show_quick_reply_menu),
             ("组件定位", "globe", self.open_prompt_component_locator),
@@ -1655,7 +1859,7 @@ class FloatingWindowApp:
         )
         # "调整浮窗大小" 切换按钮：在外面单独处理，因为 command 里要读 self.resize_mode。
         self.resize_button = self._rounded_button(
-            self.task_frame, "调整浮窗大小", lambda: self.toggle_resize_mode(),
+            actions_frame, "调整浮窗大小", lambda: self.toggle_resize_mode(),
             width=104, height=34, fill=("#e9f1ff" if self.resize_mode else "#ffffff"),
             outline=("#0867f2" if self.resize_mode else "#dbe2ea"),
             fg=("#0867f2" if self.resize_mode else "#3f4d63"),
@@ -1664,11 +1868,267 @@ class FloatingWindowApp:
         self.resize_button.pack(side="left", padx=(0, 5), pady=3)
         for label, icon, command in tools:
             button = self._rounded_button(
-                self.task_frame, label, command,
+                actions_frame, label, command,
                 width=88, height=34, fill="#ffffff", outline="#dbe2ea",
                 fg="#3f4d63", font_size=8, icon_name=icon, icon_size=14, radius=10,
             )
             button.pack(side="left", padx=(0, 5), pady=3)
+
+    def _render_apk_queue_cards(self):
+        queue_data = (self.current_model or {}).get("apk_install_queue") or {}
+        items = queue_data.get("items") or []
+        header = self.tk.Frame(self.task_frame, bg="#ffffff")
+        header.pack(fill="x", pady=(2, 5))
+        self.tk.Label(
+            header,
+            text="APK 待安装队列",
+            bg="#ffffff",
+            fg="#263246",
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        self.tk.Label(
+            header,
+            text="不会自动安装",
+            bg="#ffffff",
+            fg="#8a94a6",
+            font=("Microsoft YaHei UI", 7),
+        ).pack(side="right")
+        if not items:
+            self.tk.Label(
+                self.task_frame,
+                text="可在设备未连接时先拖入 APK；任务会跨浮窗关闭和电脑重启保留。",
+                bg="#f8faff",
+                fg="#657084",
+                anchor="w",
+                justify="left",
+                wraplength=max(240, self.window_width - 40),
+                font=("Microsoft YaHei UI", 8),
+                padx=8,
+                pady=8,
+            ).pack(fill="x", pady=(0, 4))
+            return
+
+        status_styles = {
+            "ready": ("#effaf3", "#24864b"),
+            "waiting_device": ("#fff9ef", "#9a6700"),
+            "missing": ("#fff1f0", "#b42318"),
+            "failed": ("#fff1f0", "#b42318"),
+            "installing": ("#eff6ff", "#0867f2"),
+            "completed": ("#effaf3", "#24864b"),
+        }
+        for item in items:
+            card = self.tk.Frame(
+                self.task_frame,
+                bg="#ffffff",
+                highlightbackground="#dbe2ea",
+                highlightthickness=1,
+            )
+            card.pack(fill="x", pady=(0, 5))
+            title_row = self.tk.Frame(card, bg="#ffffff")
+            title_row.pack(fill="x", padx=8, pady=(6, 1))
+            version = item.get("version_name") or "未知"
+            self.tk.Label(
+                title_row,
+                text=f"{item.get('app_name') or item.get('file_name') or 'APK'}  v{version}",
+                bg="#ffffff",
+                fg="#263246",
+                anchor="w",
+                font=("Microsoft YaHei UI", 8, "bold"),
+            ).pack(side="left", fill="x", expand=True)
+            self.tk.Label(
+                title_row,
+                text=item.get("package_name") or "未识别包名",
+                bg="#ffffff",
+                fg="#8a94a6",
+                font=("Microsoft YaHei UI", 7),
+            ).pack(side="right")
+
+            display_status = item.get("display_status") or "waiting_device"
+            status_bg, status_fg = status_styles.get(display_status, ("#f3f5f8", "#657084"))
+            self.tk.Label(
+                card,
+                text=item.get("status_message") or "等待处理",
+                bg=status_bg,
+                fg=status_fg,
+                anchor="w",
+                font=("Microsoft YaHei UI", 7),
+                padx=6,
+                pady=2,
+            ).pack(fill="x", padx=8, pady=(1, 2))
+            self.tk.Label(
+                card,
+                text=f"{item.get('validity_message') or 'APK 文件有效'} · {item.get('path') or ''}",
+                bg="#ffffff",
+                fg="#657084",
+                anchor="w",
+                justify="left",
+                wraplength=max(240, self.window_width - 42),
+                font=("Microsoft YaHei UI", 7),
+            ).pack(fill="x", padx=8)
+
+            action_row = self.tk.Frame(card, bg="#ffffff")
+            action_row.pack(fill="x", padx=8, pady=(3, 6))
+            if display_status == "missing":
+                self._apk_text_button(
+                    action_row,
+                    "重新选择",
+                    lambda value=item: self.reselect_apk_queue_item(value),
+                    primary=True,
+                ).pack(side="left")
+            elif display_status == "completed":
+                self._apk_text_button(
+                    action_row,
+                    "打开应用",
+                    lambda value=item: self.open_apk_queue_item(value),
+                    primary=True,
+                ).pack(side="left")
+            elif item.get("ready_to_install") and display_status != "installing":
+                self._apk_text_button(
+                    action_row,
+                    "选择设备并安装" if len(queue_data.get("authorized_devices") or []) > 1 else "安装",
+                    lambda value=item: self.choose_apk_install_target(value),
+                    primary=True,
+                ).pack(side="left")
+            self._apk_text_button(
+                action_row,
+                "关闭",
+                lambda value=item: self.remove_apk_queue_item(value),
+            ).pack(side="right")
+
+    def _apk_text_button(self, parent, text, command, primary=False):
+        return self.tk.Button(
+            parent,
+            text=text,
+            command=command,
+            relief="flat",
+            bd=0,
+            bg="#24864b" if primary else "#f0f3f8",
+            fg="#ffffff" if primary else "#526078",
+            activebackground="#1f7642" if primary else "#e4e9f0",
+            activeforeground="#ffffff" if primary else "#263246",
+            font=("Microsoft YaHei UI", 7, "bold" if primary else "normal"),
+            padx=7,
+            pady=2,
+            cursor="hand2",
+        )
+
+    def reselect_apk_queue_item(self, item):
+        from tkinter import filedialog
+
+        path = filedialog.askopenfilename(
+            title="重新选择 APK 文件",
+            parent=self.root,
+            filetypes=(("Android APK", "*.apk"), ("所有文件", "*.*")),
+        )
+        if not path:
+            return
+        self._run_api(
+            f"/api/floating-window/apk-queue/{quote(str(item.get('id') or ''))}/reselect",
+            method="POST",
+            payload={"path": path},
+            on_success=lambda _result: (
+                self._set_status("APK 文件已重新选择", "#239957", 1800),
+                self.refresh(),
+            ),
+            busy_text="正在重新解析 APK…",
+            timeout=30,
+        )
+
+    def remove_apk_queue_item(self, item):
+        self._run_api(
+            f"/api/floating-window/apk-queue/{quote(str(item.get('id') or ''))}",
+            method="DELETE",
+            on_success=lambda _result: (
+                self._set_status("待安装任务已关闭", "#657084", 1600),
+                self.refresh(),
+            ),
+            busy_text="正在关闭待安装任务…",
+        )
+
+    def choose_apk_install_target(self, item):
+        devices = ((self.current_model or {}).get("apk_install_queue") or {}).get("authorized_devices") or []
+        if not devices:
+            self._set_status("等待安卓设备连接并授权", "#9a6700", 2200)
+            return
+        if len(devices) == 1:
+            self._confirm_apk_install(item, devices[0])
+            return
+        menu = self.tk.Menu(self.root, tearoff=False)
+        for device in devices:
+            menu.add_command(
+                label=device.get("label") or device.get("serial") or "Android 设备",
+                command=lambda value=device: self._confirm_apk_install(item, value),
+            )
+        menu.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+
+    def _confirm_apk_install(self, item, device):
+        from tkinter import messagebox
+
+        target_label = device.get("label") or device.get("serial") or "Android 设备"
+        app_name = item.get("app_name") or item.get("file_name") or "此 APK"
+        if not messagebox.askyesno(
+            "确认安装",
+            f"目标设备：{target_label}\n\n安装 {app_name}？",
+            parent=self.root,
+        ):
+            return
+        self._request_apk_install(item, device, confirm_update=False)
+
+    def _request_apk_install(self, item, device, confirm_update=False):
+        item_id = quote(str(item.get("id") or ""))
+        target_serial = str(device.get("serial") or "")
+        target_label = device.get("label") or target_serial
+        self._set_status(f"正在安装到 {target_label}…")
+
+        def worker():
+            try:
+                result = api_request(
+                    f"/api/floating-window/apk-queue/{item_id}/install",
+                    method="POST",
+                    payload={
+                        "target_device": target_serial,
+                        "confirm_update": bool(confirm_update),
+                    },
+                    timeout=135,
+                )
+            except Exception as exc:
+                self._post_ui(lambda value=str(exc): self._set_status(f"安装失败：{value}", "#b42318", 3200))
+                return
+
+            def finish():
+                if result.get("requires_update_confirmation"):
+                    from tkinter import messagebox
+
+                    confirmed = messagebox.askyesno(
+                        "确认覆盖更新",
+                        f"目标设备：{target_label}\n\n{result.get('message') or '已安装同包名应用，将执行覆盖更新'}。是否继续？",
+                        parent=self.root,
+                    )
+                    if confirmed:
+                        self._request_apk_install(item, device, confirm_update=True)
+                    return
+                if not result.get("ok"):
+                    self._set_status(result.get("error") or result.get("message") or "安装失败", "#b42318", 3400)
+                    self.refresh()
+                    return
+                self._set_status(result.get("message") or "APK 安装完成", "#239957", 2600)
+                self.refresh()
+
+            self._post_ui(finish)
+
+        threading.Thread(target=worker, daemon=True, name="AideLinkQueuedApkInstall").start()
+
+    def open_apk_queue_item(self, item):
+        self._run_api(
+            f"/api/floating-window/apk-queue/{quote(str(item.get('id') or ''))}/open",
+            method="POST",
+            payload={"target_device": item.get("target_device") or ""},
+            on_success=lambda result: self._set_status(
+                result.get("message") or "应用已打开", "#239957", 2200
+            ),
+            busy_text="正在打开应用…",
+            timeout=20,
+        )
 
     def _clear_rows(self, frame):
         for child in frame.winfo_children():
@@ -1738,7 +2198,8 @@ class FloatingWindowApp:
                 + (24 if has_more_completed else 0)
             )
         else:
-            content_height = 42
+            apk_items = (model.get("apk_install_queue") or {}).get("items") or []
+            content_height = 42 + min(5, len(apk_items)) * 108
         if not self.compact_mode:
             compact_height = max(self.min_window_height, min(self.max_window_height, int(260 * self.ui_scale) + content_height))
             # 首次渲染使用内容所需的紧凑高度；之后保留用户当前窗口高度。
@@ -1784,6 +2245,8 @@ class FloatingWindowApp:
             "进行中": ("#f3f8ff", "#0867f2", "#c9dcfb"),
             "已完成": ("#f1faf4", "#24864b", "#c5e8d0"),
         }
+        android_tools = self._active_tool_surface(model.get("capabilities")) == "android"
+        self.tab_buttons["tools"].config(text="APK 安装" if android_tools else "工具")
         for key, button in self.tab_buttons.items():
             active = key == self.active_tab
             button.config(
@@ -1910,9 +2373,47 @@ class FloatingWindowApp:
         self._clear_rows(self.context_tools_frame)
         surface = self._active_tool_surface(capabilities)
         if surface == "android":
-            # Android 平台直接渲染设备列表（每台设备自带 [📷][⚡安装] 等入口），
-            # 不再用顶部统一的「连接/复制地址/截图反馈」按钮行。
-            self._render_android_devices()
+            self._ensure_context_tools_visible()
+            queue_data = (self.current_model or {}).get("apk_install_queue") or {}
+            item_count = len(queue_data.get("items") or [])
+            drop_zone = self.tk.Frame(
+                self.context_tools_frame,
+                bg="#f1faf4",
+                highlightbackground="#71c58b",
+                highlightthickness=1,
+                cursor="hand2",
+            )
+            drop_zone.pack(fill="x", pady=(0, 4))
+            drop_label = self.tk.Label(
+                drop_zone,
+                text=f"↓ 拖放 APK 到这里  ·  待安装 {item_count}",
+                bg="#f1faf4",
+                fg="#24864b",
+                font=("Microsoft YaHei UI", 8, "bold"),
+                cursor="hand2",
+                anchor="w",
+            )
+            drop_label.pack(side="left", fill="x", expand=True, padx=8, pady=7)
+            choose_label = self.tk.Label(
+                drop_zone,
+                text="选择 APK",
+                bg="#24864b",
+                fg="#ffffff",
+                font=("Microsoft YaHei UI", 7, "bold"),
+                cursor="hand2",
+                padx=7,
+                pady=3,
+            )
+            choose_label.pack(side="right", padx=6, pady=4)
+            for widget in (drop_zone, drop_label, choose_label):
+                widget.bind("<Button-1>", lambda _event: self.choose_apk_files())
+
+            device_frame = self.tk.Frame(self.context_tools_frame, bg="#ffffff")
+            device_frame.pack(fill="x")
+            self._render_android_devices(
+                device_frame,
+                (self.current_model or {}).get("android_devices"),
+            )
             return
         tools = {
             "web": (
@@ -1945,7 +2446,7 @@ class FloatingWindowApp:
             )
             button.pack(side="left", padx=(0, 4))
 
-    def _render_android_devices(self):
+    def _render_android_devices(self, frame=None, snapshot=None):
         """渲染 Android 设备列表：每台设备一行，含 [📷截图][⚡安装] 入口。
 
         状态判定（两个数据源都断才算真离线）：
@@ -1959,8 +2460,17 @@ class FloatingWindowApp:
         [⚡安装]：AideLink 在线走 connect+install；仅 ADB 在线走直接 install；真离线置灰
         [📷截图]：仅 AideLink 在线时可点（需要 SSE 推送）；仅 ADB 在线时置灰
         """
-        frame = self.context_tools_frame
-        self._ensure_context_tools_visible()
+        frame = frame or self.context_tools_frame
+        if frame is getattr(self, "context_tools_frame", None):
+            self._ensure_context_tools_visible()
+
+        try:
+            if not frame.winfo_exists():
+                return
+            for child in frame.winfo_children():
+                child.destroy()
+        except Exception:
+            return
 
         # 占位标签，等异步加载后替换
         loading = self.tk.Label(frame, text="正在读取设备…", bg="#ffffff", fg="#657084",
@@ -1968,6 +2478,11 @@ class FloatingWindowApp:
         loading.pack(side="left", padx=(2, 0))
 
         def render(result):
+            try:
+                if not frame.winfo_exists():
+                    return
+            except Exception:
+                return
             for child in frame.winfo_children():
                 child.destroy()
             devices = result.get("devices") or []
@@ -1986,9 +2501,10 @@ class FloatingWindowApp:
                 ip = device.get("online_ip") or device.get("ip")
                 port = device.get("adb_port") or 5555
                 # 两个独立的在线状态
-                is_aidelink_online = bool(device.get("is_online") or device.get("is_active"))
-                is_adb_online = bool(device.get("is_adb_connected"))
-                is_truly_offline = not is_aidelink_online and not is_adb_online
+                connection_state = android_device_connection_state(device)
+                is_aidelink_online = connection_state in {"full_online", "aidelink_only"}
+                is_adb_online = connection_state in {"full_online", "adb_only"}
+                is_truly_offline = connection_state == "offline"
 
                 # 设备名（在线时点击复制地址，真离线无操作）
                 if alias:
@@ -2096,7 +2612,42 @@ class FloatingWindowApp:
                     font_size=7, bold=install_enabled, radius=8,
                 ).pack(side="left", padx=(0, 4))
 
-        self._run_api("/api/devices", on_success=render, busy_text="正在读取设备…")
+        def render_error(result):
+            try:
+                if not frame.winfo_exists():
+                    return
+            except Exception:
+                return
+            for child in frame.winfo_children():
+                child.destroy()
+            message = result.get("error") or result.get("message") or "设备状态读取失败"
+            retry = self.tk.Label(
+                frame,
+                text=f"设备状态读取失败：{message}（点击重试）",
+                bg="#ffffff",
+                fg="#b42318",
+                font=("Microsoft YaHei", 8),
+                cursor="hand2",
+                anchor="w",
+            )
+            retry.pack(fill="x", padx=(2, 0))
+            retry.bind(
+                "<Button-1>",
+                lambda _event: self._render_android_devices(frame, None),
+            )
+
+        if isinstance(snapshot, dict):
+            if snapshot.get("ok", True):
+                render(snapshot)
+            else:
+                render_error(snapshot)
+            return
+        self._run_api(
+            "/api/devices",
+            on_success=render,
+            on_error=render_error,
+            busy_text="正在读取设备…",
+        )
 
     def _copy_device_address(self, device):
         """在线设备点名字 → 复制 ip:port 到剪贴板"""
@@ -3887,7 +4438,7 @@ class FloatingWindowApp:
                 return
         self.root.after(25, self._drain_ui_callbacks)
 
-    def _run_api(self, path, method="GET", payload=None, on_success=None, busy_text="处理中…", timeout=15):
+    def _run_api(self, path, method="GET", payload=None, on_success=None, on_error=None, busy_text="处理中…", timeout=15):
         self._set_status(busy_text)
 
         def worker():
@@ -3895,12 +4446,19 @@ class FloatingWindowApp:
                 result = api_request(path, method=method, payload=payload, timeout=timeout)
             except Exception as exc:
                 message = str(exc)
-                self._post_ui(lambda value=message: self._set_status(f"操作失败：{value}", "#b42318"))
+                def fail_exception(value=message):
+                    error = {"ok": False, "error": value}
+                    if on_error:
+                        on_error(error)
+                    self._set_status(f"操作失败：{value}", "#b42318")
+                self._post_ui(fail_exception)
                 return
 
             def finish():
                 ok = result.get("ok", result.get("success", True))
                 if not ok:
+                    if on_error:
+                        on_error(result)
                     self._set_status(result.get("message") or result.get("error") or "操作失败", "#b42318")
                     return
                 if on_success:
@@ -5604,6 +6162,7 @@ class FloatingWindowApp:
         self._save_input_draft()
         self._save_window_position()
         self._stop_quota_poll()
+        self._disable_file_drop()
         self.root.destroy()
 
     def activate(self):

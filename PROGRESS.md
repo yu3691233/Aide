@@ -57,6 +57,8 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | 目标项目路径分隔符统一 | 项目配置与 `/api/projects` | ✅ 正常 |
 | 目标项目 Android 工程与 APK 自动识别 | `android_project.py`, `/api/projects/android/scan` | ✅ 支持根目录/一级子目录、多应用模块与多 APK 变体 |
 | 目标项目 APK 安装 | `/api/adb/project-install` | ✅ 仅允许安装已配置项目扫描出的 APK，安装后按 applicationId 启动 |
+| Windows 浮窗 APK 待安装队列 | `apk_install_queue.py`、`floating_window_routes.py`、`floating_window_app.py` | ✅ 支持 APK 拖放/选择、元数据解析、离线持久化、多设备目标选择、覆盖更新确认、结果与打开应用；第一版不支持 AAB |
+| Windows 浮窗 Android 设备在线态 | `/events/stream`、`/api/devices`、`/api/floating-window/bootstrap`、`floating_window_app.py` | ✅ App 在线只由 SSE 专用心跳续期，普通 API/ADB 活动不冒充 App 在线；设备快照随 bootstrap 自动刷新，USB/mDNS 可归属别名；读取中、无设备、读取失败为独立稳定状态 |
 | IDE Key 重命名迁移 | `ide_registry.json` 等关联状态 | ✅ 正常 |
 | 桌面 IDE 扫描回归修复 | `ide_scanner.py`, `/api/desktop-ides` | ✅ 正常 |
 | IDE 别名 / Key 管理 | `state/ide_aliases.json`、IDE 管理表 | ✅ 正常 |
@@ -224,6 +226,10 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | 日期 | 更新 | 执行方 |
 |---|---|---|
+| 2026-08-02 | Windows 浮窗新增可持久化 APK 待安装队列：无设备时也可拖入并解析，设备授权后由用户选择目标安装；同包名覆盖更新二次确认，文件缺失可重新选择，完成后可打开应用或关闭任务 | Codex |
+| 2026-08-02 | 修复浮窗把已授权 USB/mDNS ADB 设备误报离线：`/api/devices` 在 IP 匹配外补充保存 serial 与唯一 model 身份匹配；无 App 心跳但 ADB 可用时显示“ADB 在线”，无真实握手仍保持离线 | Codex |
+| 2026-08-02 | 修复浮窗 Android 状态不自动刷新和“正在读取设备”无限卡住：统一 `/api/devices` 与 bootstrap 设备快照，App 心跳变化会触发模型重绘；兼容回退请求在失败/超时时清除 loading、显示错误并允许点击重试 | Codex |
+| 2026-08-02 | 收紧 App 在线证据：普通设备 API/截图/ADB 上报不再续期浮窗 App 在线，仅 `/events/stream` 的实际 SSE 心跳写入专用时间表；Android SSE 启动前同步设备身份并携带 IP/serial 请求头，代理/FRP 场景也能正确上线与过期降级 | Codex |
 | 2026-07-30 | 修复连接内部状态已清空但 Tk 状态控件仍残留“正在连接 AideLink 服务”的竞态：每次成功 bootstrap 都直接核对当前可见控件文字并清除陈旧连接提示 | Codex |
 | 2026-07-30 | 修复浮窗重启后额度长期显示 `--%`：10 分钟防重复刷新窗口内不再直接跳过，而是读取服务端额度缓存；缓存周期过期后才强制刷新额度 | Codex |
 | 2026-07-30 | 进一步修复 Windows 浮窗跨屏点击 IDE 闪烁与连接提示残留：相同置顶状态不再每 500ms 重写 Z 序；任何成功 bootstrap 响应都会显式结束连接占位状态，不再依赖模型变化或完整重绘 | Codex |

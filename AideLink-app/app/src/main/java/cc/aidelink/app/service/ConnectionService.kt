@@ -103,22 +103,24 @@ class ConnectionService : Service() {
         lastServerUrl = settings.getServerUrl()
         // 立即应用已保存的 URL（覆盖 DI 的硬编码默认值），使 FRP/自定义 URL 立即生效
         bridgeApi.updateBaseUrl(lastServerUrl!!)
-        // 上报设备 WiFi IP 和设备标识，供服务端更新设备别名
-        scope.launch(Dispatchers.IO) {
-            try {
-                val wm = applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as android.net.wifi.WifiManager
-                val ipInt = wm.connectionInfo.ipAddress
-                if (ipInt != 0) {
-                    val ip = String.format("%d.%d.%d.%d", ipInt and 0xff, ipInt shr 8 and 0xff, ipInt shr 16 and 0xff, ipInt shr 24 and 0xff)
-                    bridgeApi.deviceIp = ip
-                    Log.d(TAG, "Device WiFi IP: $ip")
-                }
-                val serial = android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.ANDROID_ID)
-                if (serial.isNullOrBlank().not()) {
-                    bridgeApi.deviceSerial = serial
-                    Log.d(TAG, "Device serial: $serial")
-                }
-            } catch (_: Exception) {}
+        // SSE 是长连接，必须在启动前同步设置设备身份；否则首次连接可能永久缺少
+        // X-Device-IP，经过 FRP/反向代理时服务端只能看到代理地址，无法续期真实设备心跳。
+        try {
+            val ip = WirelessAdbManager.currentDeviceIp(applicationContext)
+            if (ip.isNotBlank()) {
+                bridgeApi.deviceIp = ip
+                Log.d(TAG, "Device WiFi IP: $ip")
+            }
+            val serial = android.provider.Settings.Secure.getString(
+                contentResolver,
+                android.provider.Settings.Secure.ANDROID_ID,
+            )
+            if (!serial.isNullOrBlank()) {
+                bridgeApi.deviceSerial = serial
+                Log.d(TAG, "Device serial: $serial")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Device identity initialization failed: ${e.message}")
         }
         // 同步当前 URL 到桥接服务器列表，确保设置在重启后仍显示
         scope.launch {

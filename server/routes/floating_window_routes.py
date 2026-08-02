@@ -17,6 +17,14 @@ from task_contracts import is_inspiration, summarize_tasks_for_project, task_mat
 floating_window_bp = Blueprint("floating_window", __name__)
 
 
+def _local_only():
+    """Keep PC-file queue operations unavailable to LAN clients."""
+    remote = (request.remote_addr or "").split("%", 1)[0]
+    if remote not in {"127.0.0.1", "::1"}:
+        return jsonify({"ok": False, "error": "APK 待安装队列仅允许本机浮窗访问"}), 403
+    return None
+
+
 def _browser_window():
     if os.name != "nt":
         return None
@@ -205,12 +213,29 @@ def api_floating_window_bootstrap():
     ides = _ide_statuses()
     selected = _selected_target(settings, ides)
 
+    capabilities = project.get("capabilities", ["general"]) if project else ["general"]
+    apk_queue = None
+    android_devices = None
+    if "android" in capabilities:
+        try:
+            from routes.device_routes import get_device_snapshot
+
+            android_devices = get_device_snapshot()
+        except Exception as exc:
+            android_devices = {"ok": False, "devices": [], "error": str(exc)}
+        try:
+            from apk_install_queue import get_queue_snapshot
+
+            apk_queue = get_queue_snapshot()
+        except Exception as exc:
+            apk_queue = {"items": [], "devices": [], "authorized_devices": [], "error": str(exc)}
+
     return jsonify({
         "ok": True,
         "schema_version": 1,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "project": project,
-        "capabilities": project.get("capabilities", ["general"]) if project else ["general"],
+        "capabilities": capabilities,
         "ides": ides,
         "selected_target": selected,
         "task_summary": summary["summary"],
@@ -219,7 +244,107 @@ def api_floating_window_bootstrap():
             for task in [*summary["tasks"], *completed[:50], *inspirations[:20]]
         ],
         "warnings": summary["warnings"],
+        # Additive field: old floating-window clients can ignore it.
+        "apk_install_queue": apk_queue,
+        "android_devices": android_devices,
     })
+
+
+@floating_window_bp.route("/api/floating-window/apk-queue", methods=["GET", "POST"])
+def api_floating_window_apk_queue():
+    blocked = _local_only()
+    if blocked:
+        return blocked
+    from apk_install_queue import add_apk, get_queue_snapshot
+
+    if request.method == "GET":
+        return jsonify({"ok": True, **get_queue_snapshot()})
+    path = str((request.json or {}).get("path") or "").strip()
+    if not path:
+        return jsonify({"ok": False, "error": "缺少 APK 文件路径"}), 400
+    try:
+        item = add_apk(path)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "message": "APK 已加入待安装队列", "item": item}), 201
+
+
+@floating_window_bp.route("/api/floating-window/apk-queue/<item_id>/reselect", methods=["POST"])
+def api_floating_window_apk_queue_reselect(item_id):
+    blocked = _local_only()
+    if blocked:
+        return blocked
+    from apk_install_queue import reselect_apk
+
+    path = str((request.json or {}).get("path") or "").strip()
+    if not path:
+        return jsonify({"ok": False, "error": "缺少 APK 文件路径"}), 400
+    try:
+        item = reselect_apk(item_id, path)
+    except KeyError as exc:
+        return jsonify({"ok": False, "error": str(exc.args[0])}), 404
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "message": "APK 文件已重新选择", "item": item})
+
+
+@floating_window_bp.route("/api/floating-window/apk-queue/<item_id>", methods=["DELETE"])
+def api_floating_window_apk_queue_delete(item_id):
+    blocked = _local_only()
+    if blocked:
+        return blocked
+    from apk_install_queue import remove_item
+
+    if not remove_item(item_id):
+        return jsonify({"ok": False, "error": "待安装任务不存在"}), 404
+    return jsonify({"ok": True, "message": "待安装任务已关闭"})
+
+
+@floating_window_bp.route("/api/floating-window/apk-queue/<item_id>/install", methods=["POST"])
+def api_floating_window_apk_queue_install(item_id):
+    blocked = _local_only()
+    if blocked:
+        return blocked
+    from apk_install_queue import install_item
+
+    data = request.json or {}
+    target_device = str(data.get("target_device") or "").strip()
+    if not target_device:
+        return jsonify({"ok": False, "error": "请选择目标设备"}), 400
+    try:
+        result = install_item(
+            item_id,
+            target_device,
+            confirm_update=data.get("confirm_update") is True,
+        )
+    except KeyError as exc:
+        return jsonify({"ok": False, "error": str(exc.args[0])}), 404
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "error": f"安装失败：{exc}"}), 500
+    if result.get("requires_update_confirmation"):
+        return jsonify(result), 409
+    return jsonify(result)
+
+
+@floating_window_bp.route("/api/floating-window/apk-queue/<item_id>/open", methods=["POST"])
+def api_floating_window_apk_queue_open(item_id):
+    blocked = _local_only()
+    if blocked:
+        return blocked
+    from apk_install_queue import open_installed_app
+
+    target_device = str((request.json or {}).get("target_device") or "").strip()
+    try:
+        result = open_installed_app(item_id, target_device)
+    except KeyError as exc:
+        return jsonify({"ok": False, "error": str(exc.args[0])}), 404
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    return jsonify(result)
 
 
 @floating_window_bp.route("/api/floating-window/web-refresh", methods=["POST"])

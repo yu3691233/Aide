@@ -57,7 +57,10 @@ def _find_running_devspace_proc():
             proc = psutil.Process(int(pid))
             cmdline = " ".join(proc.cmdline()).lower()
             name = proc.name().lower()
-            if "devspace" in cmdline and ("@waishnav/devspace" in cmdline or "devspace" in name):
+            # Windows 上 node 的 cmdline 可能含双反斜杠 ('\\@waishnav\\devspace\\')，
+            # 先把反斜杠归一化再匹配 npm 包名。
+            cmdline_norm = cmdline.replace("\\", "/")
+            if "devspace" in cmdline and ("@waishnav/devspace" in cmdline_norm or "devspace" in name):
                 _devspace_proc = proc
                 return proc
         except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -205,23 +208,9 @@ def devspace_start():
         except Exception as e:
             return jsonify({"success": False, "message": f"DevSpace 启动失败: {e}"}), 500
 
-    # 2. 启动或接管新加坡 frpc
-    frpc_cfg = os.path.join(BRIDGE_DIR, "frpc_sg.toml")
-    frpc_bin = os.path.join(BRIDGE_DIR, "frpc.exe")
-    if os.path.exists(frpc_bin) and os.path.exists(frpc_cfg):
-        existing_frpc = _find_running_frpc_sg_proc()
-        if existing_frpc is None:
-            _frpc_sg_proc = subprocess.Popen(
-                [frpc_bin, "-c", frpc_cfg],
-                cwd=BRIDGE_DIR,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
-                env={**os.environ, "PATH": _get_user_path()},
-            )
-            msgs.append(f"新加坡 FRPC 已启动 (PID: {_frpc_sg_proc.pid})")
-        else:
-            msgs.append("新加坡 FRPC 已在运行中")
+    # 2. frpc_sg 已于 2026-08-03 停用：devspace.cciv.eu.cc 改走 Cloudflare Tunnel
+    #    (Tunnel ID 605844e6-2da2-4b43-a06c-f66521a9b6e8, status=healthy)
+    #    frpc_sg.exe/frpc_sg.toml 保留文件不回退；如需恢复 frpc 路径请回滚本段。
 
     return jsonify({"success": True, "message": " | ".join(msgs)})
 
@@ -247,7 +236,7 @@ def devspace_stop():
             pass
     _frpc_sg_proc = None
 
-    return jsonify({"success": True, "message": "DevSpace MCP 和新加坡 FRPC 已停止"})
+    return jsonify({"success": True, "message": "DevSpace MCP 已停止（frpc_sg 自 2026-08-03 起不再由 DevSpace 路由管理）"})
 
 
 @devspace_bp.route("/api/devspace/status", methods=["GET"])

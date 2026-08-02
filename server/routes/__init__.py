@@ -52,3 +52,7 @@ def register_all_routes(app):
     app.register_blueprint(devspace_bp)
     app.register_blueprint(prompt_bp)
     app.register_blueprint(floating_window_bp)
+
+    # Cloudflare Tunnel 控制路由
+    from .cloudflared_routes import cloudflared_bp
+    app.register_blueprint(cloudflared_bp)
