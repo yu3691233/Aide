@@ -8,6 +8,12 @@
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const AUTO_SETTINGS_DEFAULTS = {
+    autoDispatch: false,
+    autoSendReceipt: false,
+    autoSendOnSuccess: false,
+    autoSendOnFailure: false,
+  };
 
   function itemName(item) { return item.componentName || item.ariaLabel || item.text || item.id || item.componentType || "界面组件"; }
   function itemLocation(item) { return ["Web", item.pageTitle, item.location, itemName(item)].filter(Boolean).join(" · "); }
@@ -92,6 +98,57 @@
     $("status").textContent = "提示词已复制，可直接粘贴到 IDE";
   }
 
+  function renderTaskPackageStatus() {
+    chrome.storage.local.get(
+      ["aidelinkTaskLastSuccess", "aidelinkTaskLastError"],
+      (data) => {
+        const el = $("taskStatus");
+        if (!el) return;
+        if (data.aidelinkTaskLastSuccess) {
+          const s = data.aidelinkTaskLastSuccess;
+          el.textContent =
+            `最近任务包：已创建 task_id=${s.task_id}` +
+            `${s.duplicate ? "（重复已去重）" : ""} ` +
+            `${new Date(s.at).toLocaleTimeString()}`;
+          el.className = "task-status ok";
+        } else if (data.aidelinkTaskLastError) {
+          const e = data.aidelinkTaskLastError;
+          el.textContent =
+            `最近任务包：失败 ${e.error} ${new Date(e.at).toLocaleTimeString()}`;
+          el.className = "task-status err";
+        }
+      }
+    );
+  }
+
+  function updateAutoSubState() {
+    const enabled = $("autoSendReceipt").checked;
+    $("autoSendOnSuccess").disabled = !enabled;
+    $("autoSendOnFailure").disabled = !enabled;
+  }
+
+  function saveSettings() {
+    chrome.storage.local.set({
+      aidelinkSettings: {
+        autoDispatch: $("autoDispatch").checked,
+        autoSendReceipt: $("autoSendReceipt").checked,
+        autoSendOnSuccess: $("autoSendOnSuccess").checked,
+        autoSendOnFailure: $("autoSendOnFailure").checked,
+      },
+    });
+  }
+
+  function loadSettings() {
+    chrome.storage.local.get("aidelinkSettings", (data) => {
+      const s = Object.assign({}, AUTO_SETTINGS_DEFAULTS, data.aidelinkSettings || {});
+      $("autoDispatch").checked = !!s.autoDispatch;
+      $("autoSendReceipt").checked = !!s.autoSendReceipt;
+      $("autoSendOnSuccess").checked = !!s.autoSendOnSuccess;
+      $("autoSendOnFailure").checked = !!s.autoSendOnFailure;
+      updateAutoSubState();
+    });
+  }
+
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg.type === "ELEMENT_COLLECTED") {
       collected.push(msg.data);
@@ -99,11 +156,22 @@
       selectedIndex = collected.length - 1;
       chrome.storage.local.set({ collected });
       renderList();
+    } else if (msg.type === "TASK_PACKAGE_STATUS") {
+      renderTaskPackageStatus();
     }
   });
   chrome.storage.local.get("collected", (data) => { collected = data.collected || []; selectedIndex = collected.length - 1; renderList(); });
+  renderTaskPackageStatus();
   $("clearBtn").addEventListener("click", () => { collected = []; selectedIndex = -1; response = null; $("result").style.display = "none"; chrome.storage.local.set({ collected: [] }); renderList(); });
   $("generateBtn").addEventListener("click", generate);
   $("regenerateBtn").addEventListener("click", generate);
   $("copyBtn").addEventListener("click", copyPrompt);
+  $("autoDispatch").addEventListener("change", saveSettings);
+  $("autoSendReceipt").addEventListener("change", () => {
+    updateAutoSubState();
+    saveSettings();
+  });
+  $("autoSendOnSuccess").addEventListener("change", saveSettings);
+  $("autoSendOnFailure").addEventListener("change", saveSettings);
+  loadSettings();
 })();

@@ -20,6 +20,51 @@ def confirm_task(task_id):
     return jsonify({"ok": True, "task": task})
 
 
+@task_bp.route('/tasks/<task_id>/dispatch', methods=['POST'])
+@task_bp.route('/api/tasks/<task_id>/dispatch', methods=['POST'])
+def dispatch_task_by_id(task_id):
+    """创建后按需自动派发指定任务（浏览器插件自动化执行用）。
+
+    目标 IDE 顺序：请求参数 target_ide -> 任务已有 target_ide -> 主 IDE -> codex。
+    派发失败时任务保留 queued（已分配待派发），由调用方记录日志并回退手动处理。
+    """
+    from shared_runtime import runtime
+    from task_runtime import SUPPORTED_IDES
+
+    data = request.get_json(silent=True) or {}
+    task = runtime.get_task(task_id)
+    if not task:
+        return jsonify({"ok": False, "message": f"任务 {task_id} 不存在"}), 404
+    if task.get("status") not in ("draft", "pending", "queued"):
+        return jsonify({
+            "ok": False,
+            "message": f"当前状态 {task.get('status')} 不允许派发",
+        }), 400
+
+    ide = str(data.get("target_ide") or "").strip().lower()
+    if not ide:
+        ide = str(task.get("target_ide") or "").strip().lower()
+    if not ide:
+        from ide_scanner import get_primary_ide_key
+        ide = str(get_primary_ide_key() or "").strip().lower()
+    if not ide or ide not in SUPPORTED_IDES:
+        ide = "codex"
+
+    assigned = runtime.assign_task(task_id, ide)
+    if not assigned:
+        return jsonify({"ok": False, "message": f"任务 {task_id} 分配失败"}), 400
+
+    from dispatch_utils import dispatch_task
+    ok, reply = dispatch_task(assigned, runtime)
+    if not ok:
+        return jsonify({
+            "ok": False,
+            "message": reply,
+            "task_id": task_id,
+        }), 503
+    return jsonify({"ok": True, "task_id": task_id, "reply": reply})
+
+
 @task_bp.route('/tasks/<task_id>/fail', methods=['POST'])
 @task_bp.route('/api/tasks/<task_id>/fail', methods=['POST'])
 def fail_task(task_id):

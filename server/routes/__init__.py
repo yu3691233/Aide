@@ -56,3 +56,7 @@ def register_all_routes(app):
     # Cloudflare Tunnel 控制路由
     from .cloudflared_routes import cloudflared_bp
     app.register_blueprint(cloudflared_bp)
+
+    # <AIDE> 浏览器指令协议
+    from .browser_command_routes import browser_command_bp
+    app.register_blueprint(browser_command_bp)

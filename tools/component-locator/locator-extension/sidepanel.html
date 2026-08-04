@@ -37,6 +37,15 @@ textarea { min-height: 72px; resize: vertical; }
 .actions { display: flex; gap: 8px; margin-top: 9px; }
 .actions button { flex: 1; }
 .status { color: #8b949e; font-size: 11px; min-height: 14px; }
+.task-status { padding: 8px 12px; color: #8b949e; font-size: 11px; line-height: 1.5; border-top: 1px solid #21262d; }
+.task-status.ok { color: #3fb950; }
+.task-status.err { color: #f85149; }
+.auto-settings { padding: 10px 12px; border-top: 1px solid #21262d; display: grid; gap: 8px; }
+.auto-title { color: #c9d1d9; font-size: 12px; font-weight: 600; }
+.auto-item { display: flex; align-items: center; gap: 6px; color: #c9d1d9; cursor: pointer; }
+.auto-item input { width: auto; margin: 0; }
+.auto-item input:disabled { opacity: .45; cursor: not-allowed; }
+.auto-sub { display: grid; gap: 6px; padding-left: 18px; }
 </style>
 </head>
 <body>
@@ -61,6 +70,16 @@ textarea { min-height: 72px; resize: vertical; }
     <div class="prompt" id="prompt"></div>
     <div class="actions"><button class="ghost" id="regenerateBtn">重新生成</button><button class="primary" id="copyBtn">复制提示词</button></div>
   </div>
+  <div class="auto-settings">
+    <div class="auto-title">自动化执行</div>
+    <label class="auto-item"><input type="checkbox" id="autoDispatch"> 任务创建后自动派发</label>
+    <label class="auto-item"><input type="checkbox" id="autoSendReceipt"> 自动发送执行回执</label>
+    <div class="auto-sub" id="autoSub">
+      <label class="auto-item"><input type="checkbox" id="autoSendOnSuccess"> 成功回执</label>
+      <label class="auto-item"><input type="checkbox" id="autoSendOnFailure"> 失败回执</label>
+    </div>
+  </div>
+  <div class="task-status" id="taskStatus">最近任务包：-</div>
   <script src="sidepanel.js"></script>
 </body>
 </html>
