@@ -1362,9 +1362,9 @@ class FloatingWindowApp:
             and self.test_selection_mode
         )
         body_x = round(32 * s) if show_test_checkbox else round(12 * s)
-        # 文字宽度留出右侧空间给版本号/状态行，避免多行文字延伸到版本号区被遮挡。
-        # 右侧留白 round(90 * s) 比之前的 40 多，确保文字下沿不压到 metadata_y。
-        canvas.create_text(body_x, round(9 * s), text=body, fill="#20293a", anchor="nw", width=max(round(130 * s), width - body_x - round(90 * s)), font=("Microsoft YaHei UI", 9), tags="card-hit")
+        # 任务内容区域只显示任务要求：右侧留白仅容纳复制/派发按钮，
+        # 不再绘制版本号徽章与 IDE/状态/进度行，让正文占满卡片。
+        canvas.create_text(body_x, round(9 * s), text=body, fill="#20293a", anchor="nw", width=max(round(130 * s), width - body_x - round(52 * s)), font=("Microsoft YaHei UI", 9), tags="card-hit")
         if show_test_checkbox:
             selected = task.get("task_id") in self.selected_test_task_ids
             tag = f"select-test-{task.get('task_id')}"
@@ -1373,23 +1373,6 @@ class FloatingWindowApp:
                 canvas.create_text(round(17.5 * s), round(16.5 * s), text="✓", fill="#ffffff", font=("Microsoft YaHei UI", 9, "bold"), tags=tag)
             canvas.tag_bind(tag, "<Button-1>", lambda _event, item=task: (self.toggle_test_selection(item.get("task_id")), "break")[-1])
 
-        metadata_y = base_height - round(16 * s)
-        version = str(task.get("version") or "").strip()
-        version_text = f"v{version}" if version and not version.lower().startswith("v") else (version or "v--")
-        self._draw_round_rect(canvas, round(12 * s), metadata_y - round(9 * s), round(76 * s), metadata_y + round(9 * s), round(6 * s), fill="#f3f5f8", outline="#e3e7ed", tags="card-hit")
-        canvas.create_text(round(44 * s), metadata_y, text=version_text[:12], fill="#657084", font=("Microsoft YaHei UI", 9), tags="card-hit")
-        display_status = (
-            "测试通过" if test_result == "passed"
-            else "测试排队中" if test_result == "queued"
-            else "测试已派发" if test_result == "dispatched"
-            else "测试未通过" if test_result == "failed"
-            else task["status"]
-        )
-        subtitle = f"{task['target_ide']}  ·  {display_status}"
-        progress = max(0, min(100, task.get("progress") or 0))
-        if task["status"] == "执行中" and progress:
-            subtitle += f"  ·  {progress}%"
-        canvas.create_text(round(84 * s), metadata_y, text=subtitle, fill="#657084", anchor="w", font=("Microsoft YaHei UI", 9), tags="card-hit")
 
         # 待测试卡片右侧图标是"原任务重新派发"；"派发测试"只放在展开操作里。
         dispatch_action = "dispatch"
@@ -1462,8 +1445,6 @@ class FloatingWindowApp:
         # 行高、padding、最小高度都按 ui_scale 缩放，避免字体被 tk scaling
         # 放大后多行内容挤在一起。
         # 最小高度 76*s（原 68*s）：
-        # - 多行文字下沿到版本号区域上沿的间距从 3*s 提升到 10*s，
-        #   修复"任务卡片中文字会被版本号挡住一点"。
         # - 待测试卡片派发按钮 center_y=58*s，热区 ±12*s，rect 底部 70*s；
         #   最小高度 76*s 让卡片底部留 6*s 余量，修复"派发按钮挡住卡片边框"。
         return max(round(76 * s), round(44 * s) + round(lines * 16 * s))

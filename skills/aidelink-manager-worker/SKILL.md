@@ -1,6 +1,6 @@
 ---
 name: aidelink-manager-worker
-description: Coordinate AideLink main-IDE manager and auxiliary-IDE worker tasks through the AideLink MCP with low-context task packages, explicit user-approved dispatch, file ownership isolation, evidence-based result_ref feedback, manager verification, and final task completion. Use when an IDE should delegate work, receive an AideLink employee task, hand off to a new Codex session, inspect delegated results, or reduce model cost by assigning bounded research, testing, summaries, or isolated code changes to another open IDE.
+description: Coordinate AideLink main-IDE manager and auxiliary-IDE worker tasks through the AideLink MCP with low-context task packages, explicit user-approved dispatch, file ownership isolation, evidence-based result_ref feedback, manager verification, and final task completion. Use when the user says “领取任务”（or “拿任务”/“派活”）to fetch and execute the next undispatched AideLink task, or when an IDE should delegate work, receive an AideLink employee task, hand off to a new Codex session, inspect delegated results, or reduce model cost by assigning bounded research, testing, summaries, or isolated code changes to another open IDE.
 ---
 
 # AideLink Manager Worker
@@ -12,6 +12,20 @@ Use AideLink MCP as the state authority. Do not reconstruct task history from ch
 - Act as **manager** when deciding whether to delegate, selecting an IDE, reviewing evidence, or marking work done.
 - Act as **worker** when the prompt contains `[AideLink 员工任务]` or a delegated `task_id`.
 - Call `get_aidelink_workflow` with the selected role before an unfamiliar flow.
+
+## 快速领取未派发任务（主 Codex 直接执行）
+
+当目标是“不派发、由主 Codex 完成”时，用最低成本的一条调用拿到下一条可执行任务：
+
+1. Call `get_next_aidelink_task` with `claim=true`（默认）— 原子领取最旧的未派发任务
+   （status=`draft/queued/pending` 且未分配 IDE），标记 `running` 并记录
+   `executor_ide`（默认 `codex`），一次返回完整 `text`、`owned_paths`、优先级。
+   纯本地读取，不调用任何模型，不消耗额度。
+2. 执行后调用 `update_aidelink_task`：
+   - `status=completed` + `summary` + 可选 `result_ref` → 任务进入 `done`；
+   - `status=failed` + `summary`（失败原因）→ 任务标记失败；
+   - `status=pending` → 退回未派发草稿池（清除 IDE 分配）。
+3. 只想预览不领取：`get_next_aidelink_task` 传 `claim=false`，不改任何状态。
 
 ## Manager workflow
 

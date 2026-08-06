@@ -170,10 +170,12 @@ class McpServerTests(unittest.TestCase):
 
         payload = json.loads(result["content"][0]["text"])
         self.assertEqual("trae", payload["recommended_ide"])
-        self.assertEqual(["trae"], [item["key"] for item in payload["ide_candidates"]])
+        # 代码意图：运行中的 IDE 都可作为候选（含忙碌的 codex），
+        # 推荐位仍只给“打开且空闲”的 IDE。
+        self.assertEqual(["trae", "codex"], [item["key"] for item in payload["ide_candidates"]])
         self.assertEqual("complete_here", payload["choices"][0]["id"])
         self.assertTrue(payload["task_package"]["contract"]["result_ref_required"])
-        self.assertIn("new_codex_session", {choice["id"] for choice in payload["choices"]})
+        self.assertIn("new_session", {choice["id"] for choice in payload["choices"]})
 
     def test_delegate_requires_explicit_user_confirmation_without_creating_task(self):
         runtime = Mock()
@@ -588,6 +590,177 @@ class GetDelegatedTaskFieldsTests(unittest.TestCase):
         self.assertEqual(payload["task_type"], metadata["task_type"])
         # contract 相关字段仍在 metadata（result_ref_required 等）
         self.assertTrue(metadata["result_ref_required"])
+
+    def test_tools_include_next_task(self):
+        names = {tool["name"] for tool in mcp_server.get_tool_definitions()}
+        self.assertIn("get_next_aidelink_task", names)
+        schema = next(tool for tool in mcp_server.get_tool_definitions()
+                      if tool["name"] == "get_next_aidelink_task")
+        self.assertEqual(True, schema["inputSchema"]["properties"]["claim"]["default"])
+
+    def test_next_task_selects_oldest_undispatched_and_claims(self):
+        class Runtime:
+            def __init__(self):
+                self.claimed = None
+
+            def read_tasks(self):
+                return [
+                    {"task_id": "done-1", "title": "已完成", "status": "done",
+                     "target_ide": "codex", "created_at": "2026-01-01"},
+                    {"task_id": "draft-old", "title": "旧草稿", "text": "旧草稿完整正文",
+                     "status": "draft", "target_ide": None, "priority": "high",
+                     "created_at": "2026-01-02", "metadata": {}},
+                    {"task_id": "draft-new", "title": "新草稿", "text": "新草稿正文",
+                     "status": "queued", "target_ide": None, "priority": "low",
+                     "created_at": "2026-01-03", "metadata": {}},
+                ]
+
+            def mark_task_running(self, task_id, ide):
+                self.claimed = (task_id, ide)
+                return {"task_id": task_id, "title": "旧草稿", "text": "旧草稿完整正文",
+                        "status": "running", "target_ide": ide, "priority": "high",
+                        "created_at": "2026-01-02", "metadata": {}}
+
+        runtime = Runtime()
+        with patch("mcp_server.get_runtime", return_value=runtime):
+            result = mcp_server.handle_get_next_task({})
+
+        self.assertFalse(result.get("isError", False))
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual("draft-old", payload["task_id"])
+        self.assertEqual("旧草稿完整正文", payload["text"])
+        self.assertTrue(payload["claimed"])
+        self.assertEqual(("draft-old", "codex"), runtime.claimed)
+
+    def test_next_task_peek_does_not_claim(self):
+        class Runtime:
+            def read_tasks(self):
+                return [{"task_id": "draft-1", "title": "预览", "text": "正文",
+                         "status": "draft", "target_ide": None, "created_at": "2026-01-01"}]
+
+            def mark_task_running(self, task_id, ide):
+                raise AssertionError("claim=false 不应调用 mark_task_running")
+
+        with patch("mcp_server.get_runtime", return_value=Runtime()):
+            result = mcp_server.handle_get_next_task({"claim": False})
+
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual("draft-1", payload["task_id"])
+        self.assertFalse(payload["claimed"])
+
+    def test_next_task_empty_pool_is_not_error(self):
+        class Runtime:
+            def read_tasks(self):
+                return [
+                    {"task_id": "done-1", "status": "done", "target_ide": "codex"},
+                    {"task_id": "run-1", "status": "running", "target_ide": "codex"},
+                ]
+
+        with patch("mcp_server.get_runtime", return_value=Runtime()):
+            result = mcp_server.handle_get_next_task({})
+
+        self.assertFalse(result.get("isError", False))
+        self.assertIn("没有可执行的未派发任务", result["content"][0]["text"])
+
+    def test_next_task_filters_by_task_type(self):
+        class Runtime:
+            def read_tasks(self):
+                return [
+                    {"task_id": "bug-1", "title": "bug", "text": "修 bug", "status": "draft",
+                     "target_ide": None, "created_at": "2026-01-01",
+                     "metadata": {"task_type": "code"}},
+                    {"task_id": "test-1", "title": "test", "text": "跑测试", "status": "draft",
+                     "target_ide": None, "created_at": "2026-01-02",
+                     "metadata": {"task_type": "test"}},
+                ]
+
+            def mark_task_running(self, task_id, ide):
+                return {"task_id": task_id, "status": "running", "target_ide": ide}
+
+        with patch("mcp_server.get_runtime", return_value=Runtime()):
+            result = mcp_server.handle_get_next_task({"task_type": "test"})
+
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual("test-1", payload["task_id"])
+
+    def test_update_task_running_uses_runtime_store(self):
+        runtime = Mock()
+        runtime.get_task.return_value = {"task_id": "web-1", "status": "draft"}
+        runtime.mark_task_running.return_value = {"task_id": "web-1", "status": "running",
+                                                  "target_ide": "codex"}
+        with patch("mcp_server.get_runtime", return_value=runtime):
+            result = mcp_server.handle_update_task({"task_id": "web-1", "status": "running"})
+
+        self.assertFalse(result.get("isError", False))
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual("running", payload["status"])
+        runtime.mark_task_running.assert_called_once_with("web-1", "codex")
+
+    def test_update_task_completed_persists_summary(self):
+        runtime = Mock()
+        runtime.get_task.return_value = {"task_id": "web-1", "status": "running"}
+        runtime.mark_task_done.return_value = {"task_id": "web-1", "status": "pending_test"}
+        runtime.confirm_task_done.return_value = {"task_id": "web-1", "status": "done"}
+        runtime.update_task.return_value = {"task_id": "web-1", "status": "done",
+                                            "summary": "完成摘要"}
+        with patch("mcp_server.get_runtime", return_value=runtime):
+            result = mcp_server.handle_update_task({
+                "task_id": "web-1", "status": "completed",
+                "summary": "完成摘要", "result_ref": "test:unittest",
+            })
+
+        self.assertFalse(result.get("isError", False))
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual("done", payload["status"])
+        runtime.confirm_task_done.assert_called_once_with("web-1", is_manual=True)
+        runtime.update_task.assert_called_once_with(
+            "web-1", summary="完成摘要", result_ref="test:unittest", _skip_status_check=True
+        )
+
+    def test_update_task_unknown_id_errors(self):
+        runtime = Mock()
+        runtime.get_task.return_value = None
+        with patch("mcp_server.get_runtime", return_value=runtime), \
+             patch("mcp_server.read_tasks", return_value=[]), \
+             patch("mcp_server.write_tasks", return_value=True):
+            result = mcp_server.handle_update_task({"task_id": "missing-1", "status": "running"})
+
+        self.assertTrue(result["isError"])
+        self.assertIn("未找到", result["content"][0]["text"])
+
+    def test_real_runtime_next_task_claim_and_complete_loop(self):
+        """真实 TaskRuntime 闭环：创建 web 草稿 -> MCP 领取 running -> MCP 完成 done。"""
+        with tempfile.TemporaryDirectory() as temp_dir, patch.object(
+            TaskRuntime, "_ensure_timeout_scanner"
+        ), patch.object(TaskRuntime, "_try_dispatch_next_queued", return_value=None):
+            runtime = TaskRuntime(temp_dir)
+            created = runtime.create_task(
+                "获取未派发任务执行的端到端验证正文",
+                title="web 草稿",
+                source="web",
+                target_ide=None,
+                metadata={"surface": "web", "task_type": "code"},
+            )
+            task_id = created["task_id"]
+            with patch("mcp_server.get_runtime", return_value=runtime):
+                claimed = mcp_server.handle_get_next_task({})
+                running_task = runtime.get_task(task_id)
+                completed = mcp_server.handle_update_task({
+                    "task_id": task_id, "status": "completed", "summary": "主 Codex 执行完成",
+                })
+
+            claim_payload = json.loads(claimed["content"][0]["text"])
+            self.assertEqual(task_id, claim_payload["task_id"])
+            self.assertTrue(claim_payload["claimed"])
+            self.assertIn("获取未派发任务执行的端到端验证正文", claim_payload["text"])
+            self.assertEqual("running", running_task["status"])
+            self.assertEqual("codex", running_task["target_ide"])
+
+            done_payload = json.loads(completed["content"][0]["text"])
+            self.assertEqual("done", done_payload["status"])
+            final_task = runtime.get_task(task_id)
+            self.assertEqual("done", final_task["status"])
+            self.assertEqual("主 Codex 执行完成", final_task["summary"])
 
 
 if __name__ == "__main__":

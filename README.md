@@ -18,6 +18,7 @@
 - 通过 PC 服务管理桌面 IDE、任务队列和 AI 派发流程。
 - Android App 作为移动控制入口。
 - 支持 AideLink MCP 辅助设备发现、安装、启动、日志获取和验证。
+- 浏览器插件：网页组件定位提示词，在 ChatGPT 网页捕获任务包创建草稿，任务完成后自动回填结果。
 
 ## 快速开始
 
@@ -32,7 +33,7 @@ cd server
 python start_services.py
 ```
 
-完整安装、校验、升级和卸载说明见 [`docs/user/installation.md`](docs/user/installation.md)。
+完整安装、校验、升级和卸载说明见 [`installer/README.md`](installer/README.md)。
 
 ### Android 端
 
@@ -52,7 +53,8 @@ cd AideLink-app
 | `TECH_DEBT.md` | 技术债、安全风险、清理项 |
 | `.github/copilot-instructions.md` | Copilot / 手机桥接补充规则 |
 | `docs/README.md` | 文档索引 |
-| `docs/user/release-acceptance-checklist.md` | Windows 用户机发布验收清单 |
+| `installer/README.md` | Windows 安装包、staging 与运行时说明 |
+| `scripts/README.md` | 测试、提交前检查、快捷安装脚本 |
 
 ## 当前状态
 

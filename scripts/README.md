@@ -8,7 +8,7 @@
 .\scripts\test.ps1 -Tier full
 ```
 
-分层范围和 Agent 执行约定见 [`docs/developer/testing.md`](../docs/developer/testing.md)。
+分层范围、当前基线（`test.ps1` 与 `tests/server/`）和 Agent 执行约定见 `PROGRESS.md` §2 / §5。
 
 ## 提交前检查
 

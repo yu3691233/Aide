@@ -23,9 +23,9 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | AI 协作层 | ✅ 可用，继续优化 | 支持任务派发、IDE 注入、模型调用、反馈通知等流程 |
 | 文档治理 | ✅ 基本完成 | `TECH_DEBT.md` 与 `PROGRESS.md` 已按职责分离；2026-07-24 完成 P0/P1/P2/P3 复核与状态更新 |
 
-### 当前版本：1.0.10（浮窗稳定性 / 跨屏体验）
+### 当前版本：1.0.12（Server / 2026-08-03 bump）
 
-- **版本号**：`version.json` = 1.0.10；Android `versionCode` = 81，`versionName` = "1.0.10"
+- **版本号**：`version.json` = 1.0.12；Android 端保持 1.0.10（`versionCode` = 81，`versionName` = "1.0.10"）
 - **Windows 安装方式**：Release 安装包优先；内置 Python 运行时、依赖锁定、安装/卸载自检和单一托盘互斥已纳入发布流程。
 - **基线 tag**：`v0.8.0-productization-baseline`
 - **用途**：产品化工作（见 `docs/productization/productization-plan.md`）的回滚锚点。任何阶段把功能改坏时，`git checkout v0.8.0-productization-baseline` 可精确回到此基线。
@@ -72,6 +72,8 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | OpenCode 结构化任务派发 | `opencode_client.py`、`dispatch_utils.py` | ✅ 按当前项目复用或创建会话，通过 `prompt_async` 派发并记录会话 ID |
 | MCP 主 IDE 经理模式准备 | `mcp_server.py` | ✅ 生成紧凑任务包与 IDE 候选；优先推荐已打开空闲员工 IDE；保留主 Codex 完成和 Codex 新会话接力；仅在用户明确确认后派发，并阻止代码文件范围冲突 |
 | MCP 经理/员工反馈闭环 | `mcp_server.py`、`skills/aidelink-manager-worker/` | ✅ 辅助 IDE 获取限定任务包，成功必须携带 result_ref、失败单独回传；主 IDE 独立验证后才可标记 done；Codex / Trae 安装 MCP 时同步安装协作技能 |
+| MCP 快速领取未派发任务 | `mcp_server.py` | ✅ `get_next_aidelink_task` 按创建时间原子领取最旧未派发任务（draft/queued/pending），claim=true 标记 running 并记录执行 IDE，纯本地零额度；`update_aidelink_task` 读写 TaskRuntime，支持 summary/result_ref/退回草稿，旧版存储仅兼容回退 |
+| cloudflared Tunnel 控制 | `server/routes/cloudflared_routes.py` | ✅ Tunnel 进程状态与公开健康探测（`/api/cloudflared/status`）；Windows 透明代理下 TLS 探测 curl 优先、urllib 回退 |
 | IDE 可见运行态识别 | `dispatch_utils.py` | ✅ 仅将拥有可见窗口的目标 IDE 可执行文件视为已打开，排除 minimax-mcp 等同名辅助进程 |
 | ChatGPT → Codex 紧凑接力探针 | `plugins/aidelink-handoff/`、`.agents/plugins/marketplace.json` | ✅ 八字段接力包、UTF-8 深链、解码完整性、长度矩阵和复制兜底；只预填不自动发送，普通 Chat 插件可见性仍按客户端实测 |
 | MCP 委派任务证据死锁恢复 | `task_monitor.py`、`mcp_server.py` | ✅ `result_ref_required` 的只读/空文件范围任务不再被旧提交自动完成；合法代码提交自动携带 `commit:` 证据；历史 `pending_test + result_ref=null` 可安全补报或失败释放，已有证据禁止覆盖 |
@@ -115,6 +117,9 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | Web / Android 通用组件名称词典 | `dashboard.html`, `core.js`, `ui-dictionary.js` | ✅ 229 项，支持中英文名称和用途搜索 |
 | FRP 配置模块化 | `config.js`, `frp.js`, `dashboard.html` | ✅ 正常 |
 | 浏览器组件提示词侧栏 | `tools/component-locator/locator-extension/` | ✅ Ctrl+点击提取组件语义，直接生成、选择并复制提示词 |
+| 浏览器插件任务包监听与回填 | `tools/component-locator/locator-extension/` | ✅ 识别 `<T>` 简化任务包（兼容旧 JSON 格式、优先新格式）创建草稿；任务完成/失败后自动回填 ChatGPT 输入框（60s 轮询，每任务只回填一次） |
+| 浏览器 `<AIDE>` 指令协议 | `tools/component-locator/locator-extension/`、`server/routes/browser_command_routes.py` | ✅ 三层保护（启动历史基线 + 唯一 command_id + 服务端原子幂等）；整条消息严格匹配；支持 status / dispatch_next / complete_current / auto_dispatch，一次性动作对象不唯一时拒绝执行 |
+| 插件自动化执行设置 | `locator-extension/sidepanel.*`、`content.js`、`background.js`、`server/routes/task_routes_workflow.py` | ✅ 侧栏三开关（自动派发 / 成功回执 / 失败回执，默认关闭）；创建即派发走 `POST /api/tasks/<id>/dispatch`；回执按状态一致性自动发送，失败记录 `aidelinkAutoExecLog` 并回退手动 |
 | IDE 输入框可选校准 | `static/js/config.js`、`screenshot_engine.py`、`inject_to_ide.py` | ✅ 可按 IDE/显示器选择启用，按归一化区域在派发前点击聚焦 |
 | IDE 校准流程与手机截图对齐 | `static/js/config.js`、`ide_routes.py`、Android `ChatScreen.kt` | ✅ 恢复启动/最大化/确认后截图；持久显示截图框和输入框框；手机端使用同一裁剪区域 |
 
@@ -126,7 +131,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | ID | 任务 | 负责 | 状态 |
 |---|---|---|---|
-| P-TEST-001 | 修复 2026-07-24 跑测时发现的 6 个失败 / 错误（`test_mcp_install_project_apk`、`test_ide_running_status`、`test_mcp_server`），并继续按 `docs/developer/testing.md` 扩充 IDE Key 迁移与 API 契约测试 | 便宜 Agent / 待分配 | 🔄 进行中（基线 410 项，6 项待修） |
+| P-TEST-001 | 修复 2026-07-24 跑测时发现的 6 个失败 / 错误（`test_mcp_install_project_apk`、`test_ide_running_status`、`test_mcp_server`），并继续按 `scripts/test.ps1` + `tests/server/` 扩充 IDE Key 迁移与 API 契约测试 | 便宜 Agent / 待分配 | 🔄 进行中（基线 410 项，6 项待修） |
 
 ### 中优先级
 
@@ -135,7 +140,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | P-ANDROID-001 | 继续拆分巨型 `ChatScreen` (63KB) / `ChatViewModel` (119KB) / `UiLocatorService` (87KB) / `HomeScreen` (72KB) | Trae / 待分配 | ⏳ 待开始 |
 | P-SERVER-001 | 清理本地未跟踪的运行产物残留（`server/_fw_run.py`、`_debug.py`、`_debug_truncated.py`、`state/_fw_*.log`、`state/_debug_monitor.log`、`state/_tmp_devices.json`）与 Git 跟踪中的 `minimax_test.py` / `minimax_test_m3.py` | 待分配 | 🔄 部分完成（`.gitignore` 覆盖到位） |
 | P-SERVER-003 | 分批为 bare `except Exception:` 增加日志或更具体异常处理 | 待分配 | 🔄 部分完成（当前 347 处 bare / 253 处带 `as e`，分布在 100+ 文件） |
-| P-SERVER-004 | 删除或重写 `server/rules_template.md`（含旧版桥接协议与私有路径 `C:/Users/mi/bridge/`），清理 `server/EVOLUTION_GUIDE.md` 中的 v0.1 早期协议；同步精简 `CLAUDE.md` 与 `.github/copilot-instructions.md` 中重复的多 IDE 协同规则 | 待分配 | ⏳ 待开始 |
+| P-SERVER-004 | 清理旧版 IDE 规则、桥接绝对路径与强制 Git/委派流程；统一以 `AGENTS.md` 为唯一项目级 AI 说明 | 已完成（含 `server/EVOLUTION_GUIDE.md` 等 6 份历史协议一并删除） | ✅ 已完成（2026-08-04） |
 
 ### 低优先级
 
@@ -226,6 +231,13 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | 日期 | 更新 | 执行方 |
 |---|---|---|
+| 2026-08-04 | 浏览器插件新增自动化执行设置：侧栏「自动化执行」三开关（自动派发 / 成功回执 / 失败回执，默认关闭）；任务创建成功即自动派发（新增 `POST /api/tasks/<id>/dispatch`），回执按状态一致性与子开关自动发送到当前 ChatGPT 会话；自动执行失败记录 `aidelinkAutoExecLog` 并回退手动；parser 测试扩至 60 项，server 新增 5 项派发接口测试 | Codex |
+| 2026-08-04 | 优化 `<AIDE>` 指令解析时机：改为文本快照对比 + 稳定静默（800ms）后才解析，流式增量不再误判 `not_whole_message`；settle 读取最新文本替代旧快照重试，安全策略（基线/整条匹配/本地记录/服务端幂等）保持不变 | Codex |
+| 2026-08-04 | 浏览器插件新增 `<AIDE>` 操作执行指令协议：三层保护（启动历史基线过滤、唯一 command_id + 本地执行记录、服务端 `/api/browser-command` 原子幂等）；整条消息严格匹配防误识别代码块/示例；支持 status / dispatch_next / complete_current / auto_dispatch 指令；server 新增 12 项指令端点测试，parser 测试扩至 54 项 | Codex |
+| 2026-08-04 | MCP 新增快速领取未派发任务（`get_next_aidelink_task` 原子领取 + `update_aidelink_task` 读写 TaskRuntime）；cloudflared 公开健康探测在 Windows 透明代理下改 curl 优先，并修复 `-o NUL` 在 MSYS 环境落盘问题；文档同步：版本号恢复 1.0.12，PROGRESS 补齐 cloudflared / MCP 领取条目 | Codex |
+| 2026-08-03 | cloudflared Tunnel 控制与公开健康探测上线（`/api/cloudflared/status`、`verify_cloudflared_route.py`） | Codex |
+| 2026-08-04 | 浏览器扩展统一品牌：名称 AideLink、官方图标、版本 2.2.1；扩展目录新增 README | Codex |
+| 2026-08-04 | ChatGPT 任务包监听升级：新增 `<T>` 简化格式（兼容旧 JSON、优先新格式、正文精简）；任务完成/失败自动回填 ChatGPT 输入框（60s 轮询、每任务一次）；解析与回填测试扩至 44 项 | Codex |
 | 2026-08-02 | Windows 浮窗新增可持久化 APK 待安装队列：无设备时也可拖入并解析，设备授权后由用户选择目标安装；同包名覆盖更新二次确认，文件缺失可重新选择，完成后可打开应用或关闭任务 | Codex |
 | 2026-08-02 | 修复浮窗把已授权 USB/mDNS ADB 设备误报离线：`/api/devices` 在 IP 匹配外补充保存 serial 与唯一 model 身份匹配；无 App 心跳但 ADB 可用时显示“ADB 在线”，无真实握手仍保持离线 | Codex |
 | 2026-08-02 | 修复浮窗 Android 状态不自动刷新和“正在读取设备”无限卡住：统一 `/api/devices` 与 bootstrap 设备快照，App 心跳变化会触发模型重绘；兼容回退请求在失败/超时时清除 loading、显示错误并允许点击重试 | Codex |

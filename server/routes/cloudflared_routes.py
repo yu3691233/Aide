@@ -227,9 +227,35 @@ def _check_public_health(timeout=5):
         req.add_header("Content-Type", "application/json")
         req.add_header("User-Agent", "curl/8.4.0")
         req.data = b"{}"
-        with _urlrequest.urlopen(req, timeout=timeout) as resp:
-            result["status_code"] = resp.getcode()
-            result["ok"] = resp.getcode() in _OK_STATUS
+        # Windows 本机经过透明代理时，Python urllib 偶发
+        # SSL: UNEXPECTED_EOF_WHILE_READING；curl 使用系统 TLS 栈更稳定。
+        # 先用 curl 探测，失败后再回退 urllib，避免一次 TLS 抖动误报 Tunnel 故障。
+        if os.name == "nt":
+            # 响应体输出到 stdout（-o -），状态码单独放最后一行，不落盘：
+            # 避免 MSYS/git-bash 的 curl 把 -o NUL 当真文件名写入工作区。
+            cmd = [
+                "curl.exe", "-sS", "--http1.1", "--max-time", str(timeout),
+                "-o", "-", "-w", "\n%{http_code}",
+                "-X", "POST", "-H", "Content-Type: application/json",
+                "-H", "User-Agent: curl/8.4.0", "--data", "{}", url,
+            ]
+            cp = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout + 2,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            stdout_lines = (cp.stdout or "").splitlines()
+            code_text = stdout_lines[-1].strip() if stdout_lines else ""
+            if code_text.isdigit():
+                result["status_code"] = int(code_text)
+                result["ok"] = result["status_code"] in _OK_STATUS
+            else:
+                with _urlrequest.urlopen(req, timeout=timeout) as resp:
+                    result["status_code"] = resp.getcode()
+                    result["ok"] = resp.getcode() in _OK_STATUS
+        else:
+            with _urlrequest.urlopen(req, timeout=timeout) as resp:
+                result["status_code"] = resp.getcode()
+                result["ok"] = resp.getcode() in _OK_STATUS
     except _urlrequest.HTTPError as e:
         result["status_code"] = e.code
         result["ok"] = e.code in _OK_STATUS

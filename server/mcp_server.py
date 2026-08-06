@@ -459,27 +459,164 @@ def handle_get_tasks(arguments):
     return {"content": [{"type": "text", "text": "\n".join(lines)}]}
 
 def handle_update_task(arguments):
-    task_id = arguments.get("task_id")
-    status = arguments.get("status")
+    """更新 TaskRuntime 任务状态；旧版 state/tasks.json（id 字段）存储仅作兼容回退。"""
+    task_id = str(arguments.get("task_id") or "").strip()
+    status = str(arguments.get("status") or "").strip().lower()
     if not task_id or not status:
         return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 task_id 或 status"}]}
-    
+    if status not in ("pending", "running", "completed", "failed"):
+        return {"isError": True, "content": [{"type": "text", "text": f"不支持的任务状态: {status}"}]}
+
+    summary = str(arguments.get("summary") or "").strip()
+    result_ref = str(arguments.get("result_ref") or "").strip() or None
+    executor_ide = str(arguments.get("executor_ide") or "codex").strip().lower()
+
+    runtime = get_runtime()
+    current = runtime.get_task(task_id)
+    if not current:
+        return _update_legacy_task(task_id, status)
+
+    updated = None
+    if status == "running":
+        try:
+            updated = runtime.mark_task_running(task_id, executor_ide)
+        except Exception as exc:
+            return {"isError": True, "content": [{"type": "text", "text": f"任务 {task_id} 领取失败: {exc}"}]}
+    elif status == "completed":
+        # 与 HTTP manual 完成路径一致：mark_task_done -> confirm_task_done，
+        # 再补写 summary/result_ref（draft 快速完成时 mark_task_done 可能被状态检查跳过）。
+        try:
+            runtime.mark_task_done(task_id, summary=summary or "已完成", result_ref=result_ref, is_manual=True)
+        except Exception:
+            pass
+        try:
+            updated = runtime.confirm_task_done(task_id, is_manual=True)
+        except Exception as exc:
+            return {"isError": True, "content": [{"type": "text", "text": f"任务 {task_id} 完成失败: {exc}"}]}
+        if summary or result_ref:
+            try:
+                runtime.update_task(task_id, summary=summary, result_ref=result_ref, _skip_status_check=True)
+            except Exception:
+                pass
+    elif status == "failed":
+        try:
+            updated = runtime.mark_task_failed(task_id, error=summary or "执行失败", is_manual=True)
+        except Exception as exc:
+            return {"isError": True, "content": [{"type": "text", "text": f"任务 {task_id} 标记失败出错: {exc}"}]}
+    elif status == "pending":
+        # 退回未派发：清除 IDE 分配与派发时间，回到草稿池。
+        try:
+            updated = runtime.update_task(
+                task_id,
+                status="draft",
+                target_ide=None,
+                dispatched_at=None,
+                started_at=None,
+                _skip_status_check=True,
+            )
+        except Exception as exc:
+            return {"isError": True, "content": [{"type": "text", "text": f"任务 {task_id} 退回草稿失败: {exc}"}]}
+
+    if not updated:
+        return {"isError": True, "content": [{"type": "text", "text": f"任务 {task_id} 状态更新失败"}]}
+    return {"content": [{"type": "text", "text": json.dumps({
+        "task_id": task_id,
+        "status": updated.get("status", status),
+        "target_ide": updated.get("target_ide"),
+    }, ensure_ascii=False, separators=(",", ":"))}]}
+
+
+def _update_legacy_task(task_id, status):
+    """旧版 state/tasks.json（id 字段）兼容更新，不影响 TaskRuntime 任务。"""
     tasks = read_tasks()
     found = False
     for t in tasks:
-        if t.get("id") == task_id:
+        if t.get("id") == task_id or t.get("task_id") == task_id:
             t["status"] = status
             t["updated_at"] = int(sys.float_info.max) # or current time, let's keep it simple
             found = True
             break
-            
+
     if not found:
         return {"isError": True, "content": [{"type": "text", "text": f"未找到 ID 为 {task_id} 的任务。"}]}
-    
+
     if write_tasks(tasks):
         return {"content": [{"type": "text", "text": f"成功将任务 `{task_id}` 的状态更新为 `{status}`。"}]}
     else:
         return {"isError": True, "content": [{"type": "text", "text": "保存任务状态失败。"}]}
+
+
+def handle_get_next_task(arguments):
+    """返回下一条可执行的未派发任务（draft/queued/pending 且未分配 IDE）。
+
+    纯本地读取 TaskRuntime，不调用任何模型，零额度消耗：
+    - 按创建时间取最旧的一条，一次调用即可拿到完整正文直接执行；
+    - claim=true（默认）时原子标记 running 并记录执行 IDE，避免重复领取；
+    - claim=false 仅预览，不修改任何状态。
+    """
+    claim = bool(arguments.get("claim", True))
+    executor_ide = str(arguments.get("executor_ide") or "codex").strip().lower()
+    include_metadata = bool(arguments.get("include_metadata", False))
+    task_type_filter = str(arguments.get("task_type") or "").strip().lower()
+    status_filter = {str(s).strip().lower() for s in _string_list(arguments.get("statuses"))}
+    if not status_filter:
+        status_filter = {"draft", "queued", "pending"}
+
+    runtime = get_runtime()
+    tasks = runtime.read_tasks()
+    candidates = [
+        task for task in tasks
+        if str(task.get("status") or "").lower() in status_filter
+        and not str(task.get("target_ide") or "").strip()
+    ]
+    if task_type_filter:
+        candidates = [
+            task for task in candidates
+            if str((task.get("metadata") or {}).get("task_type") or "").strip().lower() == task_type_filter
+        ]
+    candidates.sort(key=lambda task: str(task.get("created_at") or task.get("updated_at") or ""))
+
+    if not candidates:
+        return {"content": [{"type": "text", "text": (
+            "当前没有可执行的未派发任务（status 属于 "
+            + ", ".join(sorted(status_filter))
+            + " 且未分配 IDE）。"
+        )}]}
+
+    task = candidates[0]
+    task_id = str(task.get("task_id") or "")
+    claimed = False
+    if claim:
+        try:
+            updated = runtime.mark_task_running(task_id, executor_ide)
+        except Exception as exc:
+            return {"isError": True, "content": [{"type": "text", "text": f"任务 {task_id} 领取失败: {exc}"}]}
+        if updated:
+            task = updated
+            claimed = True
+
+    metadata = task.get("metadata") or {}
+    payload = {
+        "task_id": task_id,
+        "title": task.get("title") or "",
+        "text": task.get("text") or task.get("message") or "",
+        "status": task.get("status"),
+        "target_ide": task.get("target_ide"),
+        "priority": task.get("priority", "medium"),
+        "owned_paths": task.get("owned_paths") or [],
+        "created_at": task.get("created_at") or task.get("updated_at"),
+        "claimed": claimed,
+    }
+    if include_metadata:
+        payload["metadata"] = {
+            "source": task.get("source") or "",
+            "surface": metadata.get("surface") or "",
+            "task_type": metadata.get("task_type") or "research",
+            "objective": metadata.get("objective") or "",
+            "validation": metadata.get("validation") or [],
+            "original_message": metadata.get("original_message") or "",
+        }
+    return {"content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":"))}]}
 
 
 def handle_ask_aide(arguments):
@@ -842,7 +979,12 @@ def get_tool_definitions():
         },
         {
             "name": "update_aidelink_task",
-            "description": "更新 AideLink 的任务开发进度和状态（可用于领取任务 running，或标记已完成 completed）",
+            "description": (
+                "更新 AideLink 任务状态（TaskRuntime 存储，兼容旧版存储）："
+                "running=领取任务并记录执行 IDE（executor_ide，默认 codex）；"
+                "completed=标记完成（可带 summary/result_ref 证据）；"
+                "failed=标记失败（error）；pending=退回未派发草稿。"
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -852,8 +994,36 @@ def get_tool_definitions():
                         "enum": ["pending", "running", "completed", "failed"],
                         "description": "要更新的任务状态",
                     },
+                    "executor_ide": {"type": "string", "default": "codex",
+                                     "description": "status=running 时记录的执行 IDE 标识"},
+                    "summary": {"type": "string", "description": "status=completed/failed 时的执行摘要或失败原因"},
+                    "result_ref": {"type": "string", "description": "可选证据引用，例如 commit:xxx / test:xxx"},
                 },
                 "required": ["task_id", "status"],
+            },
+        },
+        {
+            "name": "get_next_aidelink_task",
+            "description": (
+                "一条调用获取下一条未派发任务（status=draft/queued/pending 且未分配 IDE），"
+                "按创建时间取最旧，返回完整正文、owned_paths、优先级等执行所需内容。"
+                "纯本地读取，不调用任何模型，零额度消耗。claim=true（默认）时原子领取并标记"
+                "running（记录 executor_ide，默认 codex），避免重复领取；claim=false 仅预览不改状态。"
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "claim": {"type": "boolean", "default": True,
+                              "description": "是否领取（标记 running）后返回；false 仅预览"},
+                    "executor_ide": {"type": "string", "default": "codex",
+                                     "description": "领取时记录的执行 IDE 标识"},
+                    "task_type": {"type": "string",
+                                  "description": "可选：只取 metadata.task_type 匹配的任务"},
+                    "statuses": {"type": "array", "items": {"type": "string"},
+                                 "description": "可选：候选状态集合，默认 draft/queued/pending"},
+                    "include_metadata": {"type": "boolean", "default": False,
+                                         "description": "附带紧凑结构化元数据（source/surface/task_type/validation）"},
+                },
             },
         },
         {
@@ -1011,6 +1181,8 @@ def process_message(line):
         result = {}
         if tool_name == "get_aidelink_tasks":
             result = handle_get_tasks(arguments)
+        elif tool_name == "get_next_aidelink_task":
+            result = handle_get_next_task(arguments)
         elif tool_name == "update_aidelink_task":
             result = handle_update_task(arguments)
         elif tool_name == "ask_aide":
