@@ -2589,6 +2589,54 @@ class AideLinkChatViewModel @Inject constructor(
 
 
 
+    fun togglePinClipboard(idOrText: String) {
+
+        viewModelScope.launch(Dispatchers.IO) {
+
+            runCatching { bridgeApi.togglePinClipboard(idOrText) }
+
+                .onSuccess {
+
+                    loadClipboard()
+
+                }
+
+                .onFailure { e ->
+
+                    _state.value = _state.value.copy(errorMessage = e.message)
+
+                }
+
+        }
+
+    }
+
+
+
+    fun cleanClipboardHistory(maxDays: Int = 0) {
+
+        viewModelScope.launch(Dispatchers.IO) {
+
+            runCatching { bridgeApi.cleanClipboardHistory("rule_clean", maxDays) }
+
+                .onSuccess {
+
+                    loadClipboard()
+
+                }
+
+                .onFailure { e ->
+
+                    _state.value = _state.value.copy(errorMessage = e.message)
+
+                }
+
+        }
+
+    }
+
+
+
     fun clearClipboard() {
 
         viewModelScope.launch(Dispatchers.IO) {

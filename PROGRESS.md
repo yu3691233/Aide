@@ -80,6 +80,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | MiniMax Code 定位为 Skill-only 员工 | `routes/ide_routes.py`、`static/js/config.js` | ✅ 移除虚假 MCP 安装支持：`/api/ide/install-mcp` 不再为 `minimax` 写入任何 mcp.json，返回 `success:false` 与明确非永久性提示；IDE 管理卡片对 MiniMax 改为不可点击的 🧩 Skill 模式 标签。MiniMax Code 不参与 AideLink MCP 自动任务闭环，任务和结果由用户人工转发；未来官方开放第三方 MCP 后再重新验证接入 |
 | Windows 浮窗统一 DPI 布局 | `floating_window_geometry.py`、`floating_window_app.py` | ✅ 使用 Per-Monitor V2 与连续 DIP 模型；窗口按工作区和 DPI 自适应，控件只按真实 DPI 缩放，跨屏自动重建常驻 UI，不再维护 1080p/2K/4K 特例 |
 
+| 剪切板历史双向打通（去重顶置 + 100 条上限 + Pin + 规则清理） | `shared_runtime.py`, `routes/phone_routes.py`, `script_0.js`, `BridgeMessageApi.kt`, `MessageModels.kt`, `ChatViewModel.kt` | ✅ 原有重复项合并为一条并置顶；100 条非置顶上限；Pin 项不受限制；新增 Web 端按规则清理/分类筛选/Pin 切换；自动分类 code/prompt/link/text；Android 端 ChatViewModel 新增 togglePinClipboard 与 cleanClipboardHistory |
 ### 2.2 Android 客户端
 
 | 功能 | 主要文件 | 状态 |

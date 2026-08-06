@@ -78,8 +78,31 @@ class BridgeMessageApi(private val client: HttpClient, private val baseUrl: Stri
         false
     }
 
+    suspend fun togglePinClipboard(idOrText: String): Boolean = try {
+        val resp = client.post("$baseUrl/clipboard/pin") {
+            setBody(mapOf("id" to idOrText))
+            contentType(io.ktor.http.ContentType.Application.Json)
+        }
+        resp.status.isSuccess()
+    } catch (e: Exception) {
+        false
+    }
+
+    suspend fun cleanClipboardHistory(action: String = "rule_clean", maxDays: Int = 0): Boolean = try {
+        val resp = client.post("$baseUrl/clipboard/clean") {
+            setBody(mapOf("action" to action, "max_days" to maxDays))
+            contentType(io.ktor.http.ContentType.Application.Json)
+        }
+        resp.status.isSuccess()
+    } catch (e: Exception) {
+        false
+    }
+
     suspend fun clearClipboard(): Boolean = try {
-        val resp = client.post("$baseUrl/clipboard/clear")
+        val resp = client.post("$baseUrl/clipboard/clear") {
+            setBody(mapOf("force" to true))
+            contentType(io.ktor.http.ContentType.Application.Json)
+        }
         resp.status.isSuccess()
     } catch (e: Exception) {
         false

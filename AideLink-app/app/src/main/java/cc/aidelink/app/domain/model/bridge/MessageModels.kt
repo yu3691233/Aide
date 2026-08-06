@@ -35,6 +35,10 @@ data class ClipboardItem(
     val text: String = "",
     val time: String = "",
     val source: String = "",
+    val id: String = "",
+    val pinned: Boolean = false,
+    val category: String = "",
+    val timestamp: Double = 0.0,
 )
 
 @Serializable

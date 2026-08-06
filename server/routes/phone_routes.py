@@ -207,7 +207,7 @@ def _execute_xiaomengling_tool(name: str, args: dict, project_dir: str) -> str:
     return f"未知工具: {name}"
 
 
-from shared_runtime import read_history, write_history, read_clipboard, write_clipboard, init_files
+from shared_runtime import read_history, write_history, read_clipboard, write_clipboard, append_clipboard_item, toggle_pin_clipboard_item, clean_clipboard_history, init_files
 
 
 def _normalize_owned_paths(value):
@@ -630,31 +630,69 @@ def send_message_stream():
 
 @phone_bp.route('/clipboard')
 def get_clipboard():
-    return jsonify(read_clipboard())
+    items = read_clipboard()
+    limit = request.args.get('limit', type=int) or 100
+    category = request.args.get('category', type=str)
+    pinned_only = request.args.get('pinned', type=str) == 'true'
+    q = request.args.get('q', type=str)
+
+    filtered = items
+    if category:
+        filtered = [it for it in filtered if isinstance(it, dict) and it.get("category") == category]
+    if pinned_only:
+        filtered = [it for it in filtered if isinstance(it, dict) and it.get("pinned")]
+    if q:
+        q_lower = q.lower()
+        filtered = [it for it in filtered if isinstance(it, dict) and q_lower in (it.get("text") or "").lower()]
+
+    return jsonify(filtered[:limit])
 
 
 @phone_bp.route('/clipboard/append', methods=['POST'])
 def append_clipboard():
     data = request.json or {}
     text = data.get("text", "").strip()
+    source = data.get("source", "phone")
+    pinned = bool(data.get("pinned", False))
+    category = data.get("category")
+
     if text:
-        import pyperclip
-        pyperclip.copy(text)
-        history = read_clipboard()
-        history.append({
-            "text": text,
-            "time": datetime.now().strftime("%H:%M:%S"),
-            "source": "phone"
-        })
-        write_clipboard(history)
-        return jsonify({"status": "success"})
+        try:
+            import pyperclip
+            pyperclip.copy(text)
+        except Exception:
+            pass
+        updated = append_clipboard_item(text, source=source, pinned=pinned, category=category)
+        return jsonify({"status": "success", "count": len(updated)})
     return jsonify({"status": "error", "message": "Empty text"})
+
+
+@phone_bp.route('/clipboard/pin', methods=['POST'])
+def pin_clipboard():
+    data = request.json or {}
+    target = (data.get("id") or data.get("text") or "").strip()
+    if target:
+        updated = toggle_pin_clipboard_item(target)
+        return jsonify({"status": "success", "count": len(updated)})
+    return jsonify({"status": "error", "message": "Missing item id or text"})
+
+
+@phone_bp.route('/clipboard/clean', methods=['POST'])
+def clean_clipboard():
+    data = request.json or {}
+    action = data.get("action", "rule_clean")
+    max_days = data.get("max_days", 7)
+    updated = clean_clipboard_history(action=action, max_days=max_days)
+    return jsonify({"status": "success", "count": len(updated)})
 
 
 @phone_bp.route('/clipboard/clear', methods=['POST'])
 def clear_clipboard():
-    write_clipboard([])
-    return jsonify({"status": "success"})
+    data = request.json or {}
+    force = bool(data.get("force", False))
+    action = "clear_all" if force else "clear_unpinned"
+    updated = clean_clipboard_history(action=action)
+    return jsonify({"status": "success", "count": len(updated)})
 
 
 @phone_bp.route('/upload', methods=['POST'])
