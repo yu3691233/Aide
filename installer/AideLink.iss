@@ -13,6 +13,8 @@
 AppId={{7C0C8E47-9E7C-4B1D-9E9E-2B2DBA7E1A01}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
+LicenseFile=..\LICENSE
+InfoBeforeFile=..\docs\release\PRIVACY_DRAFT.md
 DefaultDirName={localappdata}\AideLink
 DefaultGroupName={#MyAppName}
 OutputDir=output
@@ -32,15 +34,18 @@ Source: "{#StagingDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 Source: "AideLink.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\AideLink"; Filename: "{app}\server\start_services.vbs"; WorkingDir: "{app}\server"; IconFilename: "{app}\AideLink.ico"
-Name: "{userdesktop}\AideLink"; Filename: "{app}\server\start_services.vbs"; WorkingDir: "{app}\server"; IconFilename: "{app}\AideLink.ico"; Tasks: desktopicon
-Name: "{userdesktop}\DevSpace"; Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\server\start_devspace.ps1"""; WorkingDir: "{app}\server"; IconFilename: "{app}\AideLink.ico"
+; Do not route user-visible launches through wscript/VBS.  Security products
+; commonly flag a hidden script that immediately starts background processes.
+Name: "{group}\AideLink"; Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\server\start_services.py"""; WorkingDir: "{app}\server"; IconFilename: "{app}\AideLink.ico"
+Name: "{userdesktop}\AideLink"; Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\server\start_services.py"""; WorkingDir: "{app}\server"; IconFilename: "{app}\AideLink.ico"; Tasks: desktopicon
 
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"
 
 [Run]
-Filename: "{sys}\wscript.exe"; Parameters: """{app}\server\start_services.vbs"""; WorkingDir: "{app}\server"; Description: "启动 AideLink"; Flags: nowait postinstall skipifsilent
+; Keep first launch user-initiated.  AideLink can later be enabled from the
+; tray menu as a visible logon task if the user wants it at every sign-in.
+Filename: "{app}\runtime\pythonw.exe"; Parameters: """{app}\server\start_services.py"""; WorkingDir: "{app}\server"; Description: "安装后启动 AideLink"; Flags: nowait postinstall skipifsilent unchecked
 
 [UninstallRun]
 Filename: "{app}\runtime\python.exe"; Parameters: """{app}\server\stop_manager.py"" --all --force"; WorkingDir: "{app}\server"; RunOnceId: "StopAideLink"; Flags: runhidden waituntilterminated

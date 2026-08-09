@@ -68,7 +68,7 @@
 
 ## 3. **已生成的样本**（不要重复出，可借鉴或规避）
 
-样本位置：`F:\AideLink\brand\`
+样本位置：仓库中的 `brand/` 目录。
 
 ### Logo 已出 6 候选（均不通过，仅作参考对比）
 - `logo\logo-A-A-with-lightbeam.png` — A 字 + 中央光柱 ❌
@@ -115,7 +115,7 @@
 | `assistant-portrait-primary.png` | 1024×1024 | 小助理主立绘 | PNG 透明底或浅渐变底 |
 | `assistant-icon-256.png` | 256×256 | 托盘小图、About 对话框 | PNG 透明底 |
 
-**输出位置**：`F:\AideLink\brand\logo\` 和 `F:\AideLink\brand\assistant\`
+**输出位置**：`brand/logo/` 和 `brand/assistant/`。
 
 ---
 

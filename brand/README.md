@@ -86,7 +86,7 @@ server/brand_assets/
 两个脚本都：
 - ✅ 加载 `brand_assets/` 里的定型资产（不再手绘笑脸）
 - ✅ 状态机按 chat_history 自动切换 12 个表情
-- ✅ 路径走 `BRIDGE_DIR` 环境变量（**不再硬编码 `C:\Users\mi\bridge`**）
+- ✅ 路径走 `BRIDGE_DIR` 环境变量（不再依赖开发者本机路径）
 - ✅ 托盘图标用定型 logo
 
 ---

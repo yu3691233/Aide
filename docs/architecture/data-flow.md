@@ -337,7 +337,7 @@ SettingsScreen
 BridgeApi
   │
   │ 3. HTTP POST /ide/start
-  │    {"ide": "cursor", "project_path": "F:\\AideLink"}
+  │    {"ide": "cursor", "project_path": "C:\\path\\to\\project"}
   ▼
 Flask 服务端
   │

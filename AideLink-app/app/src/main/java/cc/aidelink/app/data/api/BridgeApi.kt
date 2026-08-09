@@ -64,7 +64,7 @@ data class AdbReportInfo(
  */
 class BridgeApi(
     var baseUrl: String,
-    private val authToken: String? = null,
+    var authToken: String? = null,
 ) {
     var deviceIp: String? = null
     var deviceSerial: String? = null
@@ -106,7 +106,7 @@ class BridgeApi(
     private val ocWebApi by lazy { BridgeOcWebApi(client, baseUrl) }
     private val appApi by lazy { BridgeAppApi(client, baseUrl) }
 
-    fun updateBaseUrl(newUrl: String) {
+    fun updateBaseUrl(newUrl: String) {
         this.baseUrl = newUrl
     }
 
@@ -158,6 +158,11 @@ class BridgeApi(
     } catch (e: Exception) {
         SendResponse(ok = false, raw = e.message ?: "Network error")
     }
+
+    suspend fun pair(): String? = runCatching {
+        val payload = Json.parseToJsonElement(client.post("$baseUrl/api/pair").bodyAsText()).jsonObject
+        payload["token"]?.jsonPrimitive?.contentOrNull
+    }.getOrNull()
 
     /**
      * 流式发送消息，返回 SSE 事件流。

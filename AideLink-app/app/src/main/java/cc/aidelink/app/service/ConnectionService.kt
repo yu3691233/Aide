@@ -118,6 +118,16 @@ class ConnectionService : Service() {
             if (!serial.isNullOrBlank()) {
                 bridgeApi.deviceSerial = serial
                 Log.d(TAG, "Device serial: $serial")
+                val pairing = getSharedPreferences("aidelink_pairing", Context.MODE_PRIVATE)
+                bridgeApi.authToken = pairing.getString("token", null)
+                scope.launch {
+                    if (bridgeApi.authToken.isNullOrBlank()) {
+                        bridgeApi.pair()?.let { token ->
+                            bridgeApi.authToken = token
+                            pairing.edit().putString("token", token).apply()
+                        }
+                    }
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Device identity initialization failed: ${e.message}")

@@ -24,7 +24,6 @@ def post(path):
 
 for path in [
     "/api/cloudflared/status",
-    "/api/devspace/status",
 ]:
     code, body = get(path)
     print(f"\n=== GET {path} -> HTTP {code} ===")

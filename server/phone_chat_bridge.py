@@ -95,6 +95,7 @@ from shared_runtime import runtime
 import time as _time
 from connected_devices import track_ip, update_device_alias, get_connected
 import connected_devices as _cd
+from pairing_auth import pair_device, require_pairing
 
 @app.before_request
 def _track_device():
@@ -104,6 +105,12 @@ def _track_device():
     device_serial = request.headers.get("X-Device-Serial", "").strip()
     if device_ip:
         update_device_alias(device_ip, device_serial or None)
+    return require_pairing()
+
+
+@app.post("/api/pair")
+def pair_phone():
+    return pair_device()
 
 # /api/debug/connected 已迁移到 routes/misc_routes.py
 

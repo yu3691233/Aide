@@ -3,7 +3,7 @@ Cloudflare Tunnel (cloudflared) 控制路由。
 
 设计要点：
 - 仅在用户主动调 start/stop/status 时操作 SCM 服务
-- 不修改 SCM 服务的 StartType（保持 Automatic，与 DevSpace 行为一致）
+- 不修改 SCM 服务的 StartType（保持 Automatic）
 - status 同时返回 SCM 状态、进程扫描、tunnel 公网健康检查结果
 """
 
@@ -11,10 +11,7 @@ import os
 import subprocess
 import tempfile
 import time
-import socket
 import threading
-from urllib import request as _urlrequest
-from urllib.error import URLError
 
 import psutil
 from flask import Blueprint, jsonify
@@ -29,22 +26,6 @@ CLOUDFLARED_EXE = os.environ.get(
     r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
 )
 
-# DevSpace 公网地址（仅用于 status 健康检查）
-DEVSPACE_PUBLIC_URL = os.environ.get(
-    "AIDELINK_DEVSPACE_PUBLIC_URL", "https://devspace.cciv.eu.cc"
-)
-
-# 健康检查命中码：200/400/401/405 都算到达 DevSpace
-_OK_STATUS = {200, 400, 401, 405}
-
-_state_lock = threading.Lock()
-_last_health = {
-    "checked_at": None,
-    "url": None,
-    "status_code": None,
-    "ok": None,
-    "error": None,
-}
 
 
 def _sc_state():
@@ -208,64 +189,6 @@ def cloudflared_stop():
     })
 
 
-def _check_public_health(timeout=5):
-    url = DEVSPACE_PUBLIC_URL.rstrip("/") + "/mcp"
-    result = {
-        "checked_at": time.time(),
-        "url": url,
-        "status_code": None,
-        "ok": False,
-        "error": None,
-    }
-    try:
-        # POST /mcp 是 DevSpace MCP 的标准探测入口，会得到 401 (invalid_token)
-        # 或 400 (bad request)，都被视为到达。GET /mcp 则可能被 Cloudflare
-        # Bot Management 拦成 403，与 DevSpace 真实状态无关。
-        # Cloudflare Bot Management 把 Python-urllib 视为可疑 UA，会直接 1010。
-        # 使用一个常见 UA 让请求过 WAF，到达 DevSpace 后再判断状态码。
-        req = _urlrequest.Request(url, method="POST")
-        req.add_header("Content-Type", "application/json")
-        req.add_header("User-Agent", "curl/8.4.0")
-        req.data = b"{}"
-        # Windows 本机经过透明代理时，Python urllib 偶发
-        # SSL: UNEXPECTED_EOF_WHILE_READING；curl 使用系统 TLS 栈更稳定。
-        # 先用 curl 探测，失败后再回退 urllib，避免一次 TLS 抖动误报 Tunnel 故障。
-        if os.name == "nt":
-            # 响应体输出到 stdout（-o -），状态码单独放最后一行，不落盘：
-            # 避免 MSYS/git-bash 的 curl 把 -o NUL 当真文件名写入工作区。
-            cmd = [
-                "curl.exe", "-sS", "--http1.1", "--max-time", str(timeout),
-                "-o", "-", "-w", "\n%{http_code}",
-                "-X", "POST", "-H", "Content-Type: application/json",
-                "-H", "User-Agent: curl/8.4.0", "--data", "{}", url,
-            ]
-            cp = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout + 2,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            stdout_lines = (cp.stdout or "").splitlines()
-            code_text = stdout_lines[-1].strip() if stdout_lines else ""
-            if code_text.isdigit():
-                result["status_code"] = int(code_text)
-                result["ok"] = result["status_code"] in _OK_STATUS
-            else:
-                with _urlrequest.urlopen(req, timeout=timeout) as resp:
-                    result["status_code"] = resp.getcode()
-                    result["ok"] = resp.getcode() in _OK_STATUS
-        else:
-            with _urlrequest.urlopen(req, timeout=timeout) as resp:
-                result["status_code"] = resp.getcode()
-                result["ok"] = resp.getcode() in _OK_STATUS
-    except _urlrequest.HTTPError as e:
-        result["status_code"] = e.code
-        result["ok"] = e.code in _OK_STATUS
-    except (URLError, socket.timeout, ConnectionError, OSError) as e:
-        result["error"] = str(e)
-    with _state_lock:
-        _last_health.update(result)
-    return result
-
-
 @cloudflared_bp.route("/api/cloudflared/status", methods=["GET"])
 def cloudflared_status():
     presence, state = _sc_state()
@@ -277,11 +200,8 @@ def cloudflared_status():
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             proc_info = None
 
-    health = _check_public_health(timeout=5)
-
     return jsonify({
         "service": {"presence": presence, "state": state},
         "process": proc_info,
         "binary": CLOUDFLARED_EXE,
-        "public_health": health,
     })

@@ -29,10 +29,10 @@ import requests as _requests
 
 tray_icon = None
 
-# 本机更新源；稳定后可切换为远程更新服务。
-LOCAL_UPDATE_DIR = Path(os.environ.get("AIDELINK_UPDATE_DIR", r"Z:\共享\aidelink"))
-REMOTE_UPDATE_URL = os.environ.get("AIDELINK_UPDATE_URL", "https://list.cciv.cc/aidelink")
-REMOTE_OPENLIST_BASE = os.environ.get("AIDELINK_OPENLIST_BASE", "https://list.cciv.cc")
+# 更新源必须由部署者显式配置；公开版本不包含内部路径或下载地址。
+_local_update_dir = os.environ.get("AIDELINK_UPDATE_DIR")
+LOCAL_UPDATE_DIR = Path(_local_update_dir) if _local_update_dir else None
+REMOTE_OPENLIST_BASE = os.environ.get("AIDELINK_OPENLIST_BASE", "")
 
 # ============================================================
 # 系统托盘图标
@@ -110,7 +110,7 @@ def _tray_restart_service():
 
 def _find_local_update_package():
     try:
-        if not LOCAL_UPDATE_DIR.is_dir():
+        if LOCAL_UPDATE_DIR is None or not LOCAL_UPDATE_DIR.is_dir():
             return None
         packages = [p for p in LOCAL_UPDATE_DIR.glob("AideLink-Setup*.exe") if p.is_file()]
         return max(packages, key=lambda p: p.stat().st_mtime) if packages else None
@@ -120,6 +120,8 @@ def _find_local_update_package():
 
 def _find_remote_update():
     """Discover the newest installer in the OpenList ``aidelink`` folder."""
+    if not REMOTE_OPENLIST_BASE:
+        return None
     try:
         def list_path(path):
             response = _requests.post(
@@ -179,13 +181,13 @@ def _tray_update_local():
         return
     try:
         subprocess.Popen(
-            [str(package), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"],
+            [str(package)],
             cwd=str(package.parent),
             creationflags=(subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
             if os.name == "nt" else 0,
             close_fds=True,
         )
-        # 安装器 PrepareToInstall 会先停止旧版服务，再覆盖文件。
+        # 用户从托盘主动点击更新后，安装器以可见方式接管升级流程。
         threading.Timer(1.0, on_tray_exit).start()
     except Exception:
         logger.exception("启动本机更新包失败: %s", package)
@@ -336,24 +338,44 @@ def _project_select_handler(path):
 
 
 STARTUP_VALUE_NAME = "AideLink"
+STARTUP_TASK_NAME = "AideLink"
 
 
 def _startup_command():
-    """Return the command used by the per-user Windows startup entry."""
+    """Return the command used by the visible per-user logon task."""
     start_script = BASE_DIR / "start_services.py"
     return f'"{sys.executable}" "{start_script}"'
+
+
+def _remove_legacy_startup_value():
+    """Remove the old Run-key entry created by releases before task migration."""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            0,
+            winreg.KEY_SET_VALUE,
+        ) as key:
+            winreg.DeleteValue(key, STARTUP_VALUE_NAME)
+    except FileNotFoundError:
+        pass
+
+
+def _run_schtasks(*args):
+    return subprocess.run(
+        ["schtasks", *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
 
 
 def _is_auto_start_enabled(_item=None):
     if os.name != "nt":
         return False
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run",
-                            0, winreg.KEY_READ) as key:
-            value, _ = winreg.QueryValueEx(key, STARTUP_VALUE_NAME)
-            return bool(value)
-    except (FileNotFoundError, OSError):
+        return _run_schtasks("/Query", "/TN", STARTUP_TASK_NAME).returncode == 0
+    except OSError:
         return False
 
 
@@ -361,15 +383,19 @@ def _set_auto_start(enabled):
     if os.name != "nt":
         return
     try:
-        subkey = r"Software\Microsoft\Windows\CurrentVersion\Run"
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey, 0, winreg.KEY_SET_VALUE) as key:
-            if enabled:
-                winreg.SetValueEx(key, STARTUP_VALUE_NAME, 0, winreg.REG_SZ, _startup_command())
-            else:
-                try:
-                    winreg.DeleteValue(key, STARTUP_VALUE_NAME)
-                except FileNotFoundError:
-                    pass
+        if enabled:
+            result = _run_schtasks(
+                "/Create", "/TN", STARTUP_TASK_NAME, "/SC", "ONLOGON",
+                "/RL", "LIMITED", "/F", "/TR", _startup_command(),
+            )
+            if result.returncode != 0:
+                raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "创建登录任务失败")
+            _remove_legacy_startup_value()
+        else:
+            result = _run_schtasks("/Delete", "/TN", STARTUP_TASK_NAME, "/F")
+            if result.returncode != 0 and _is_auto_start_enabled():
+                raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "删除登录任务失败")
+            _remove_legacy_startup_value()
         refresh_tray_menu()
     except Exception as e:
         logger.error(f"修改开机启动设置失败: {e}")
@@ -707,11 +733,6 @@ def build_tray_menu():
             enabled=not frp_status["running"],
         ),
         MenuItem(
-            f"{'停止' if _get_devspace_status() else '启动'} DevSpace",
-            lambda _icon, _item: threading.Thread(target=_tray_toggle_devspace, daemon=True).start(),
-            enabled=True,
-        ),
-        MenuItem(
             f"{'停止' if _get_cloudflared_status() else '启动'} Cloudflare Tunnel",
             lambda _icon, _item: threading.Thread(target=_tray_toggle_cloudflared, daemon=True).start(),
             enabled=_get_cloudflared_status() is not None,
@@ -743,25 +764,6 @@ def _tray_start_frp_now(_icon=None, _item=None):
     start_frp_client(force=True)
     refresh_tray_menu()
 
-
-def _get_devspace_status():
-    try:
-        r = _requests.get("http://127.0.0.1:5000/api/devspace/status", timeout=3)
-        j = r.json()
-        return j.get("devspace", {}).get("running", False)
-    except Exception:
-        return None
-
-
-def _tray_toggle_devspace():
-    try:
-        if _get_devspace_status():
-            _requests.post("http://127.0.0.1:5000/api/devspace/stop", timeout=5)
-        else:
-            _requests.post("http://127.0.0.1:5000/api/devspace/start", timeout=10)
-    except Exception as e:
-        logger.error(f"DevSpace 切换失败: {e}")
-    refresh_tray_menu()
 
 def _get_cloudflared_status():
     """返回 True=Running, False=Stopped/中间态, None=未知或未注册"""

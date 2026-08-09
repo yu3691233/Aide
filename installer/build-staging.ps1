@@ -53,8 +53,7 @@ Get-ChildItem -LiteralPath $serverOut -Recurse -Force -ErrorAction SilentlyConti
         ($_.PSIsContainer -and $_.Name -eq "__pycache__") -or
         (-not $_.PSIsContainer -and $_.Extension -in @(".pyc", ".log", ".bak", ".tmp")) -or
         (-not $_.PSIsContainer -and $_.Name -in @(
-            "crash.txt", "inject.log", "devspace_err.log", "devspace_out.log",
-            "devspace_stderr.log", "devspace_stdout.log", "devspace_test.log",
+            "crash.txt", "inject.log",
             "frpc_run.toml", "frpc_run.ini", "frpc_run.log", "frpc_sg.toml",
             "frpc_sg2.log", "frpc_sg_err.log", "frpc_sg_out.log",
             "evolution_state.json", "evolution_tasks_recovery.json", "failure_clusters.json",

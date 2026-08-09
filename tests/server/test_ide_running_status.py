@@ -1,6 +1,7 @@
 import sys
 import types
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -121,7 +122,7 @@ class IdeRunningStatusTests(unittest.TestCase):
             get_ide_status=lambda key: {
                 "status": "busy",
                 "current_task_id": "task-1",
-                "lease_expires_at": "2026-07-18T12:00:00",
+                "lease_expires_at": (datetime.now() + timedelta(minutes=5)).isoformat(),
                 "error": None,
             }
         )

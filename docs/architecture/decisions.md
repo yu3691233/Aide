@@ -312,7 +312,7 @@ API Key 等敏感信息不能硬编码在代码中。
 ```python
 # .env 文件
 MINIMAX_API_KEY=your_api_key_here
-BRIDGE_DIR=F:\AideLink\server
+BRIDGE_DIR=C:\path\to\AideLink\server
 
 # Python 代码
 import os
