@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>MV 素材智能命名助手</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <!-- 顶部状态栏 -->
+  <div class="header">
+    <div class="header-top">
+      <div class="title">🎬 MV 素材智能命名</div>
+      <div>
+        <button class="btn btn-ghost btn-sm" id="btnToggleImport">➕ 导入清单</button>
+        <button class="btn btn-ghost btn-sm" id="btnClear">清空</button>
+      </div>
+    </div>
+    <div class="active-banner" id="activeBanner">
+      <div>
+        <div class="active-label">🎯 下一个下载目标：</div>
+        <div class="active-name" id="activeName">（未设置，点击下方列表选择）</div>
+      </div>
+      <button class="btn btn-ghost btn-sm" id="btnSkipNext" title="跳过此条，激活下一条">跳过 ⏭️</button>
+    </div>
+  </div>
+
+  <!-- 导入区域（支持折叠/展开） -->
+  <div class="import-section" id="importSection">
+    <textarea class="textarea-import" id="textareaImport" placeholder="粘贴 Agent 输出的镜头清单 / 提示词列表：
+例如：
+01_清晨出发
+02_夏日小路: 沿海小道海风吹拂
+03_蓝天下奔跑
+..."></textarea>
+    <div class="import-actions">
+      <button class="btn btn-primary" id="btnParseImport" style="flex:1;">📥 一键解析并载入</button>
+      <button class="btn btn-ghost" id="btnPasteClipboard">📋 从剪贴板粘贴</button>
+    </div>
+  </div>
+
+  <!-- 进度统计 -->
+  <div class="progress-bar-container">
+    <div class="progress-info">
+      <span id="progressText">进度：0 / 0 已完成 (0%)</span>
+      <span id="totalCountText">共 0 个镜头</span>
+    </div>
+    <div class="progress-track">
+      <div class="progress-fill" id="progressFill"></div>
+    </div>
+  </div>
+
+  <!-- 筛选标签 -->
+  <div class="tabs">
+    <button class="tab active" data-filter="all" id="tabAll">全部 (0)</button>
+    <button class="tab" data-filter="pending" id="tabPending">待下载 (0)</button>
+    <button class="tab" data-filter="completed" id="tabCompleted">已完成 (0)</button>
+  </div>
+
+  <!-- 镜头清单列表 -->
+  <div class="list-container" id="listContainer">
+    <div class="empty-state">
+      <p>暂无素材镜头清单</p>
+      <p style="font-size: 11px; margin-top: 6px;">点击上方「➕ 导入清单」粘贴 Agent 输出的镜头名称</p>
+    </div>
+  </div>
+
+  <!-- 底部设置与开关 -->
+  <div class="footer">
+    <div class="setting-row">
+      <label class="checkbox-label">
+        <input type="checkbox" id="chkAutoAdvance" checked>
+        <span>下载后自动切换到下一条镜头</span>
+      </label>
+    </div>
+    <div class="setting-row">
+      <label class="checkbox-label">
+        <input type="checkbox" id="chkSubfolder" checked>
+        <span>保存至子目录 <code>MV_Assets/</code></span>
+      </label>
+      <label class="checkbox-label">
+        <input type="checkbox" id="chkEnabled" checked>
+        <span>启用重命名</span>
+      </label>
+    </div>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>

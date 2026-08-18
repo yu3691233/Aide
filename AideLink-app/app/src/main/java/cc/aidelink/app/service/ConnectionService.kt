@@ -305,7 +305,7 @@ class ConnectionService : Service() {
             val currentUrl = settings.getServerUrlRaw()
             val servers = bridgeServerRepo.getAllServers()
             val frpServer = servers.firstOrNull {
-                it.serverType == cc.aidelink.app.domain.model.BridgeServerType.FRP
+                (it.serverType == cc.aidelink.app.domain.model.BridgeServerType.FRP || it.serverType == cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE)
                     && it.url != currentUrl
             } ?: return
             Log.i(TAG, "LAN server unreachable, switching to FRP: ${frpServer.url}")
@@ -664,7 +664,7 @@ class ConnectionService : Service() {
         try {
             val servers = bridgeServerRepo.getAllServers()
             val frpServer = servers.firstOrNull {
-                it.serverType == cc.aidelink.app.domain.model.BridgeServerType.FRP
+                it.serverType == cc.aidelink.app.domain.model.BridgeServerType.FRP || it.serverType == cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE
             }
             if (frpServer != null) {
                 Log.i(TAG, "Smart reconnect: trying FRP ${frpServer.url}")

@@ -367,6 +367,7 @@ def _run_schtasks(*args):
         capture_output=True,
         text=True,
         check=False,
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
     )
 
 
@@ -744,6 +745,16 @@ def build_tray_menu():
     )
 
 
+def build_starting_tray_menu():
+    """Build a fast menu shown while service state is initialized in background."""
+    return Menu(
+        MenuItem("AideLink  ·  ⏳ 正在初始化服务…", None, enabled=False),
+        Menu.SEPARATOR,
+        MenuItem("关闭 / 开启浮窗", lambda _icon, _item: toggle_floating_window(), default=True),
+        MenuItem("退出 AideLink", lambda: on_tray_exit()),
+    )
+
+
 def _is_frp_auto_start_enabled(_item=None):
     config = load_config()
     return bool((config.get("frp") or {}).get("enabled", False))
@@ -834,24 +845,12 @@ def run_manager():
     write_pid_file()
     atexit.register(cleanup)
 
-    if not is_flask_running():
-        logger.info("Flask 服务未运行，正在自动启动...")
-        success, message = start_flask_service()
-        logger.info(message)
-    else:
-        logger.info("Flask 服务已在运行中")
-
-    # 是否打开网页由 Web 设置控制，默认关闭，避免开机启动打扰用户。
-    config = load_config()
-    if config.get("open_browser_on_start", False):
-        threading.Timer(1.5, show_main_window).start()
-
     global tray_icon
     tray_icon = Icon(
         name="AideLinkManager",
         icon=create_tray_icon(),
-        title="AideLink 管理器",
-        menu=build_tray_menu(),
+        title="AideLink 管理器 — 正在初始化服务",
+        menu=build_starting_tray_menu(),
     )
 
     # pystray 的 Windows 后端在 WM_LBUTTONUP 时执行 default 菜单项，
@@ -869,8 +868,30 @@ def run_manager():
             time.sleep(30)
     threading.Thread(target=_auto_refresh, daemon=True).start()
 
-    logger.info("系统托盘已启动，左键双击或右键菜单管理服务")
-    tray_icon.run()
+    def _initialize_after_tray_visible(icon):
+        # pystray 的 setup 回调在消息循环就绪后于后台线程执行。先显示图标，
+        # 再进行固定等待、进程扫描、ADB 与本地 HTTP 请求，避免启动时误判托盘丢失。
+        icon.visible = True
+        logger.info("系统托盘已显示，正在后台初始化服务状态")
+        try:
+            if not is_flask_running():
+                logger.info("Flask 服务未运行，正在自动启动...")
+                _success, message = start_flask_service()
+                logger.info(message)
+            else:
+                logger.info("Flask 服务已在运行中")
+
+            # 是否打开网页由 Web 设置控制，默认关闭，避免开机启动打扰用户。
+            config = load_config()
+            if config.get("open_browser_on_start", False):
+                threading.Timer(1.5, show_main_window).start()
+        except Exception:
+            logger.exception("托盘后台初始化失败")
+        finally:
+            refresh_tray_menu()
+            logger.info("系统托盘初始化完成，左键双击或右键菜单管理服务")
+
+    tray_icon.run(setup=_initialize_after_tray_visible)
 
 
 if __name__ == "__main__":

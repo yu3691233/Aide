@@ -682,6 +682,54 @@ def _bridge_post_json(path, payload, timeout=90):
         return json.loads(response.read().decode("utf-8"))
 
 
+
+def handle_generate_image_via_chatgpt(arguments):
+    """通过快捷键激活 ChatGPT 桌面端派发生图任务（文生图/单参考图/多参考图/批量），并后台嗅探收获图片。"""
+    prompt = (arguments.get("prompt") or "").strip()
+    if not prompt:
+        return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 prompt"}]}
+    
+    output_path = (arguments.get("output_path") or "").strip()
+    output_dir = (arguments.get("output_dir") or "").strip()
+    expected_count = int(arguments.get("expected_count") or 1)
+    
+    if not output_path and not output_dir:
+        return {"isError": True, "content": [{"type": "text", "text": "必须提供 output_path (单图) 或 output_dir (批量)"}]}
+        
+    image_path = (arguments.get("image_path") or "").strip() or None
+    image_paths = arguments.get("image_paths")
+    if not isinstance(image_paths, list):
+        image_paths = [image_path] if image_path else None
+        
+    timeout_sec = int(arguments.get("timeout") or (90 if expected_count == 1 else 160))
+    file_prefix = (arguments.get("file_prefix") or "shot_").strip()
+    
+    import time
+    import chatgpt_image_harvest
+    
+    since_ts = time.time() - 2.0
+    success, detail = chatgpt_image_harvest.dispatch_i2i_to_chatgpt(
+        prompt, image_paths=image_paths, upload_wait_sec=12.0 if image_paths else 1.0, auto_switch_back=True
+    )
+    if not success:
+        return {"isError": True, "content": [{"type": "text", "text": f"派发到 ChatGPT 桌面端失败: {detail}"}]}
+        
+    if expected_count > 1 or output_dir:
+        target_dir = output_dir or os.path.dirname(output_path)
+        saved = chatgpt_image_harvest.harvest_batch_images(
+            target_dir, file_prefix=file_prefix, expected_count=expected_count, since_ts=since_ts, timeout_sec=timeout_sec
+        )
+        if saved:
+            return {"content": [{"type": "text", "text": json.dumps({"ok": True, "count": len(saved), "saved_images": saved, "message": f"已成功批量提取 {len(saved)} 张图片到 {target_dir}"}, ensure_ascii=False)}]}
+        else:
+            return {"isError": True, "content": [{"type": "text", "text": f"任务已派发，但在 {timeout_sec}s 内未能在本地缓存检测到批量图片落盘。"}]}
+    else:
+        harvested = chatgpt_image_harvest.harvest_image(output_path, since_ts, timeout_sec=timeout_sec)
+        if harvested:
+            return {"content": [{"type": "text", "text": json.dumps({"ok": True, "output_path": output_path, "message": "图片已成功生成并提取入库"}, ensure_ascii=False)}]}
+        else:
+            return {"isError": True, "content": [{"type": "text", "text": f"任务已派发，但在 {timeout_sec}s 内未能在本地缓存检测到图片落盘。"}]}
+
 def handle_adb_install_project_apk(arguments):
     """One-click APK install: resolve device → ensure ADB → install APK on target project.
 
@@ -1113,6 +1161,20 @@ def get_tool_definitions():
             }, "required": ["task_id", "verification_summary"]},
         },
         {
+            "name": "generate_image_via_chatgpt",
+            "description": "通过快捷键向 ChatGPT 桌面端派发文生图任务，并自动嗅探本地缓存提取图片到指定路径",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "生图提示词"},
+                    "output_path": {"type": "string", "description": "保存目标文件的绝对路径或相对路径"},
+                    "image_path": {"type": "string", "description": "可选：图生图参考图绝对路径"},
+                    "timeout": {"type": "integer", "default": 90, "description": "等待图片生成和嗅探的最大超时时间（秒）"}
+                },
+                "required": ["prompt", "output_path"]
+            }
+        },
+        {
             "name": "adb_install_project_apk",
             "description": (
                 "一键安装目标项目 APK：通过 alias 或 ip 识别目标设备，"
@@ -1203,6 +1265,8 @@ def process_message(line):
             result = handle_fail_delegated_task(arguments)
         elif tool_name == "verify_delegated_aidelink_task":
             result = handle_verify_delegated_task(arguments)
+        elif tool_name == "generate_image_via_chatgpt":
+            result = handle_generate_image_via_chatgpt(arguments)
         elif tool_name == "adb_install_project_apk":
             result = handle_adb_install_project_apk(arguments)
         else:

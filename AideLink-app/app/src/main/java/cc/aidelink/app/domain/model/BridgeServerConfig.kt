@@ -3,7 +3,7 @@ package cc.aidelink.app.domain.model
 import kotlinx.serialization.Serializable
 
 /**
- * 桥接服务器配置 - 支持多个服务器（局域网/FRP等）
+ * 桥接服务器配置 - 支持多个服务器（局域网/FRP/Cloudflare等）
  */
 @Serializable
 data class BridgeServerConfig(
@@ -22,5 +22,6 @@ data class BridgeServerConfig(
 enum class BridgeServerType {
     LOCAL,      // 局域网直连
     FRP,        // FRP内网穿透
+    CLOUDFLARE, // Cloudflare 隧道
     CUSTOM      // 自定义
 }

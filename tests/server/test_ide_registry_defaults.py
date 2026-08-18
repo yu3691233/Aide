@@ -8,6 +8,18 @@ from json_utils import safe_read_json, safe_write_json
 
 
 class IdeRegistryDefaultsTests(unittest.TestCase):
+    def test_background_command_probe_never_opens_console_window(self):
+        completed = Mock(returncode=1, stdout="")
+        with patch.object(ide_scanner.os, "name", "nt"), patch.object(
+            ide_scanner.subprocess, "run", return_value=completed
+        ) as run:
+            self.assertIsNone(ide_scanner._probe_command_exe("missing.exe"))
+
+        self.assertEqual(
+            ide_scanner.subprocess.CREATE_NO_WINDOW,
+            run.call_args.kwargs["creationflags"],
+        )
+
     def test_codex_probe_prefers_chatgpt_desktop_process(self):
         process = Mock()
         process.info = {"name": "ChatGPT.exe", "exe": r"C:\Apps\Codex\ChatGPT.exe"}

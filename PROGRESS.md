@@ -23,9 +23,9 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | AI 协作层 | ✅ 可用，继续优化 | 支持任务派发、IDE 注入、模型调用、反馈通知等流程 |
 | 文档治理 | ✅ 基本完成 | `TECH_DEBT.md` 与 `PROGRESS.md` 已按职责分离；2026-07-24 完成 P0/P1/P2/P3 复核与状态更新 |
 
-### 当前版本：1.0.12（Server / 2026-08-03 bump）
+### 当前版本：1.0.14（Server / 2026-08-03 bump）
 
-- **版本号**：`version.json` = 1.0.12；Android 端保持 1.0.10（`versionCode` = 81，`versionName` = "1.0.10"）
+- **版本号**：`version.json` = 1.0.14；Android 端保持 1.0.10（`versionCode` = 81，`versionName` = "1.0.10"）
 - **Windows 安装方式**：Release 安装包优先；内置 Python 运行时、依赖锁定、安装/卸载自检和单一托盘互斥已纳入发布流程。
 - **基线 tag**：`v0.8.0-productization-baseline`
 - **用途**：产品化工作（见 `docs/productization/productization-plan.md`）的回滚锚点。任何阶段把功能改坏时，`git checkout v0.8.0-productization-baseline` 可精确回到此基线。
@@ -232,6 +232,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | 日期 | 更新 | 执行方 |
 |---|---|---|
+| 2026-08-18 | 手机端服务器添加弹窗支持类型选择（局域网 / 阿里云 FRP / Cloudflare 隧道 / 自定义），按类型智能适配端口（域名穿透默认无需填端口）；云服务器与 Cloudflare 隧道多通道容灾切换；版本升级至 1.0.14 | Codex |
 | 2026-08-04 | 浏览器插件新增自动化执行设置：侧栏「自动化执行」三开关（自动派发 / 成功回执 / 失败回执，默认关闭）；任务创建成功即自动派发（新增 `POST /api/tasks/<id>/dispatch`），回执按状态一致性与子开关自动发送到当前 ChatGPT 会话；自动执行失败记录 `aidelinkAutoExecLog` 并回退手动；parser 测试扩至 60 项，server 新增 5 项派发接口测试 | Codex |
 | 2026-08-04 | 优化 `<AIDE>` 指令解析时机：改为文本快照对比 + 稳定静默（800ms）后才解析，流式增量不再误判 `not_whole_message`；settle 读取最新文本替代旧快照重试，安全策略（基线/整条匹配/本地记录/服务端幂等）保持不变 | Codex |
 | 2026-08-04 | 浏览器插件新增 `<AIDE>` 操作执行指令协议：三层保护（启动历史基线过滤、唯一 command_id + 本地执行记录、服务端 `/api/browser-command` 原子幂等）；整条消息严格匹配防误识别代码块/示例；支持 status / dispatch_next / complete_current / auto_dispatch 指令；server 新增 12 项指令端点测试，parser 测试扩至 54 项 | Codex |

@@ -113,7 +113,12 @@ def start_frp_client(force=False):
 
         cmd = [frpc_bin, "-c", os.path.join(BRIDGE_DIR, "frpc_run.toml")]
         try:
-            ver_output = subprocess.check_output([frpc_bin, "-v"], stderr=subprocess.STDOUT, timeout=2).decode().strip()
+            ver_output = subprocess.check_output(
+                [frpc_bin, "-v"],
+                stderr=subprocess.STDOUT,
+                timeout=2,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+            ).decode().strip()
             print(f"[FRP] Detected frpc version: {ver_output}", flush=True)
             if any(ver_output.startswith(v) for v in ["0.4", "0.3", "0.2", "0.50", "0.51"]):
                 cmd = [frpc_bin, "-c", os.path.join(BRIDGE_DIR, "frpc_run.ini")]

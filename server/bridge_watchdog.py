@@ -110,7 +110,10 @@ while True:
             cwd=BRIDGE_DIR,
             env=env,
             stdout=bridge_log,
-            stderr=bridge_log
+            stderr=bridge_log,
+            # 后台 bridge 的输出已经写入 flask_new.log；显式禁用子进程
+            # 控制台，避免由 pythonw 或计划任务启动时短暂闪窗。
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
         )
         t = threading.Thread(target=_memory_watcher, args=(proc,), daemon=True)
         t.start()

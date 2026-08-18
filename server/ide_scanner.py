@@ -13,6 +13,11 @@ from json_utils import safe_read_json, safe_write_json
 from paths import BRIDGE_DIR as BASE_DIR, REGISTRY_FILE, DEFAULT_REGISTRY_FILE, MANUAL_IDES_FILE, SCANNED_IDES_FILE, DISABLED_IDES_FILE, IDE_ROLES_FILE, IDE_ALIASES_FILE
 
 
+def _background_creation_flags():
+    """Keep non-interactive discovery commands from flashing a console window."""
+    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
 def _normalize_ide_key(key):
     return (key or "").strip().lower()
 
@@ -153,6 +158,7 @@ def _probe_command_exe(command_name):
             encoding="utf-8",
             errors="replace",
             timeout=3,
+            creationflags=_background_creation_flags(),
         )
         if result.returncode != 0:
             return None
@@ -192,6 +198,7 @@ def _probe_codex_desktop_exe():
             ["powershell", "-NoProfile", "-Command",
              "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1).InstallLocation"],
             capture_output=True, text=True, timeout=5,
+            creationflags=_background_creation_flags(),
         )
         install_loc = (result.stdout or "").strip()
         if install_loc and os.path.isdir(install_loc):

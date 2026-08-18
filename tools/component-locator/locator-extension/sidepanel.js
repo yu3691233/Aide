@@ -8,12 +8,6 @@
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const AUTO_SETTINGS_DEFAULTS = {
-    autoDispatch: false,
-    autoSendReceipt: false,
-    autoSendOnSuccess: false,
-    autoSendOnFailure: false,
-  };
 
   function itemName(item) { return item.componentName || item.ariaLabel || item.text || item.id || item.componentType || "界面组件"; }
   function itemLocation(item) { return ["Web", item.pageTitle, item.location, itemName(item)].filter(Boolean).join(" · "); }
@@ -97,6 +91,13 @@
     await navigator.clipboard.writeText(text);
     $("status").textContent = "提示词已复制，可直接粘贴到 IDE";
   }
+
+  const AUTO_SETTINGS_DEFAULTS = {
+    autoDispatch: false,
+    autoSendReceipt: false,
+    autoSendOnSuccess: false,
+    autoSendOnFailure: false,
+  };
 
   function renderTaskPackageStatus() {
     chrome.storage.local.get(

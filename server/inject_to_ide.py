@@ -630,7 +630,14 @@ def inject(target, text, worktree_path=None):
                 return False
         if not activate_window(win):
             return False
-        time.sleep(0.5)
+        time.sleep(0.3)
+
+        # 优先通过快捷键聚焦聊天输入框（Alt+1）
+        VK_MENU = 0x12
+        VK_1 = 0x31
+        print("[INFO] Focusing chat input via Alt+1 in ChatGPT/Codex desktop")
+        _send_key_combination(VK_MENU, VK_1)
+        time.sleep(0.2)
 
         if not robust_copy(text):
             print("Error: Clipboard copy failed completely!")
@@ -639,12 +646,12 @@ def inject(target, text, worktree_path=None):
         calibrated_focus = focus_calibrated_input(target, win)
         if calibrated_focus is False:
             return False
-        # 未启用“派发前点击”时保留窗口原有焦点，不再猜测坐标点击。
 
         print(f"[INFO] Pasting via Ctrl+V in Codex window (title='{win.title}')")
-        pyautogui.hotkey('ctrl', 'v')
-        time.sleep(0.3)
-        pyautogui.press('enter')
+        if not _paste_and_enter():
+            pyautogui.hotkey('ctrl', 'v')
+            time.sleep(0.3)
+            pyautogui.press('enter')
 
     else:
         win = find_saved_window(target)

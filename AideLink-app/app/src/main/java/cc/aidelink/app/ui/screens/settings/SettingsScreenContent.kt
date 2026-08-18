@@ -851,23 +851,35 @@ internal fun ServerItem(
             )
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = server.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.Medium
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = server.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val typeLabel = when (server.serverType) {
+                        cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> "局域网"
+                        cc.aidelink.app.domain.model.BridgeServerType.FRP -> "FRP"
+                        cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE -> "Cloudflare"
+                        cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> "自定义"
+                    }
+                    val typeColor = when (server.serverType) {
+                        cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> MaterialTheme.colorScheme.primary
+                        cc.aidelink.app.domain.model.BridgeServerType.FRP -> MaterialTheme.colorScheme.tertiary
+                        cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE -> MaterialTheme.colorScheme.secondary
+                        cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> MaterialTheme.colorScheme.outline
+                    }
+                    Text(
+                        text = typeLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = typeColor,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
                 Text(
                     text = server.url,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = when (server.serverType) {
-                        cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> "局域网"
-                        cc.aidelink.app.domain.model.BridgeServerType.FRP -> "FRP"
-                        cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> "自定义"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -892,7 +904,7 @@ internal fun ServerItem(
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             title = { Text("删除服务器") },
-            text = { Text("确定要删除 ${server.name} 吗？") },
+            text = { Text("确定要删除 " + server.name + " 吗？") },
             confirmButton = {
                 TextButton(
                     onClick = {
@@ -919,23 +931,27 @@ internal fun AddServerDialog(
     onDismiss: () -> Unit,
     onConfirm: (String, String, cc.aidelink.app.domain.model.BridgeServerType) -> Unit
 ) {
-    var name by remember { mutableStateOf(editingServer?.name ?: "电脑") }
-    var ip by remember { mutableStateOf("192.168.") }
-    var port by remember { mutableStateOf("5000") }
     var selectedType by remember { mutableStateOf(editingServer?.serverType ?: cc.aidelink.app.domain.model.BridgeServerType.LOCAL) }
-    var expanded by remember { mutableStateOf(false) }
-    var ipError by remember { mutableStateOf<String?>(null) }
+    var name by remember { mutableStateOf(editingServer?.name ?: "局域网服务器") }
+    var host by remember { mutableStateOf("192.168.") }
+    var port by remember { mutableStateOf("5000") }
+    var hostError by remember { mutableStateOf<String?>(null) }
     var portError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(editingServer) {
-        val url = editingServer?.url ?: return@LaunchedEffect
-        val withScheme = if (!url.startsWith("http://") && !url.startsWith("https://")) "http://$url" else url
-        kotlin.runCatching {
-            val u = java.net.URL(withScheme)
-            ip = u.host
-            port = if (u.port > 0) u.port.toString() else ""
+        if (editingServer != null) {
             selectedType = editingServer.serverType
             name = editingServer.name
+            val rawUrl = editingServer.url.trim()
+            val withScheme = if (!rawUrl.startsWith("http://") && !rawUrl.startsWith("https://")) "http://" + rawUrl else rawUrl
+            kotlin.runCatching {
+                val u = java.net.URI(withScheme)
+                host = u.host ?: rawUrl
+                port = if (u.port > 0) u.port.toString() else ""
+            }.onFailure {
+                host = rawUrl
+                port = ""
+            }
         }
     }
 
@@ -944,6 +960,60 @@ internal fun AddServerDialog(
         title = { Text(if (editingServer != null) "编辑服务器" else "添加服务器") },
         text = {
             Column {
+                Text("服务器类型", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    listOf(
+                        cc.aidelink.app.domain.model.BridgeServerType.LOCAL to "局域网",
+                        cc.aidelink.app.domain.model.BridgeServerType.FRP to "FRP",
+                        cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE to "Cloudflare",
+                        cc.aidelink.app.domain.model.BridgeServerType.CUSTOM to "自定义"
+                    ).forEach { (type, label) ->
+                        FilterChip(
+                            selected = selectedType == type,
+                            onClick = {
+                                if (selectedType != type) {
+                                    selectedType = type
+                                    hostError = null
+                                    portError = null
+                                    if (editingServer == null) {
+                                        name = when (type) {
+                                            cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> "局域网服务器"
+                                            cc.aidelink.app.domain.model.BridgeServerType.FRP -> "阿里云 FRP"
+                                            cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE -> "Cloudflare 隧道"
+                                            cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> "自定义服务器"
+                                        }
+                                        when (type) {
+                                            cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> {
+                                                if (!host.startsWith("192.168.") && !host.startsWith("10.") && !host.startsWith("172.")) {
+                                                    host = "192.168."
+                                                }
+                                                port = "5000"
+                                            }
+                                            cc.aidelink.app.domain.model.BridgeServerType.FRP -> {
+                                                if (host.startsWith("192.168.")) host = ""
+                                                port = ""
+                                            }
+                                            cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE -> {
+                                                if (host.startsWith("192.168.")) host = ""
+                                                port = ""
+                                            }
+                                            cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> {
+                                                if (host.startsWith("192.168.")) host = "http://"
+                                                port = ""
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(10.dp))
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -951,62 +1021,116 @@ internal fun AddServerDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(modifier = Modifier.height(8.dp))
+
+                val hostLabel = when (selectedType) {
+                    cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> "电脑局域网 IP"
+                    cc.aidelink.app.domain.model.BridgeServerType.FRP -> "FRP 域名 / IP"
+                    cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE -> "Cloudflare 隧道域名"
+                    cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> "完整服务器 URL"
+                }
+                val hostPlaceholder = when (selectedType) {
+                    cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> "例如 192.168.1.100"
+                    cc.aidelink.app.domain.model.BridgeServerType.FRP -> "例如 aide.cciv.cc"
+                    cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE -> "例如 cf.aide6.com"
+                    cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> "例如 http://10.0.0.5:8080"
+                }
                 OutlinedTextField(
-                    value = ip,
+                    value = host,
                     onValueChange = {
-                        ip = it
-                        ipError = null
+                        host = it
+                        hostError = null
                     },
-                    label = { Text("IP / 域名（可填完整 URL）") },
-                    isError = ipError != null,
+                    label = { Text(hostLabel) },
+                    placeholder = { Text(hostPlaceholder, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.outline) },
+                    isError = hostError != null,
                     modifier = Modifier.fillMaxWidth()
                 )
-                ipError?.let {
+                hostError?.let {
                     Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                 }
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = port,
-                    onValueChange = {
-                        port = it.filter { c -> c.isDigit() }
-                        portError = null
-                    },
-                    label = { Text(if (selectedType == cc.aidelink.app.domain.model.BridgeServerType.FRP) "端口（FRP 可选）" else "端口") },
-                    isError = portError != null,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                portError?.let {
-                    Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+
+                if (selectedType == cc.aidelink.app.domain.model.BridgeServerType.LOCAL || selectedType == cc.aidelink.app.domain.model.BridgeServerType.FRP) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    val portLabel = if (selectedType == cc.aidelink.app.domain.model.BridgeServerType.FRP) {
+                        "端口（选填，留空走 HTTPS 443）"
+                    } else {
+                        "端口（默认 5000）"
+                    }
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = {
+                            port = it.filter { c -> c.isDigit() }
+                            portError = null
+                        },
+                        label = { Text(portLabel) },
+                        placeholder = { Text(if (selectedType == cc.aidelink.app.domain.model.BridgeServerType.FRP) "可选" else "5000") },
+                        isError = portError != null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    portError?.let {
+                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                    }
+                } else if (selectedType == cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text("💡 自动使用 HTTPS 隧道访问，无需填写端口", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         },
         confirmButton = {
             TextButton(onClick = {
-                val cleanedIp = ip.trim()
+                val cleanedHost = host.trim()
                 val cleanedPort = port.trim()
-                if (cleanedIp.isBlank()) {
-                    ipError = "请输入 IP 或域名"
+                if (cleanedHost.isBlank()) {
+                    hostError = when (selectedType) {
+                        cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> "请输入电脑局域网 IP"
+                        cc.aidelink.app.domain.model.BridgeServerType.FRP -> "请输入 FRP 域名或 IP"
+                        cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE -> "请输入 Cloudflare 隧道域名"
+                        cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> "请输入服务器完整 URL"
+                    }
                     return@TextButton
                 }
-                val finalUrl = if (cleanedIp.contains("://")) {
-                    cleanedIp
-                } else {
-                    val parsedPort = cleanedPort.toIntOrNull()
-                    if (cleanedPort.isBlank() && selectedType == cc.aidelink.app.domain.model.BridgeServerType.FRP) {
-                        "https://$cleanedIp"
-                    } else if (parsedPort == null || parsedPort !in 1..65535) {
-                        portError = if (selectedType == cc.aidelink.app.domain.model.BridgeServerType.FRP) {
-                            "FRP 端口可选；若填写需在 1 - 65535 之间"
-                        } else {
-                            "请输入 1 - 65535 的端口"
+
+                val finalUrl = when (selectedType) {
+                    cc.aidelink.app.domain.model.BridgeServerType.LOCAL -> {
+                        val parsedPort = cleanedPort.toIntOrNull()
+                        if (parsedPort == null || parsedPort !in 1..65535) {
+                            portError = "请输入 1 - 65535 的端口号（默认 5000）"
+                            return@TextButton
                         }
-                        return@TextButton
-                    } else {
-                        "http://$cleanedIp:$parsedPort"
+                        val rawHost = cleanedHost.removePrefix("http://").removePrefix("https://").trimEnd('/')
+                        "http://" + rawHost + ":" + parsedPort
+                    }
+                    cc.aidelink.app.domain.model.BridgeServerType.FRP -> {
+                        if (cleanedHost.contains("://")) {
+                            cleanedHost.trimEnd('/')
+                        } else {
+                            val parsedPort = cleanedPort.toIntOrNull()
+                            if (cleanedPort.isNotBlank()) {
+                                if (parsedPort == null || parsedPort !in 1..65535) {
+                                    portError = "端口必须在 1 - 65535 之间（或留空）"
+                                    return@TextButton
+                                }
+                                if (parsedPort == 443) "https://" + cleanedHost else "http://" + cleanedHost + ":" + parsedPort
+                            } else {
+                                "https://" + cleanedHost
+                            }
+                        }
+                    }
+                    cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE -> {
+                        val rawHost = cleanedHost.removePrefix("http://").removePrefix("https://").trimEnd('/')
+                        "https://" + rawHost
+                    }
+                    cc.aidelink.app.domain.model.BridgeServerType.CUSTOM -> {
+                        if (!cleanedHost.startsWith("http://") && !cleanedHost.startsWith("https://")) {
+                            ("http://" + cleanedHost).trimEnd('/')
+                        } else {
+                            cleanedHost.trimEnd('/')
+                        }
                     }
                 }
+
                 if (cc.aidelink.app.data.repository.BridgeServerRepository.isPhoneLoopbackUrl(finalUrl)) {
-                    ipError = "不能使用手机本机地址，请填写电脑的局域网 IP 或公网域名"
+                    hostError = "不能使用手机本机地址，请填写电脑的局域网 IP 或公网域名"
                     return@TextButton
                 }
                 onConfirm(name.trim(), finalUrl, selectedType)

@@ -843,6 +843,9 @@ async function startCalibration(ideKey) {
 }
 
 function showCalibrationDialog(ideKey, data) {
+  // 修复: 之前的 commit e9b9ca6 误删了 imgW/imgH 的赋值，导致这里
+  // const clientW = imgW 直接抛 ReferenceError，dialog 永远不弹。
+  const imgW = data.width, imgH = data.height;
 
   const monitor = data.monitor || {};
 
@@ -879,6 +882,7 @@ function showCalibrationDialog(ideKey, data) {
   let dialogPos = crop.dialog_position || 'center';
   const focusEnabled = crop.focus_input_enabled === true;
   const inputRegion = crop.input_region || null;
+  let currentInputRegion = inputRegion;
 
   const allMonitors = data.all_monitors || [monitorName];
   const calibratedMonitors = (data.calibrated_monitors || []);
@@ -936,6 +940,19 @@ function showCalibrationDialog(ideKey, data) {
           (inputRegion ? '已记录输入框点击位置，可重新点击调整' : '勾选后切换到“输入框位置”并点击输入框') +
         '</span>' +
       '</div>' +
+      '<div id="calib-auto-suggest-row" style="display:none;margin-top:8px;padding:8px;border:1px dashed var(--border-color);border-radius:6px;background:rgba(88,166,255,0.06);">' +
+        '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
+          '<span id="calib-auto-badge" style="font-size:11px;padding:2px 6px;border-radius:4px;background:var(--bg-secondary);color:var(--text-muted);">自动识别: 待触发</span>' +
+          '<span id="calib-auto-summary" style="font-size:11px;color:var(--text-muted);"></span>' +
+          '<button type="button" class="btn btn-sm btn-outline" id="calib-auto-apply" style="display:none;">应用建议</button>' +
+          '<button type="button" class="btn btn-sm btn-outline" id="calib-auto-reject" style="display:none;">忽略</button>' +
+        '</div>' +
+        '<div id="calib-auto-notes" style="font-size:11px;color:var(--text-muted);margin-top:4px;"></div>' +
+      '</div>' +
+      '<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">' +
+        '<button type="button" class="btn btn-sm btn-outline" id="calib-auto-detect-btn">🎯 自动识别（视觉/启发式）</button>' +
+        '<span style="font-size:11px;color:var(--text-muted);">不修改任何持久化配置；建议必须由用户确认才生效</span>' +
+      '</div>' +
     '</div>' +
 
     '<div style="position:relative;display:inline-block;cursor:crosshair;" id="calib-canvas-wrap">' +
@@ -946,7 +963,11 @@ function showCalibrationDialog(ideKey, data) {
 
       '<div id="calib-rect" style="position:absolute;border:2px solid #58a6ff;background:rgba(88,166,255,0.15);display:none;pointer-events:none;"></div>' +
 
-      '<div id="calib-input-rect" style="position:absolute;border:2px solid #3fb950;background:rgba(63,185,80,0.35);display:none;pointer-events:none;width:14px;height:14px;border-radius:50%;transform:translate(-7px,-7px);"></div>' +
+      '<div id="calib-input-rect" style="position:absolute;border:2px solid #3fb950;background:rgba(63,185,80,0.25);display:none;pointer-events:none;min-width:10px;min-height:10px;border-radius:4px;"></div>' +
+
+      '<div id="calib-auto-crop-rect" style="position:absolute;border:3px dashed #f0883e;background:rgba(240,136,62,0.10);display:none;pointer-events:none;"></div>' +
+
+      '<div id="calib-auto-input-rect" style="position:absolute;border:3px dashed #f0883e;background:rgba(240,136,62,0.16);display:none;pointer-events:none;min-width:10px;min-height:10px;border-radius:4px;"></div>' +
 
     '</div>' +
 
@@ -993,10 +1014,16 @@ function showCalibrationDialog(ideKey, data) {
 
   const inputRectEl = dialog.querySelector('#calib-input-rect');
 
+  const autoCropRectEl = dialog.querySelector('#calib-auto-crop-rect');
+
+  const autoInputRectEl = dialog.querySelector('#calib-auto-input-rect');
+
   const overlayEl = dialog.querySelector('#calib-overlay');
 
   let dragging = false, startX = 0, startY = 0;
   let selectionMode = 'crop';
+  let autoSuggestResult = null;
+  let autoSuggestViewMode = null;
 
   const focusCheckbox = dialog.querySelector('#calib-focus-enabled');
   const cropModeBtn = dialog.querySelector('#calib-mode-crop');
@@ -1009,6 +1036,8 @@ function showCalibrationDialog(ideKey, data) {
     cropModeBtn.classList.toggle('btn-outline', mode !== 'crop');
     inputModeBtn.classList.toggle('btn-primary', mode === 'input');
     inputModeBtn.classList.toggle('btn-outline', mode !== 'input');
+    showSavedRegions();
+    renderAutoCandidate();
   }
 
   cropModeBtn.addEventListener('click', function() { setSelectionMode('crop'); });
@@ -1030,6 +1059,10 @@ function showCalibrationDialog(ideKey, data) {
   }
 
   function showSavedCropRegion() {
+    if (selectionMode !== 'crop') {
+      rectEl.style.display = 'none';
+      return;
+    }
     if (!imgEl.clientWidth || !imgEl.clientHeight) return;
     const s = getScale();
     if (initLeft === 0 && initRight === 0 && initTop === 0 && initBottom === 0) {
@@ -1070,26 +1103,34 @@ function showCalibrationDialog(ideKey, data) {
 
     const b = Math.max(0, imgH - Math.max(iy1, iy2));
 
-    dialog.querySelector('#calib-left').value = Math.round(l);
+    initLeft = Math.round(l);
+    initTop = Math.round(t);
+    initRight = Math.round(r);
+    initBottom = Math.round(b);
 
-    dialog.querySelector('#calib-top').value = Math.round(t);
+    dialog.querySelector('#calib-left').value = initLeft;
 
-    dialog.querySelector('#calib-right').value = Math.round(r);
+    dialog.querySelector('#calib-top').value = initTop;
 
-    dialog.querySelector('#calib-bottom').value = Math.round(b);
+    dialog.querySelector('#calib-right').value = initRight;
+
+    dialog.querySelector('#calib-bottom').value = initBottom;
 
   }
 
   function updateInputRegionFromPoint(x, y) {
     const dispW = imgEl.clientWidth, dispH = imgEl.clientHeight;
-    const px = Math.max(0, Math.min(dispW, x));
-    const py = Math.max(0, Math.min(dispH, y));
+    const pointWidth = 0.01;
+    const pointHeight = 0.01;
+    const px = Math.max(0, Math.min(dispW * (1 - pointWidth), x));
+    const py = Math.max(0, Math.min(dispH * (1 - pointHeight), y));
     const region = {
       x: px / dispW,
       y: py / dispH,
-      width: 0.01,
-      height: 0.01
+      width: pointWidth,
+      height: pointHeight
     };
+    currentInputRegion = region;
     overlay.dataset.inputRegion = JSON.stringify(region);
     const status = dialog.querySelector('#calib-focus-status');
     status.textContent = '已记录输入框点击位置，可重新点击调整';
@@ -1097,10 +1138,17 @@ function showCalibrationDialog(ideKey, data) {
   }
 
   function showSavedInputRegion() {
-    if (!inputRegion || !imgEl.clientWidth || !imgEl.clientHeight) return;
+    if (selectionMode !== 'input' || !currentInputRegion || !imgEl.clientWidth || !imgEl.clientHeight) {
+      inputRectEl.style.display = 'none';
+      return;
+    }
+    const width = Math.max(10, currentInputRegion.width * imgEl.clientWidth);
+    const height = Math.max(10, currentInputRegion.height * imgEl.clientHeight);
     inputRectEl.style.display = 'block';
-    inputRectEl.style.left = (inputRegion.x * imgEl.clientWidth) + 'px';
-    inputRectEl.style.top = (inputRegion.y * imgEl.clientHeight) + 'px';
+    inputRectEl.style.left = (currentInputRegion.x * imgEl.clientWidth) + 'px';
+    inputRectEl.style.top = (currentInputRegion.y * imgEl.clientHeight) + 'px';
+    inputRectEl.style.width = width + 'px';
+    inputRectEl.style.height = height + 'px';
   }
 
   function showSavedRegions() {
@@ -1108,10 +1156,153 @@ function showCalibrationDialog(ideKey, data) {
     showSavedInputRegion();
   }
 
+  function renderAutoCandidate() {
+    autoCropRectEl.style.display = 'none';
+    autoInputRectEl.style.display = 'none';
+    if (!autoSuggestResult || !autoSuggestViewMode || !imgEl.clientWidth || !imgEl.clientHeight) return;
+    const candidate = autoSuggestResult[autoSuggestViewMode];
+    if (!candidate) return;
+    if (selectionMode === 'crop' && autoSuggestViewMode === 'dialog' && candidate.left !== undefined) {
+      const s = getScale();
+      const width = imgW - candidate.left - candidate.right;
+      const height = imgH - candidate.top - candidate.bottom;
+      if (width <= 0 || height <= 0) return;
+      autoCropRectEl.style.display = 'block';
+      autoCropRectEl.style.left = (candidate.left / s.sx) + 'px';
+      autoCropRectEl.style.top = (candidate.top / s.sy) + 'px';
+      autoCropRectEl.style.width = (width / s.sx) + 'px';
+      autoCropRectEl.style.height = (height / s.sy) + 'px';
+    } else if (selectionMode === 'input' && autoSuggestViewMode === 'input_box' && candidate.input_region) {
+      const region = candidate.input_region;
+      autoInputRectEl.style.display = 'block';
+      autoInputRectEl.style.left = (region.x * imgEl.clientWidth) + 'px';
+      autoInputRectEl.style.top = (region.y * imgEl.clientHeight) + 'px';
+      autoInputRectEl.style.width = Math.max(10, region.width * imgEl.clientWidth) + 'px';
+      autoInputRectEl.style.height = Math.max(10, region.height * imgEl.clientHeight) + 'px';
+    }
+  }
+
   if (imgEl.complete) showSavedRegions();
   else imgEl.addEventListener('load', showSavedRegions);
 
+  // --- Auto calibration suggest (read-only, no persistence) ---
+  const autoSuggestRow = dialog.querySelector('#calib-auto-suggest-row');
+  const autoBadge = dialog.querySelector('#calib-auto-badge');
+  const autoSummary = dialog.querySelector('#calib-auto-summary');
+  const autoNotes = dialog.querySelector('#calib-auto-notes');
+  const autoApplyBtn = dialog.querySelector('#calib-auto-apply');
+  const autoRejectBtn = dialog.querySelector('#calib-auto-reject');
+  const autoDetectBtn = dialog.querySelector('#calib-auto-detect-btn');
 
+  function colorForConfidence(value) {
+    if (typeof value !== 'number') return 'var(--text-muted)';
+    if (value >= 0.7) return 'var(--accent-green)';
+    if (value >= 0.4) return 'var(--accent-yellow)';
+    return 'var(--accent-red)';
+  }
+  function labelForConfidence(value) {
+    if (typeof value !== 'number') return '\u672a\u77e5';
+    if (value >= 0.7) return '\u9ad8';
+    if (value >= 0.4) return '\u4e2d';
+    return '\u4f4e';
+  }
+  function renderAutoSuggest(mode) {
+    if (!autoSuggestResult) {
+      autoSuggestRow.style.display = 'none';
+      return;
+    }
+    const data = autoSuggestResult[mode];
+    if (!data) {
+      autoSuggestRow.style.display = 'none';
+      return;
+    }
+    autoSuggestRow.style.display = 'block';
+    const conf = typeof data.confidence === 'number' ? data.confidence : 0;
+    autoBadge.textContent = '\u81ea\u52a8\u8bc6\u522b: ' + labelForConfidence(conf) + ' (\u7f6e\u4fe1\u5ea6 ' + Math.round(conf * 100) + '%)';
+    autoBadge.style.background = colorForConfidence(conf);
+    autoBadge.style.color = '#000';
+    autoSummary.textContent = data.source === 'visual' ? '\u6765\u6e90: \u89c6\u89c9\u68c0\u6d4b' : (data.source === 'heuristic' ? '\u6765\u6e90: IDE \u542f\u53d1\u5f0f' : '\u672a\u8bc6\u522b');
+    if (data.notes && data.notes.length) {
+      autoNotes.textContent = data.notes.join(' \u00b7 ');
+    } else {
+      autoNotes.textContent = data.safe_mode ? '\u9ad8\u7f6e\u4fe1\uff0c\u53ef\u4ee5\u76f4\u63a5\u5e94\u7528' : '\u4f4e/\u4e2d\u7f6e\u4fe1\uff0c\u5efa\u8bae\u4eba\u5de5\u786e\u8ba4';
+    }
+    autoApplyBtn.style.display = (data.left !== undefined || data.input_region) ? 'inline-block' : 'none';
+    autoRejectBtn.style.display = 'inline-block';
+  }
+
+  function applyAutoSuggestion(mode) {
+    if (!autoSuggestResult) return;
+    const data = autoSuggestResult[mode];
+    if (!data) return;
+    if (mode === 'dialog' && data.left !== undefined) {
+      initLeft = Number(data.left) || 0;
+      initRight = Number(data.right) || 0;
+      initTop = Number(data.top) || 0;
+      initBottom = Number(data.bottom) || 0;
+      dialog.querySelector('#calib-left').value = data.left;
+      dialog.querySelector('#calib-right').value = data.right;
+      dialog.querySelector('#calib-top').value = data.top;
+      dialog.querySelector('#calib-bottom').value = data.bottom;
+      const posBtn = dialog.querySelector('#calib-pos-' + (data.dialog_position || 'center'));
+      if (posBtn && typeof switchDialogPosition === 'function') switchDialogPosition(posBtn, data.dialog_position || 'center');
+      showSavedCropRegion();
+    } else if (mode === 'input_box' && data.input_region) {
+      const region = data.input_region;
+      currentInputRegion = region;
+      overlay.dataset.inputRegion = JSON.stringify(region);
+      const status = dialog.querySelector('#calib-focus-status');
+      if (status) { status.textContent = '\u5df2\u5e94\u7528\u81ea\u52a8\u8bc6\u522b\u7684\u8f93\u5165\u6846\u4f4d\u7f6e\uff0c\u53ef\u91cd\u65b0\u70b9\u51fb\u8c03\u6574'; status.style.color = 'var(--accent-green)'; }
+      showSavedInputRegion();
+    }
+    autoSuggestViewMode = null;
+    renderAutoCandidate();
+    showToast('\u5df2\u5e94\u7528\u81ea\u52a8\u8bc6\u522b\u5efa\u8bae\uff0c\u8bf7\u68c0\u67e5\u540e\u624b\u52a8\u4fdd\u5b58', 'info');
+  }
+
+  if (autoDetectBtn) {
+    autoDetectBtn.addEventListener('click', async function() {
+      autoBadge.textContent = '\u81ea\u52a8\u8bc6\u522b: \u8fd0\u884c\u4e2d...';
+      autoBadge.style.background = 'var(--bg-secondary)';
+      autoBadge.style.color = 'var(--text-muted)';
+      autoNotes.textContent = '';
+      autoSuggestRow.style.display = 'block';
+      autoApplyBtn.style.display = 'none';
+      autoRejectBtn.style.display = 'none';
+      try {
+        const mode = (selectionMode === 'input') ? 'input' : 'both';
+        const resp = await apiCall('/api/calibrate/auto-suggest', 'POST', { key: ideKey, mode: mode });
+        if (!resp || resp.ok === false) {
+          autoBadge.textContent = '\u81ea\u52a8\u8bc6\u522b: \u5931\u8d25';
+          autoBadge.style.background = 'var(--accent-red)';
+          autoBadge.style.color = '#000';
+          autoNotes.textContent = (resp && resp.error) ? resp.error : '\u672a\u77e5\u9519\u8bef';
+          return;
+        }
+        autoSuggestResult = resp;
+        const viewMode = (selectionMode === 'input') ? 'input_box' : 'dialog';
+        autoSuggestViewMode = viewMode;
+        renderAutoSuggest(viewMode);
+        renderAutoCandidate();
+        autoApplyBtn.onclick = function() { applyAutoSuggestion(viewMode); };
+        autoRejectBtn.onclick = function() {
+          autoSuggestResult = null;
+          autoSuggestViewMode = null;
+          autoSuggestRow.style.display = 'none';
+          renderAutoCandidate();
+        };
+        const data = autoSuggestResult[viewMode];
+        if (!data || (viewMode === 'dialog' && data.left === undefined) || (viewMode === 'input_box' && !data.input_region)) {
+          autoNotes.textContent = '\u672a\u8bc6\u522b\u5230\u4efb\u4f55\u5019\u9009\u533a\u57df\uff0c\u8bf7\u4f7f\u7528\u624b\u52a8\u62d6\u6846 / \u70b9\u51fb';
+        }
+      } catch (e) {
+        autoBadge.textContent = '\u81ea\u52a8\u8bc6\u522b: \u5f02\u5e38';
+        autoBadge.style.background = 'var(--accent-red)';
+        autoBadge.style.color = '#000';
+        autoNotes.textContent = (e && e.message) ? e.message : String(e);
+      }
+    });
+  }
 
   overlayEl.addEventListener('mousedown', function(e) {
 
@@ -1119,9 +1310,7 @@ function showCalibrationDialog(ideKey, data) {
       const rect = imgEl.getBoundingClientRect();
       const x = e.clientX - rect.left, y = e.clientY - rect.top;
       updateInputRegionFromPoint(x, y);
-      inputRectEl.style.display = 'block';
-      inputRectEl.style.left = x + 'px';
-      inputRectEl.style.top = y + 'px';
+      showSavedInputRegion();
       return;
     }
 

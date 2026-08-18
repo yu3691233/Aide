@@ -114,7 +114,7 @@ class AideLinkSettingsViewModel @Inject constructor(
                 id = "__current__",
                 name = "当前服务器",
                 url = savedUrl.trimEnd('/'),
-                serverType = if (savedUrl.contains("cciv.cc")) cc.aidelink.app.domain.model.BridgeServerType.FRP else cc.aidelink.app.domain.model.BridgeServerType.LOCAL,
+                serverType = when { savedUrl.contains("aide6.com") || savedUrl.contains("cf.") -> cc.aidelink.app.domain.model.BridgeServerType.CLOUDFLARE; savedUrl.contains("cciv.cc") -> cc.aidelink.app.domain.model.BridgeServerType.FRP; else -> cc.aidelink.app.domain.model.BridgeServerType.LOCAL },
                 autoConnect = false,
                 lastConnected = null
             ))

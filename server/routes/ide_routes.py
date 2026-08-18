@@ -1036,6 +1036,92 @@ def api_save_calibration():
         return jsonify({"success": False, "message": f"保存失败: {e}"})
 
 
+# ============================================================
+# Auto calibration suggest (read-only)
+# ============================================================
+
+def _capture_ide_window_image(key: str):
+    """复用 calibrate 流程的截图能力，得到 PIL.Image 或 None。
+
+    该函数只用于自动识别候选，不会修改任何持久化配置，也不会触
+    发点击/按键等 IDE 操作；输入框与对话区域识别是只读视觉分析。
+    """
+    import screenshot_engine as se
+    import capture_window
+
+    win = se._find_target_window(key)
+    monitors = se.get_all_monitors()
+    monitor_name = "primary"
+    img = None
+
+    if win:
+        hwnd = win._hWnd
+        monitor_name = se.get_monitor_for_window(hwnd)
+        try:
+            img = capture_window.capture_window_winrt(hwnd, client_only=True)
+            if img is None:
+                img = capture_window.capture_window_client(hwnd)
+        except Exception as exc:
+            logger.warning("auto-suggest capture failed via window: %s", exc)
+
+    if img is None and monitors:
+        monitor_info = next((m for m in monitors if m.get("primary")), monitors[0])
+        try:
+            from PIL import ImageGrab
+            img = ImageGrab.grab(
+                bbox=(monitor_info["left"], monitor_info["top"],
+                      monitor_info["right"], monitor_info["bottom"]),
+                all_screens=True,
+            )
+        except Exception as exc:
+            logger.warning("auto-suggest capture failed via monitor: %s", exc)
+
+    return img, monitor_name
+
+
+@ide_bp.route("/api/calibrate/auto-suggest", methods=["POST"])
+def api_calibrate_auto_suggest():
+    """返回 IDE 截图的自动识别候选（crop + input box），不写入任何配置。
+
+    mode 参数：
+      - "both" (默认)：同时返回裁剪与输入框候选
+      - "crop"：仅返回裁剪
+      - "input"：仅返回输入框
+    """
+    data = request.json or {}
+    key = data.get("key", "").strip().lower()
+    mode = (data.get("mode") or "both").strip().lower()
+    if not key:
+        return jsonify({"ok": False, "error": "缺少 IDE 标识符"}), 400
+    if mode not in {"both", "crop", "input"}:
+        return jsonify({"ok": False, "error": "mode 仅支持 both/crop/input"}), 400
+
+    try:
+        import auto_calibrate
+        img, monitor_name = _capture_ide_window_image(key)
+        if img is None:
+            return jsonify({
+                "ok": False,
+                "error": "无法捕获 IDE 窗口截图，自动识别暂不可用，请改用手动校准",
+            }), 200
+
+        client_w, client_h = img.size
+        suggestion = auto_calibrate.suggest_calibration(img, key)
+        suggestion["monitor_name"] = monitor_name
+        suggestion["client_width"] = int(client_w)
+        suggestion["client_height"] = int(client_h)
+
+        if mode == "crop":
+            suggestion.pop("input_box", None)
+        elif mode == "input":
+            suggestion.pop("dialog", None)
+
+        return jsonify(suggestion)
+    except Exception as exc:
+        logger.warning("auto-suggest failed for %s: %s", key, exc)
+        return jsonify({"ok": False, "error": "自动识别失败: %s" % exc}), 500
+
+
 @ide_bp.route("/api/ide/toggle-test-role", methods=["POST"])
 def api_toggle_ide_test_role():
     """切换 IDE 是否可接受测试任务角色"""

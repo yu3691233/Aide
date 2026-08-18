@@ -28,3 +28,12 @@ def test_disabling_auto_start_removes_task_and_legacy_run_key():
 
     assert run.call_args.args == ("/Delete", "/TN", "AideLink", "/F")
     remove_legacy.assert_called_once()
+
+
+def test_scheduled_task_probe_never_opens_a_console_window():
+    result = SimpleNamespace(returncode=0, stdout="", stderr="")
+    with patch.object(manager_tray.os, "name", "nt"), \
+            patch.object(manager_tray.subprocess, "run", return_value=result) as run:
+        manager_tray._run_schtasks("/Query", "/TN", "AideLink")
+
+    assert run.call_args.kwargs["creationflags"] == manager_tray.subprocess.CREATE_NO_WINDOW
