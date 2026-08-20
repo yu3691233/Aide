@@ -10,6 +10,15 @@ if _server_dir not in sys.path:
 
 
 def register_all_routes(app):
+    # Chrome 扩展 sidepanel/content script 访问本地 AideLink API。
+    # 仅开放本地服务的跨域读取，不涉及外网服务。
+    @app.after_request
+    def _extension_cors(response):
+        response.headers.setdefault("Access-Control-Allow-Origin", "*")
+        response.headers.setdefault("Access-Control-Allow-Headers", "Content-Type")
+        response.headers.setdefault("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        return response
+
     from .log_routes import log_bp
     from .config_routes import config_bp
     from .model_routes import model_bp
@@ -28,6 +37,7 @@ def register_all_routes(app):
     from .oc_web_routes import oc_web_bp
     from .prompt_routes import prompt_bp
     from .floating_window_routes import floating_window_bp
+    from .web_injection_command_routes import web_injection_command_bp
     from . import task_routes_flow  # noqa: F401
     from . import task_routes_management  # noqa: F401
     from . import task_routes_workflow  # noqa: F401
@@ -50,6 +60,7 @@ def register_all_routes(app):
     app.register_blueprint(oc_web_bp)
     app.register_blueprint(prompt_bp)
     app.register_blueprint(floating_window_bp)
+    app.register_blueprint(web_injection_command_bp)
 
     # Cloudflare Tunnel 控制路由
     from .cloudflared_routes import cloudflared_bp

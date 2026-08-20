@@ -238,7 +238,6 @@
     <string name="cmd_shell_mode">Shell 模式</string>
     <string name="chat_error_view_code">查看代码</string>
     <string name="chat_error_view_page">查看页面</string>
-    <string name="chat_terminal_connect_failed">终端连接失败</string>
     <string name="chat_images_optimized_summary">已优化 %1$d 张图片（节省 %2$d tokens）</string>
     <string name="chat_session_exported">会话已导出</string>
     <string name="chat_session_export_failed">会话导出失败</string>
@@ -474,6 +473,4 @@
     <string name="settings_compress_images_quality_value">压缩质量值</string>
     <string name="settings_local_runtime">本地运行时</string>
     <string name="settings_local_runtime_desc">本地运行时描述</string>
-    <string name="settings_terminal_font_size">终端字体大小</string>
-    <string name="settings_terminal_font_size_value">终端字体大小值</string>
 </resources>

@@ -217,18 +217,7 @@ class MainActivity : ComponentActivity() {
         bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
     }
 
-    private var terminalKeyInterceptor: ((android.view.KeyEvent) -> Boolean)? = null
 
-    fun setTerminalKeyInterceptor(interceptor: ((android.view.KeyEvent) -> Boolean)?) {
-        terminalKeyInterceptor = interceptor
-    }
-
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        terminalKeyInterceptor?.let { interceptor ->
-            if (interceptor(event)) return true
-        }
-        return super.dispatchKeyEvent(event)
-    }
 
     private fun isServiceRunning(serviceClass: Class<*>): Boolean {
         val manager = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager

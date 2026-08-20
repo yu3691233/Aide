@@ -804,6 +804,16 @@ def _tray_toggle_cloudflared():
 
 def on_tray_exit():
     logger.info("正在退出 AideLink 管理器...")
+    # 浮窗是独立进程，退出托盘/Flask 不会自动触发它的 Tk mainloop。
+    # 先发送正式 close 信号，确保浮窗保存状态并一起退出。
+    try:
+        from floating_window_app import close_floating_window
+        if close_floating_window(timeout=1.0):
+            logger.info("已请求关闭 AideLink 浮窗")
+        else:
+            logger.info("当前未发现可响应的 AideLink 浮窗")
+    except Exception as exc:
+        logger.warning("关闭 AideLink 浮窗失败: %s", exc)
     if is_flask_running():
         logger.info("正在停止 Flask 服务...")
         stop_flask_service()

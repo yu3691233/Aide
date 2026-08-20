@@ -88,6 +88,20 @@ def _paste_and_enter():
 def robust_copy(text, retries=10, delay=0.2):
     user32 = ctypes.windll.user32
     kernel32 = ctypes.windll.kernel32
+    # ctypes 默认把未声明的 Win32 返回值当作 32 位 int；64 位句柄会被
+    # 截断并在 GlobalLock/SetClipboardData 处触发 OverflowError。
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
 
     for i in range(retries):
         try:
@@ -445,6 +459,11 @@ def find_terminal_window_for_process(process_name):
 def resolve_target_window(target):
     """Resolve an IDE window using the same binding-first rules as message injection."""
     target = (target or "").strip().lower()
+    if target in ("web", "browser", "chrome", "edge", "flow"):
+        return find_window_by_aliases(
+            ("flow", "google", "chrome", "edge", "labs", "browser"),
+            ("chrome.exe", "msedge.exe", "brave.exe")
+        )
     win = find_saved_window(target)
     if win:
         return win

@@ -142,6 +142,10 @@ server/scratch/
 server/state/*.md
 server/static/uploads/
 server/state/test_task_*.json
+/server/state/
+/%SystemDrive%/
+/server/%SystemDrive%/
+/_*.py
 
 # ----- TaskRuntime 自动同步产物（运行期写到项目根目录，不要入库）-----
 /CURRENT_TASK.md

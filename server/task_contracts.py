@@ -53,6 +53,8 @@ def is_internal_test_task(task):
 def task_matches_project(task, project_path, strict_project=True):
     if not project_path:
         return True
+    if task.get("task_type") == "media_shot" or (task.get("metadata") and task.get("metadata", {}).get("task_type") == "media_shot"):
+        return True
     task_project = task.get("project")
     if not task_project:
         return not strict_project

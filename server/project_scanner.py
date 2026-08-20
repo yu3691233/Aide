@@ -1432,7 +1432,6 @@ def _scan_python_server():
         "self_evolution.py",
         "inject_to_ide.py",
         "tray_app.py",
-        "mascot_tray.py",
         "call_assistant.py",
         "call_co_workers.py",
     ]
@@ -1455,7 +1454,6 @@ def _scan_python_server():
         "self_evolution.py": ("🧬 自进化", "自进化核心逻辑"),
         "inject_to_ide.py": ("💉 IDE 注入", "向 IDE 聊天框注入消息"),
         "tray_app.py": ("🖥️ 托盘应用", "系统托盘图标和菜单"),
-        "mascot_tray.py": ("🧚 吉祥物", "桌面宠物/吉祥物程序"),
         "call_assistant.py": ("🤖 Aide 调用", "MiniMax-M3 单次调用"),
         "call_co_workers.py": ("👥 协作团队", "Coder + Reviewer 协同调用"),
     }

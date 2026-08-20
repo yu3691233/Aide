@@ -179,7 +179,7 @@ fun MainScreen(
 
                 // 会话列表 → 聊天（层级导航，隐藏底部栏）
                 composable(
-                    route = Screen.Chat.route + "?serverUrl={serverUrl}&username={username}&password={password}&serverName={serverName}&serverId={serverId}&sessionId={sessionId}&openTerminal={openTerminal}",
+                    route = Screen.Chat.route + "?serverUrl={serverUrl}&username={username}&password={password}&serverName={serverName}&serverId={serverId}&sessionId={sessionId}",
                     arguments = listOf(
                         androidx.navigation.navArgument("serverUrl") { type = androidx.navigation.NavType.StringType; defaultValue = "" },
                         androidx.navigation.navArgument("username") { type = androidx.navigation.NavType.StringType; defaultValue = "" },
@@ -187,7 +187,6 @@ fun MainScreen(
                         androidx.navigation.navArgument("serverName") { type = androidx.navigation.NavType.StringType; defaultValue = "" },
                         androidx.navigation.navArgument("serverId") { type = androidx.navigation.NavType.StringType; defaultValue = "" },
                         androidx.navigation.navArgument("sessionId") { type = androidx.navigation.NavType.StringType; defaultValue = "" },
-                        androidx.navigation.navArgument("openTerminal") { type = androidx.navigation.NavType.BoolType; defaultValue = false },
                     )
                 ) { backStackEntry ->
                     val serverUrl = backStackEntry.arguments?.getString("serverUrl") ?: ""

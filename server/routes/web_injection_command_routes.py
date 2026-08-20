@@ -1,0 +1,165 @@
+"""Local command queue between the floating window and browser extension."""
+from __future__ import annotations
+
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from flask import Blueprint, jsonify, request, send_file
+
+from json_utils import safe_read_json, safe_write_json
+from paths import STATE_DIR
+
+web_injection_command_bp = Blueprint("web_injection_command", __name__)
+QUEUE_FILE = STATE_DIR / "web_injection_commands.json"
+_LOCK = threading.Lock()
+_CLAIM_TIMEOUT_SEC = 45.0
+_ALLOWED_ACTIONS = {"focus", "inject", "inspect"}
+
+
+def _read():
+    data = safe_read_json(QUEUE_FILE, default=[])
+    return data if isinstance(data, list) else []
+
+
+def _write(items):
+    safe_write_json(QUEUE_FILE, items[-200:])
+
+
+def enqueue_web_command(target_id, prompt="", image_path="", action="inject", prompt_selectors=None, focus_text=""):
+    action = str(action or "inject").strip().lower()
+    if action not in _ALLOWED_ACTIONS:
+        raise ValueError(f"不支持的网页指令: {action}")
+    command = {
+        "id": uuid.uuid4().hex,
+        "target_id": str(target_id),
+        "action": action,
+        "prompt": str(prompt or ""),
+        "image_path": str(image_path or ""),
+        "prompt_selectors": [str(item) for item in (prompt_selectors or []) if str(item).strip()],
+        "focus_text": str(focus_text or ""),
+        "min_protocol": 2 if prompt_selectors else 1,
+        "status": "pending",
+        "created_at": time.time(),
+    }
+    with _LOCK:
+        items = _read()
+        for existing in items:
+            if existing.get("target_id") == command["target_id"] and existing.get("status") in {"pending", "claimed"}:
+                existing["status"] = "failed"
+                existing["error"] = "已被同一目标的新指令替换"
+                existing["finished_at"] = time.time()
+        items.append(command)
+        _write(items)
+    return command
+
+
+def wait_web_command(command_id, timeout=25.0):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        with _LOCK:
+            item = next((x for x in _read() if x.get("id") == command_id), None)
+        if item and item.get("status") in {"done", "failed"}:
+            return item
+        time.sleep(0.25)
+    return {"id": command_id, "status": "failed", "error": "浏览器插件等待超时"}
+
+
+@web_injection_command_bp.route("/api/web-injection/enqueue", methods=["POST"])
+def enqueue_command_route():
+    payload = request.get_json(silent=True) or {}
+    target_id = str(payload.get("target_id") or "").strip()
+    action = str(payload.get("action") or "inject").strip().lower()
+    image_path = str(payload.get("image_path") or "").strip()
+    if not target_id:
+        return jsonify({"ok": False, "error": "缺少 target_id"}), 400
+    if action not in _ALLOWED_ACTIONS:
+        return jsonify({"ok": False, "error": f"不支持的网页指令: {action}"}), 400
+    if image_path and not Path(image_path).is_file():
+        return jsonify({"ok": False, "error": "待派发图片不存在"}), 400
+    command = enqueue_web_command(
+        target_id,
+        prompt=payload.get("prompt") or "",
+        image_path=image_path,
+        action=action,
+        prompt_selectors=payload.get("prompt_selectors") or [],
+        focus_text=payload.get("focus_text") or "",
+    )
+    return jsonify({"ok": True, "command_id": command["id"]})
+
+
+@web_injection_command_bp.route("/api/web-injection/status/<command_id>", methods=["GET"])
+def command_status(command_id):
+    with _LOCK:
+        item = next((x for x in _read() if x.get("id") == command_id), None)
+    if not item:
+        return jsonify({"ok": False, "error": "命令不存在"}), 404
+    return jsonify({
+        "ok": True,
+        "status": item.get("status"),
+        "error": item.get("error") or "",
+        "details": item.get("details") or {},
+    })
+
+
+@web_injection_command_bp.route("/api/web-injection/next", methods=["GET"])
+def next_command():
+    target_id = str(request.args.get("target_id") or "")
+    try:
+        protocol = int(request.args.get("protocol") or 1)
+    except (TypeError, ValueError):
+        protocol = 1
+    with _LOCK:
+        items = _read()
+        now = time.time()
+        for candidate in items:
+            if (
+                candidate.get("target_id") == target_id
+                and candidate.get("status") == "claimed"
+                and now - float(candidate.get("claimed_at") or 0) >= _CLAIM_TIMEOUT_SEC
+            ):
+                candidate["status"] = "pending"
+                candidate.pop("claimed_at", None)
+        item = next((
+            x for x in items
+            if x.get("target_id") == target_id
+            and x.get("status") == "pending"
+            and protocol >= int(x.get("min_protocol") or 1)
+        ), None)
+        if item:
+            item["status"] = "claimed"
+            item["claimed_at"] = now
+            _write(items)
+    if not item:
+        return jsonify({"ok": True, "command": None})
+    public = {k: v for k, v in item.items() if k != "image_path"}
+    public["image_url"] = f"http://localhost:5000/api/web-injection/media/{item['id']}" if item.get("image_path") else ""
+    return jsonify({"ok": True, "command": public})
+
+
+@web_injection_command_bp.route("/api/web-injection/result", methods=["POST"])
+def command_result():
+    payload = request.get_json(silent=True) or {}
+    command_id = str(payload.get("id") or "")
+    with _LOCK:
+        items = _read()
+        item = next((x for x in items if x.get("id") == command_id), None)
+        if not item:
+            return jsonify({"ok": False, "error": "命令不存在"}), 404
+        item["status"] = "done" if payload.get("ok") else "failed"
+        item["error"] = str(payload.get("error") or "")
+        details = payload.get("details")
+        item["details"] = details if isinstance(details, dict) else {}
+        item["finished_at"] = time.time()
+        _write(items)
+    return jsonify({"ok": True})
+
+
+@web_injection_command_bp.route("/api/web-injection/media/<command_id>", methods=["GET"])
+def command_media(command_id):
+    item = next((x for x in _read() if x.get("id") == command_id), None)
+    path = Path(str((item or {}).get("image_path") or ""))
+    if not item or not path.is_file():
+        return jsonify({"ok": False, "error": "图片不存在"}), 404
+    return send_file(path)

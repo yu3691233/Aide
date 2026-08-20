@@ -56,6 +56,7 @@
       className: el.className && typeof el.className === "string" ? el.className : "",
       text: isSensitiveInput(el) ? "" : (el.textContent || "").trim().slice(0, 200),
       ariaLabel: el.getAttribute("aria-label") || "",
+      placeholder: el.getAttribute("placeholder") || "",
       role,
       inputType,
       componentType,
@@ -131,47 +132,120 @@
     setTimeout(() => el.classList.remove("aidelink-collected"), 400);
   }
 
-  // Ctrl+Click 收集元素
-  document.addEventListener("click", function (e) {
-    if (!e.ctrlKey) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const info = collectInfo(e.target);
-    flash(e.target);
-    chrome.runtime.sendMessage({ type: "ELEMENT_COLLECTED", data: info });
-  }, true);
 
-  // Ctrl 按住时悬停高亮
-  document.addEventListener("keydown", function (e) {
-    if (e.key === "Control") {
-      document.body.style.cursor = "crosshair";
+  // ------------------------------------------------------------
+  // Shift + Alt + Click: 专属 Web 派发输入框快速捕获
+  // ------------------------------------------------------------
+  function showToast(msg, isErr = false) {
+    let toast = document.getElementById("aidelink-toast-msg");
+    if (!toast) {
+      toast = document.createElement("div");
+      toast.id = "aidelink-toast-msg";
+      toast.style.cssText = "position:fixed;top:20px;right:20px;z-index:999999;padding:10px 16px;border-radius:8px;font:13px -apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;font-weight:600;box-shadow:0 4px 12px rgba(0,0,0,0.25);transition:all 0.3s ease;pointer-events:none;";
+      document.body.appendChild(toast);
     }
-  });
+    toast.style.background = isErr ? "#ef4444" : "#10b981";
+    toast.style.color = "#ffffff";
+    toast.textContent = msg;
+    toast.style.opacity = "1";
+    toast.style.transform = "translateY(0)";
+    setTimeout(() => {
+      toast.style.opacity = "0";
+      toast.style.transform = "translateY(-10px)";
+    }, 2500);
+  }
 
-  document.addEventListener("keyup", function (e) {
-    if (e.key === "Control") {
-      document.body.style.cursor = "";
-      if (hoveredEl) {
-        hoveredEl.classList.remove("aidelink-locator-highlight");
-        hoveredEl = null;
+  document.addEventListener("click", async function (e) {
+    // 快捷键 1: Shift + Alt + Click 专门捕获 Web 派发输入框
+    if (e.shiftKey && e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      const input = e.target.closest("input, textarea, [contenteditable='true'], [role='textbox']");
+      if (!input) {
+        showToast("请点击真实的 input、textarea 或可编辑输入框", true);
+        return;
       }
-    }
-  });
+      flash(input);
+      const info = collectInfo(input);
+      const selectors = [];
+      const escapedPlaceholder = info.placeholder.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+      if (info.placeholder) selectors.push(`${info.tag}[placeholder='${escapedPlaceholder}']`);
+      if (info.id) selectors.push(`${info.tag}#${CSS.escape(info.id)}`);
+      const classes = info.className.split(/\s+/).filter(Boolean)
+        .sort((a, b) => Number(!a.toLowerCase().includes("prompt")) - Number(!b.toLowerCase().includes("prompt")));
+      classes.slice(0, 3).forEach(cls => selectors.push(`${info.tag}.${CSS.escape(cls)}`));
+      if (!selectors.length) selectors.push(info.cssSelector || info.tag);
+      const marker = "聚焦成功";
+      if (!setInputValue(input, marker)) {
+        showToast("已找到输入框，但验证文字写入失败", true);
+        return;
+      }
+      await sleep(350);
+      const actual = input.isContentEditable ? (input.innerText || input.textContent || "") : (input.value || "");
+      if (actual !== marker) {
+        showToast("输入框没有保留验证文字，未保存标定", true);
+        return;
+      }
+      const boundTargetId = getAideLinkTargetId();
+      const cleanUrl = new URL(location.href);
+      const hashParams = new URLSearchParams((cleanUrl.hash || "").replace(/^#/, ""));
+      hashParams.delete("aidelink_target");
+      cleanUrl.hash = hashParams.toString() ? `#${hashParams}` : "";
 
-  // 按住 Ctrl 时悬停高亮
-  document.addEventListener("mouseover", function (e) {
-    if (!e.ctrlKey) return;
-    if (hoveredEl) hoveredEl.classList.remove("aidelink-locator-highlight");
-    hoveredEl = e.target;
-    hoveredEl.classList.add("aidelink-locator-highlight");
-  });
+      const targetData = {
+        id: boundTargetId || ("web_" + Date.now().toString().slice(-6)),
+        name: document.title ? document.title.slice(0, 24) : "Web 输入框",
+        window_title: document.title || "",
+        url: cleanUrl.href,
+        launch_url: cleanUrl.href,
+        selector: selectors[0],
+        prompt_selectors: selectors,
+        prompt_element_tag: info.tag,
+        prompt_placeholder: info.placeholder,
+        prompt_classes: classes,
+        uia_prompt_terms: info.placeholder ? [info.placeholder] : [],
+        focus_verified: true,
+        calibration_status: "verified",
+        updated_at: new Date().toLocaleTimeString()
+      };
 
-  document.addEventListener("mouseout", function (e) {
-    if (hoveredEl) {
-      hoveredEl.classList.remove("aidelink-locator-highlight");
-      hoveredEl = null;
+      try {
+        const res = await fetch("http://localhost:5000/api/web-targets/register", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(targetData)
+        });
+        const d = await res.json();
+        if (d.ok) {
+          input.blur();
+          await sleep(120);
+          await focusPromptInput(input);
+          if (!setInputValue(input, marker)) throw new Error("标定后自动聚焦写入失败");
+          await sleep(350);
+          const verified = input.isContentEditable
+            ? (input.innerText || input.textContent || "")
+            : (input.value || "");
+          if (verified !== marker) throw new Error("标定后自动聚焦验证未通过");
+          showToast("🎯 标定成功，自动聚焦验证已通过");
+        } else {
+          showToast("⚠️ 标定同步失败: " + (d.error || ""), true);
+        }
+      } catch (err) {
+        showToast("⚠️ 无法连接 AideLink 本地服务", true);
+      }
+      return;
     }
-  });
+
+    // 快捷键 2: Ctrl + Alt + Click 原有组件定位
+    if (e.ctrlKey && e.altKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      const info = collectInfo(e.target);
+      flash(e.target);
+      chrome.runtime.sendMessage({ type: "ELEMENT_COLLECTED", data: info });
+      return;
+    }
+  }, true);
 
   // ============================================================
   // ChatGPT 任务包监听（仅在 ChatGPT 域名启用，不影响其他网页）
@@ -735,4 +809,462 @@
   }
 
   chrome.runtime.sendMessage({ type: "CONTENT_READY" });
+
+  // ------------------------------------------------------------
+  // Web 媒体/分镜提示词与图片自动注入引擎 (针对 Flow / 即梦 / 可灵 等)
+  // ------------------------------------------------------------
+  function findPromptInput() {
+    // 1. 优先当前获得焦点的输入框
+    const active = document.activeElement;
+    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)) {
+      return active;
+    }
+    // 2. 查找常见的 AI 提示词输入框选择器
+    const selectors = [
+      "textarea[placeholder*='prompt' i]",
+      "textarea[placeholder*='提示词' i]",
+      "textarea[placeholder*='描述' i]",
+      "textarea[placeholder*='story' i]",
+      "textarea[placeholder*='video' i]",
+      "div[contenteditable='true'][role='textbox']",
+      "div[contenteditable='true']",
+      "textarea",
+      "input[type='text']"
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el && el.offsetParent !== null) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  function setInputValue(input, value) {
+    if (!input) return false;
+    input.focus();
+    if (input.isContentEditable) {
+      input.innerText = value;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }
+    // React / Vue / Angular 受控输入框兼容赋值
+    // 必须使用与实际元素类型对应的 setter；textarea 的 setter 不能用于 input。
+    const owner = input.tagName === "TEXTAREA"
+      ? window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement.prototype;
+    const nativeSetter = Object.getOwnPropertyDescriptor(owner, "value")?.set;
+    const previousValue = input.value || "";
+    if (nativeSetter) {
+      nativeSetter.call(input, value);
+    } else {
+      input.value = value;
+    }
+    // React 的 value tracker 需要保留写入前的值，才能把下面的 input
+    // 事件识别为真实变化；否则受控组件会在下一次渲染时回滚。
+    if (input._valueTracker) {
+      input._valueTracker.setValue(previousValue);
+    }
+    input.dispatchEvent(new InputEvent("input", {
+      bubbles: true,
+      composed: true,
+      inputType: "insertText",
+      data: value
+    }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type === "DETECT_PROMPT_INPUT") {
+      const input = detectBestPromptInput();
+      if (!input) { sendResponse({ ok: false, error: "未找到输入框" }); return true; }
+      input.focus();
+      const selector = input.matches("input.prompt-input-KcV3eA")
+        ? "input.prompt-input-KcV3eA"
+        : input.matches("textarea.prompt-textarea-VmuAIn")
+          ? "textarea.prompt-textarea-VmuAIn"
+          : input.isContentEditable ? "[contenteditable='true']" : "[role='textbox']";
+      sendResponse({ ok: true, selector, tag: input.tagName.toLowerCase(), placeholder: input.getAttribute("placeholder") || "" });
+      return true;
+    }
+    if (msg.type === "FILL_PROMPT_TO_PAGE") {
+      const input = findPromptInput();
+      if (!input) {
+        sendResponse({ ok: false, error: "未找到网页提示词输入框，请先在页面上点击输入框" });
+        return true;
+      }
+      const success = setInputValue(input, msg.prompt || "");
+      sendResponse({ ok: success });
+      return true;
+    }
+  });
+
+
+  // ------------------------------------------------------------
+  // 智能输入框多策略自动探测引擎 (DOM结构 + ARIA + 语义属性 + 尺寸评分)
+  // ------------------------------------------------------------
+  function detectBestPromptInput() {
+    // Dreamina 官方提示词输入框的稳定语义/结构选择器，优先于通用评分。
+    const isRendered = el => {
+      if (!el) return false;
+      const rect = el.getBoundingClientRect();
+      const style = getComputedStyle(el);
+      return rect.width > 0 && rect.height > 0
+        && style.display !== "none" && style.visibility !== "hidden"
+        && Number(style.opacity || 1) > 0;
+    };
+    // 即梦真实 Prompt 元素。优先使用 placeholder 语义，哈希 class 仅作辅助，
+    // 避免页面改版后误选顶部搜索框。
+    const jimengCandidates = Array.from(document.querySelectorAll([
+      "input.prompt-input-ZAmc58",
+      "input.input-GtpbNd",
+      "input[placeholder*='输入文字，描述你想创作的画面内容']",
+      "input[placeholder*='描述你想创作的画面内容']"
+    ].join(",")));
+    const jimengInput = jimengCandidates
+      .filter(el =>
+        isRendered(el)
+        && !(typeof el.className === "string" && el.className.includes("collapsed"))
+        && (el.getAttribute("placeholder") || "").includes("描述你想创作的画面内容")
+      )
+      .sort((a, b) => {
+        const ar = a.getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        return (br.width * br.height) - (ar.width * ar.height);
+      })[0];
+    if (jimengInput) {
+      return jimengInput;
+    }
+    // 即梦启动/切换模型时会先渲染 Seedance 临时 textarea。正式 Prompt
+    // 出现前不得退回通用评分，否则会稳定聚焦到错误的临时编辑器。
+    if (location.hostname === "jimeng.jianying.com" || location.hostname.endsWith(".jimeng.jianying.com")) {
+      return null;
+    }
+    const dreaminaCandidates = Array.from(document.querySelectorAll([
+      "input.prompt-input-KcV3eA",
+      "input[placeholder='Describe the video you\\'re imagining']",
+      "textarea.prompt-textarea-VmuAIn",
+      "textarea.lv-textarea.textarea-mt3YJE"
+    ].join(",")));
+    const dreaminaInput = dreaminaCandidates.find(el =>
+      isRendered(el) && (el.getAttribute("placeholder") || "").includes("Describe the video")
+    );
+    if (dreaminaInput) {
+      return dreaminaInput;
+    }
+    // Dreamina 首屏会短暂渲染一个 0×0 的过渡输入框（Describe your idea）。
+    // 正式 Prompt 控件出现前必须继续等待，不能退回通用评分误命中它。
+    if (location.hostname === "dreamina.capcut.com") return null;
+    // 1. 优先检测当前已有焦点的输入框
+    const active = document.activeElement;
+    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)) {
+      if (active.offsetWidth > 100 && active.offsetHeight > 20) {
+        return active;
+      }
+    }
+
+    // 2. 收集页面所有可编辑/输入候选元素
+    const candidates = Array.from(document.querySelectorAll(
+      "textarea, input[type='text'], input:not([type]), div[contenteditable='true'], [role='textbox']"
+    )).filter(el => {
+      if (!el || el.offsetParent === null) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width >= 120 && rect.height >= 24; // 排除搜索小图标或微型输入框
+    });
+
+    if (!candidates.length) return null;
+
+    // 3. 智能评分系统 (寻找最符合 AI 提示词特征的主输入框)
+    let bestEl = null;
+    let maxScore = -999;
+
+    candidates.forEach(el => {
+      let score = 0;
+      const ph = (el.getAttribute("placeholder") || "").toLowerCase();
+      const aria = (el.getAttribute("aria-label") || "").toLowerCase();
+      const cls = (el.className || "").toString().toLowerCase();
+      const id = (el.id || "").toLowerCase();
+      const rect = el.getBoundingClientRect();
+
+      // 关键词加分
+      const keywords = ["prompt", "describe", "story", "video", "generate", "输入", "描述", "提示词", "文案", "画面", "chat", "create"];
+      keywords.forEach(kw => {
+        if (ph.includes(kw)) score += 50;
+        if (aria.includes(kw)) score += 40;
+        if (cls.includes(kw) || id.includes(kw)) score += 30;
+      });
+
+      // 标签与尺寸加分 (textarea 和 contenteditable 权重大于单行 input)
+      if (el.tagName === "TEXTAREA") score += 30;
+      if (el.isContentEditable) score += 35;
+      score += Math.min(rect.width * rect.height / 1000, 40); // 面积越大权重越高
+
+      // 位置加分 (AI 生成输入框通常位于视口下半部分)
+      if (rect.top > window.innerHeight * 0.4) score += 25;
+
+      if (score > maxScore) {
+        maxScore = score;
+        bestEl = el;
+      }
+    });
+
+    return bestEl || candidates[0];
+  }
+
+  // 网页端收到注入指令时执行精准探测与高亮
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type === "FILL_PROMPT_TO_PAGE" || msg.type === "INJECT_SHOT_TO_PAGE") {
+      const input = detectBestPromptInput();
+      if (!input) {
+        sendResponse({ ok: false, error: "未能自动识别到当前网页的提示词输入框，请先在页面上点击一下输入框" });
+        return true;
+      }
+
+      input.scrollIntoView({ behavior: "smooth", block: "center" });
+      input.focus();
+
+      // 视觉微闪烁提示用户输入框已被精准锁定
+      const origBorder = input.style.border;
+      input.style.border = "2px solid #10b981";
+      setTimeout(() => input.style.border = origBorder, 1000);
+
+      const promptText = msg.prompt || "";
+      if (input.isContentEditable) {
+        input.innerText = promptText;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      } else {
+        const owner = input.tagName === "TEXTAREA"
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+        const nativeSetter = Object.getOwnPropertyDescriptor(owner, "value")?.set;
+        if (nativeSetter) {
+          nativeSetter.call(input, promptText);
+        } else {
+          input.value = promptText;
+        }
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+
+      sendResponse({ ok: true, matched_tag: input.tagName, placeholder: input.placeholder || "" });
+      return true;
+    }
+  });
+
+  // ------------------------------------------------------------
+  // AideLink 悬浮窗 -> 本地队列 -> 当前浏览器账号页面
+  // 每个目标页由启动 URL 的 hash 绑定 target_id，不依赖窗口坐标。
+  // ------------------------------------------------------------
+  const WEB_COMMAND_BASE = "http://localhost:5000/api/web-injection";
+  let webCommandBusy = false;
+
+  function getAideLinkTargetId() {
+    try {
+      const hash = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+      const fromUrl = hash.get("aidelink_target") || new URL(location.href).searchParams.get("aidelink_target");
+      if (fromUrl) {
+        sessionStorage.setItem("aidelink_web_target_id", fromUrl);
+        return fromUrl;
+      }
+      return sessionStorage.getItem("aidelink_web_target_id") || "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  function detectConfiguredPromptInput(selectors) {
+    const matches = [];
+    for (const selector of selectors || []) {
+      try {
+        document.querySelectorAll(selector).forEach(el => {
+          const rect = el.getBoundingClientRect();
+          const cls = typeof el.className === "string" ? el.className : "";
+          if (rect.width > 0 && rect.height > 0 && !cls.includes("collapsed")) {
+            matches.push({ el, area: rect.width * rect.height });
+          }
+        });
+      } catch (_) {}
+    }
+    matches.sort((a, b) => b.area - a.area);
+    return matches[0]?.el || null;
+  }
+
+  async function waitForPromptInput(timeoutMs = 30000, selectors = []) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const input = selectors.length
+        ? detectConfiguredPromptInput(selectors)
+        : detectBestPromptInput();
+      if (input) return input;
+      await sleep(500);
+    }
+    return null;
+  }
+
+  async function focusPromptInput(input) {
+    try {
+      // 兼容尚未重载 background.js 的旧插件进程：它会保持消息通道开启但不回包。
+      // 最多等待 700ms，DOM 聚焦本身不能被后台响应永久阻塞。
+      await Promise.race([
+        chrome.runtime.sendMessage({ type: "FOCUS_OWN_TAB" }),
+        sleep(700)
+      ]);
+    } catch (_) {}
+    input.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+    input.focus({ preventScroll: true });
+    const originalOutline = input.style.outline;
+    input.style.outline = "2px solid #10b981";
+    setTimeout(() => { input.style.outline = originalOutline; }, 1200);
+  }
+
+  async function injectCommandImage(imageUrl) {
+    if (!imageUrl) return { requested: false, injected: false };
+    const response = await fetch(imageUrl, { cache: "no-store" });
+    if (!response.ok) throw new Error(`读取待派发图片失败 (${response.status})`);
+    const blob = await response.blob();
+    const mime = blob.type || "image/png";
+    const ext = mime.includes("jpeg") ? "jpg" : (mime.split("/")[1] || "png").split("+")[0];
+    const file = new File([blob], `aidelink-shot-${Date.now()}.${ext}`, { type: mime });
+    const fileInputs = Array.from(document.querySelectorAll("input[type='file']"));
+    const imageInputs = fileInputs.filter(el => /image|png|jpe?g|webp/i.test(el.accept || ""));
+    const input = (imageInputs.length ? imageInputs : fileInputs)
+      .map(el => {
+        const rect = (el.parentElement || el).getBoundingClientRect();
+        return { el, area: rect.width * rect.height };
+      })
+      .sort((a, b) => b.area - a.area)[0]?.el;
+    if (!input) {
+      throw new Error("页面尚未提供图片上传控件，未派发图片");
+    }
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    input.files = transfer.files;
+    input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    await sleep(900);
+    return { requested: true, injected: true, fileInputCount: fileInputs.length };
+  }
+
+  async function executeWebCommand(command) {
+    const configuredSelectors = Array.isArray(command.prompt_selectors) ? command.prompt_selectors : [];
+    const input = await waitForPromptInput(30000, configuredSelectors);
+    if (!input) throw new Error("页面加载完成后仍未找到提示词输入框");
+    await focusPromptInput(input);
+    const describe = el => ({
+      tag: el.tagName.toLowerCase(),
+      id: el.id || "",
+      className: typeof el.className === "string" ? el.className : "",
+      placeholder: el.getAttribute("placeholder") || "",
+      role: el.getAttribute("role") || "",
+      width: Math.round(el.getBoundingClientRect().width),
+      height: Math.round(el.getBoundingClientRect().height)
+    });
+    if (command.action === "inspect") {
+      const candidates = Array.from(document.querySelectorAll(
+        "textarea, input[type='text'], input:not([type]), [contenteditable='true'], [role='textbox']"
+      )).filter(el => el.offsetWidth > 0 && el.offsetHeight > 0).slice(0, 20).map(describe);
+      const fileInputs = Array.from(document.querySelectorAll("input[type='file']")).slice(0, 20).map(el => ({
+        id: el.id || "",
+        className: typeof el.className === "string" ? el.className : "",
+        name: el.getAttribute("name") || "",
+        accept: el.getAttribute("accept") || "",
+        multiple: !!el.multiple,
+        parentClassName: el.parentElement && typeof el.parentElement.className === "string" ? el.parentElement.className : "",
+        parentText: (el.parentElement && el.parentElement.innerText || "").trim().replace(/\s+/g, " ").slice(0, 160)
+      }));
+      return { matched: describe(input), candidates, fileInputs };
+    }
+    if (command.action === "focus") {
+      const marker = command.focus_text || "聚焦成功";
+      if (!setInputValue(input, marker)) {
+        throw new Error("已找到输入框，但聚焦验证文字写入失败");
+      }
+      await sleep(500);
+      const actual = input.isContentEditable
+        ? (input.innerText || input.textContent || "")
+        : (input.value || "");
+      if (actual !== marker) {
+        throw new Error(`聚焦验证文字未保留（实际 ${actual.length} 字符）`);
+      }
+      return { focused: true, focusTextConfirmed: true, focusText: actual, ...describe(input) };
+    }
+
+    const image = await injectCommandImage(command.image_url || "");
+    const prompt = command.prompt || "";
+    // 图片上传会触发 Dreamina 重建 Prompt 区域。等待上传状态稳定后再取
+    // 新元素，并允许受控组件在一次异步重建后重试，避免写入旧 DOM。
+    if (image.requested) await sleep(3200);
+    let currentInput = await waitForPromptInput(10000, configuredSelectors) || input;
+    let actual = "";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      currentInput = (configuredSelectors.length
+        ? detectConfiguredPromptInput(configuredSelectors)
+        : detectBestPromptInput()) || currentInput;
+      await focusPromptInput(currentInput);
+      if (prompt && !setInputValue(currentInput, prompt)) {
+        throw new Error("已找到输入框，但提示词写入失败");
+      }
+      await sleep(500 + attempt * 500);
+      actual = currentInput.isContentEditable
+        ? (currentInput.innerText || currentInput.textContent || "")
+        : (currentInput.value || "");
+      if (!prompt || actual === prompt) break;
+      await sleep(800);
+    }
+    if (prompt && actual !== prompt) {
+      throw new Error(`网页受控输入框未保留提示词（期望 ${prompt.length} 字符，实际 ${actual.length} 字符）`);
+    }
+    return {
+      focused: true,
+      promptInjected: !prompt || actual === prompt,
+      image,
+      tag: currentInput.tagName.toLowerCase(),
+      placeholder: currentInput.getAttribute("placeholder") || ""
+    };
+  }
+
+  async function pollWebCommand() {
+    const targetId = getAideLinkTargetId();
+    if (!targetId || webCommandBusy) return;
+    webCommandBusy = true;
+    let command = null;
+    try {
+      const next = await fetch(`${WEB_COMMAND_BASE}/next?protocol=3&target_id=${encodeURIComponent(targetId)}`, { cache: "no-store" });
+      if (!next.ok) return;
+      const payload = await next.json();
+      command = payload.command || null;
+      if (!command) return;
+      const details = await executeWebCommand(command);
+      await fetch(`${WEB_COMMAND_BASE}/result`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: command.id, ok: true, details })
+      });
+      showToast(command.action === "focus" ? "AideLink 已聚焦输入框" : "AideLink 已派发图文");
+    } catch (error) {
+      if (command && command.id) {
+        try {
+          await fetch(`${WEB_COMMAND_BASE}/result`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: command.id, ok: false, error: String(error && error.message || error) })
+          });
+        } catch (_) {}
+        showToast(String(error && error.message || error), true);
+      }
+    } finally {
+      webCommandBusy = false;
+    }
+  }
+
+  setInterval(pollWebCommand, 900);
+  setTimeout(pollWebCommand, 300);
+
 })();

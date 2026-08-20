@@ -32,7 +32,6 @@ $serverFiles = @(
     "ui*.xml", "window_dump.xml", "app_ui*.xml"
     "project_map.json"
     "startup_error.txt", "startup_output.txt", "after_clean_build.txt", "after_tap.txt"
-    "mascot_tray_content.txt"
     "notification_watcher_state.json"
     "codex_pre_fix_20260702.patch.txt"
     "all_logcat.txt", "full_logcat*.txt", "logcat.txt"

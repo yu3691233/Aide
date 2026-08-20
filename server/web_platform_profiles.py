@@ -1,0 +1,135 @@
+"""Reusable DOM/CDP hints for supported web-injection platforms.
+
+These are platform rules, not account data. Account-specific browser/profile/URL
+information remains in ``state/web_targets.json``.
+"""
+
+from __future__ import annotations
+
+from html.parser import HTMLParser
+from typing import Any, Dict, Optional
+from urllib.parse import urlparse
+
+
+PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
+    "jimeng": {
+        "domains": ("jimeng.jianying.com", "jimeng.com"),
+        "prompt_selectors": (
+            "input.prompt-input-ZAmc58",
+            "input.input-GtpbNd",
+            "input[placeholder*='输入文字，描述你想创作的画面内容']",
+            "input[placeholder*='描述你想创作的画面内容']",
+            "input.prompt-input-KcV3eA",
+            "input[placeholder='Describe the video you\'re imagining']",
+            "textarea.prompt-textarea-VmuAIn",
+            "textarea.lv-textarea.textarea-mt3YJE",
+            "textarea[placeholder*='Describe']",
+            "textarea",
+            "[contenteditable='true']",
+        ),
+        "model_selectors": ("[role='combobox']", "button"),
+        "mode_selectors": ("[role='tab']", "button"),
+        "load_markers": ("textarea", "prompt-textarea", "生成", "Generate"),
+        "uia_prompt_terms": (
+            "输入文字，描述你想创作的画面内容",
+            "描述你想创作的画面内容",
+        ),
+        "duration_min_sec": 5,
+        "duration_max_sec": 10,
+        "duration_control": "manual",
+    },
+    "flow": {
+        "domains": ("labs.google", "labs.google.com"),
+        "prompt_selectors": (
+            "textarea",
+            "textarea[placeholder*='prompt' i]",
+            "[contenteditable='true']",
+            "[role='textbox']",
+        ),
+        "model_selectors": ("[role='combobox']", "button"),
+        "mode_selectors": ("[role='tab']", "button"),
+        "load_markers": ("textarea", "Flow", "prompt"),
+        "uia_prompt_terms": (
+            "您希望创作什么内容",
+            "what would you like to create",
+        ),
+        "duration_min_sec": 4,
+        "duration_max_sec": 10,
+        "duration_control": "prompt",
+    },
+    "dreamina": {
+        "domains": ("dreamina.capcut.com", "dreamina.com"),
+        "prompt_selectors": (
+            "textarea",
+            "textarea[placeholder*='prompt' i]",
+            "[contenteditable='true']",
+            "[role='textbox']",
+        ),
+        "model_selectors": ("[role='combobox']", "button"),
+        "mode_selectors": ("[role='tab']", "button"),
+        "load_markers": ("textarea", "Dreamina", "prompt"),
+        "duration_min_sec": 5,
+        "duration_max_sec": 5,
+        "duration_control": "fixed",
+    },
+}
+
+
+def profile_for_url(url: str) -> Optional[Dict[str, Any]]:
+    host = (urlparse(str(url or "")).hostname or "").lower()
+    for key, profile in PLATFORM_PROFILES.items():
+        if any(host == domain or host.endswith("." + domain) for domain in profile["domains"]):
+            return {"id": key, **profile}
+    return None
+
+
+class _PromptElementParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.elements = []
+
+    def handle_starttag(self, tag, attrs):
+        values = {str(key).lower(): str(value or "") for key, value in attrs}
+        if tag.lower() in {"input", "textarea"} or values.get("contenteditable", "").lower() == "true":
+            self.elements.append({"tag": tag.lower(), "attrs": values})
+
+
+def parse_prompt_element(source: str) -> Dict[str, Any]:
+    """Turn pasted Prompt HTML into stable DOM and UIA matching hints."""
+    parser = _PromptElementParser()
+    parser.feed(str(source or "").strip())
+    if not parser.elements:
+        raise ValueError("没有解析到 input、textarea 或 contenteditable 输入元素")
+    selectors = []
+    all_classes = []
+    placeholders = []
+    for element in parser.elements:
+        tag = element["tag"]
+        attrs = element["attrs"]
+        placeholder = attrs.get("placeholder", "").strip()
+        element_id = attrs.get("id", "").strip()
+        classes = [item for item in attrs.get("class", "").split() if item]
+        all_classes.extend(classes)
+        if placeholder:
+            placeholders.append(placeholder)
+            escaped = placeholder.replace("\\", "\\\\").replace("'", "\\'")
+            selectors.append(f"{tag}[placeholder='{escaped}']")
+        if element_id:
+            selectors.append(f"{tag}#{element_id}")
+        semantic_classes = sorted(
+            classes,
+            key=lambda value: ("prompt" not in value.lower(), tag not in value.lower(), len(value)),
+        )
+        selectors.extend(f"{tag}.{value}" for value in semantic_classes[:3])
+        if not placeholder and not element_id and not classes:
+            selectors.append(f"[contenteditable='true']" if attrs.get("contenteditable", "").lower() == "true" else tag)
+    primary = parser.elements[0]
+    primary_placeholder = primary["attrs"].get("placeholder", "").strip()
+    return {
+        "prompt_element_tag": primary["tag"],
+        "prompt_placeholder": primary_placeholder,
+        "prompt_classes": list(dict.fromkeys(all_classes)),
+        "prompt_selectors": list(dict.fromkeys(selectors)),
+        "uia_prompt_terms": list(dict.fromkeys(placeholders)),
+        "selector": selectors[0],
+    }

@@ -7,10 +7,12 @@ PyGetWindow==0.0.9
 PyAutoGUI==0.9.54
 pywebview==6.2.1
 comtypes==1.4.16
+uiautomation==2.0.29
 zeroconf==0.149.16
 paramiko==5.0.0
 watchdog==6.0.0
 requests==2.32.3
+websocket-client==1.8.0
 numpy==2.2.6
 windows-capture==2.0.0
 pyaxmlparser==0.3.31

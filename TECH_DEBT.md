@@ -36,7 +36,7 @@
 | ID | 状态 | 技术债 | 位置 | 建议动作 |
 |---|---|---|---|---|
 | P2-001 | ⚠️ | JSON 读取逻辑可能仍有重复 | `server/` | 与 P0-002 共用：剩余直接 `json.load/dump` 多为 HTTP 序列化、模型响应解析或一次性迁移代码，已不再写状态文件 |
-| P2-002 | ⚠️ | `mascot.py` 与 `mascot_tray.py` 可能仍重复 | `server/` | 已抽共享基类 `mascot_core.MascotBase`，两者继承关系清晰；现仅剩不同入口（无托盘 vs 系统托盘），属设计差异而非重复代码 |
+| P2-002 | ✅ | 桌宠系统与 `mascot.py`/`mascot_tray.py` 已彻底移除 | `server/` | 移除桌宠动画与独立托盘代码及相关素材，降低维护与置顶窗口开销 |
 | P2-003 | ❌ | `call_co_workers.py` 串行调用多个 AI | `server/call_co_workers.py` | 增加超时、失败降级，必要时并发；当前仍是裸 `ask_assistant` 串行调用 |
 | P2-004 | ⚠️ | 子进程调用退出码/错误处理需复查 | `server/` | 大部分 `subprocess.run/Popen` 已捕获 `stdout/stderr`，但 `bridge_watchdog.py`、`floating_window_app.py` 中部分 `Popen` 仍仅 `DEVNULL`，需结合现有 watchdog 与日志策略复查 |
 | P2-005 | ⚠️ | `shell=True` 使用需复查 | `server/` | 仅 `server/routes/ide_routes.py` 的 OpenCode Web 启动 1 处使用 `shell=True`，命令拼接受 `project_dir` 影响；其余均已使用参数列表 |

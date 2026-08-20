@@ -6,6 +6,7 @@ if _server_dir not in sys.path:
 
 from flask import Blueprint, request, jsonify, Response
 import json
+import socket
 import time
 from paths import CONFIG_FILE
 from json_utils import safe_read_json, safe_write_json
@@ -344,3 +345,148 @@ def debug_notify():
         "title": "🔔 调试通知",
     })
     return jsonify({"ok": True, "message": "Debug event published"})
+
+
+@misc_bp.route('/api/media/copy-image', methods=['POST'])
+def api_copy_image():
+    payload = request.get_json(silent=True) or {}
+    image_path = (payload.get('image_path') or '').strip()
+    if not image_path:
+        return jsonify({'ok': False, 'error': 'image_path required'}), 400
+    try:
+        from media_watcher import set_image_to_clipboard
+        ok = set_image_to_clipboard(image_path)
+        if ok:
+            return jsonify({'ok': True, 'message': 'image copied to clipboard'})
+        return jsonify({'ok': False, 'error': 'failed to set image to clipboard'}), 500
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
+# ------------------------------------------------------------
+
+
+# ------------------------------------------------------------
+# 动态 Web 标定目标与精准派发 API
+# ------------------------------------------------------------
+WEB_TARGETS_FILE = Path(__file__).parent.parent / "state" / "web_targets.json"
+
+def _read_web_targets():
+    return safe_read_json(WEB_TARGETS_FILE, default=[])
+
+def _write_web_targets(data):
+    safe_write_json(WEB_TARGETS_FILE, data)
+
+@misc_bp.route('/api/web-targets', methods=['GET'])
+def api_get_web_targets():
+    return jsonify({"ok": True, "targets": _read_web_targets()})
+
+
+@misc_bp.route('/api/web-targets/register', methods=['POST'])
+def api_register_web_target():
+    payload = request.get_json(silent=True) or {}
+    target_id = str(payload.get("id") or "").strip() or f"target_{int(time.time()*1000)%100000}"
+    name = str(payload.get("name") or payload.get("window_title") or "Web 输入框").strip()
+    try:
+        from media_watcher import _disambiguate_target_name
+        name = _disambiguate_target_name(name, payload.get("hwnd", 0), payload.get("process_name", ""), payload.get("window_title", ""), _read_web_targets())
+    except Exception:
+        pass
+
+    existing = next((item for item in _read_web_targets() if item.get("id") == target_id), {})
+    target = {
+        **existing,
+        "id": target_id,
+        "name": name,
+        "window_title": payload.get("window_title") or existing.get("window_title") or name,
+        "process_name": payload.get("process_name") or existing.get("process_name") or "",
+        "hwnd": payload.get("hwnd") or existing.get("hwnd") or 0,
+        "browser_executable": payload.get("browser_executable") or existing.get("browser_executable") or "",
+        "browser_user_data_dir": payload.get("browser_user_data_dir") or existing.get("browser_user_data_dir") or "",
+        "browser_profile_directory": payload.get("browser_profile_directory") or existing.get("browser_profile_directory") or "",
+        # launch_url 保留完整路径及 query string；兼容扩展旧字段 url。
+        "launch_url": payload.get("launch_url") or payload.get("url") or "",
+        "download_dir": payload.get("download_dir") or str(Path.home() / "Downloads"),
+        "pct_x": float(payload.get("pct_x") or 0.5),
+        "pct_y": float(payload.get("pct_y") or 0.5),
+        "selector": payload.get("selector") or "",
+        "prompt_selectors": payload.get("prompt_selectors") or existing.get("prompt_selectors") or [],
+        "prompt_element_tag": payload.get("prompt_element_tag") or "",
+        "prompt_placeholder": payload.get("prompt_placeholder") or "",
+        "prompt_classes": payload.get("prompt_classes") or [],
+        "uia_prompt_terms": payload.get("uia_prompt_terms") or [],
+        "focus_verified": bool(payload.get("focus_verified")),
+        "calibration_status": payload.get("calibration_status") or ("verified" if payload.get("focus_verified") else existing.get("calibration_status") or ""),
+        "url": payload.get("url") or "",
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")
+    }
+    try:
+        from web_platform_profiles import profile_for_url
+        profile = profile_for_url(target["launch_url"]) or {}
+        target["platform_id"] = profile.get("id") or existing.get("platform_id") or "custom"
+        target["platform_config_id"] = profile.get("id") or existing.get("platform_config_id") or "custom"
+    except Exception:
+        pass
+
+    targets = _read_web_targets()
+    targets = [t for t in targets if t.get("id") != target_id]
+    targets.insert(0, target)
+    targets = targets[:20]
+    _write_web_targets(targets)
+    try:
+        with socket.create_connection(("127.0.0.1", 51231), timeout=0.25) as client:
+            client.sendall(b"reload_web_targets")
+    except OSError:
+        pass
+    return jsonify({"ok": True, "target": target, "targets": targets})
+
+@misc_bp.route('/api/web-targets/calibrate', methods=['POST'])
+def api_calibrate_web_target():
+    payload = request.get_json(silent=True) or {}
+    timeout_sec = float(payload.get("timeout") or 8.0)
+    try:
+        from media_watcher import start_native_calibration
+        res = start_native_calibration(timeout_sec=timeout_sec)
+        if not res.get("ok"):
+            return jsonify(res), 400
+
+        target = res["target"]
+        targets = _read_web_targets()
+        targets.insert(0, target)
+        # 最多保留 20 个标定记录
+        targets = targets[:20]
+        _write_web_targets(targets)
+        return jsonify({"ok": True, "target": target, "targets": targets})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
+@misc_bp.route('/api/web-targets/delete', methods=['POST'])
+def api_delete_web_target():
+    payload = request.get_json(silent=True) or {}
+    target_id = str(payload.get("id") or "").strip()
+    targets = _read_web_targets()
+    targets = [t for t in targets if t.get("id") != target_id]
+    _write_web_targets(targets)
+    return jsonify({"ok": True, "targets": targets})
+
+@misc_bp.route('/api/web-targets/inject', methods=['POST'])
+def api_inject_to_target():
+    payload = request.get_json(silent=True) or {}
+    target_id = payload.get("target_id")
+    target = payload.get("target")
+    prompt = payload.get("prompt") or ""
+    image_path = payload.get("image_path")
+
+    if not target and target_id:
+        targets = _read_web_targets()
+        target = next((t for t in targets if t.get("id") == target_id), None)
+
+    if not target:
+        return jsonify({"ok": False, "error": "未指定目标或目标不存在"}), 400
+
+    try:
+        from media_watcher import inject_to_native_target
+        res = inject_to_native_target(target, prompt=prompt, image_path=image_path)
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500

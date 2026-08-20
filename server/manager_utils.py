@@ -99,7 +99,7 @@ def kill_existing_processes(exclude_pid=None):
 
     owned_markers = (
         "bridge_watchdog.py", "phone_chat_bridge.py", "manager.py",
-        "manager_tray.py", "tray_app.py", "mascot_tray.py",
+        "manager_tray.py", "tray_app.py",
         "manager_process.py", "start_manager.py",
     )
 

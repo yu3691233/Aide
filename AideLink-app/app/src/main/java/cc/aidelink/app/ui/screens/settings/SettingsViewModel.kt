@@ -132,11 +132,7 @@ class SettingsViewModel @Inject constructor(
         initialValue = false
     )
 
-    val terminalFontSize = settingsRepository.terminalFontSize.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5000),
-        initialValue = 13f
-    )
+
 
     val localProxyEnabled = settingsRepository.localProxyEnabled.stateIn(
         scope = viewModelScope,
@@ -313,11 +309,7 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun setTerminalFontSize(size: Float) {
-        viewModelScope.launch {
-            settingsRepository.setTerminalFontSize(size)
-        }
-    }
+
 
     fun setLocalProxyEnabled(enabled: Boolean) {
         viewModelScope.launch {

@@ -164,13 +164,20 @@ def _ide_window_rect(executable_path):
 
 
 def _is_foreground_ide(ides, foreground_path=None):
-    """Whether the foreground executable matches an enabled, running IDE."""
+    """Whether the foreground executable matches an enabled, running IDE or a Web browser."""
     actual_path = os.path.normcase(os.path.abspath(
         foreground_path if foreground_path is not None else _foreground_process_path()
     )) if (foreground_path is not None or os.name == "nt") else ""
     if not actual_path:
         return False
-    actual_name = os.path.basename(actual_path)
+    actual_name = os.path.basename(actual_path).lower()
+
+    # 1. 如果前台是浏览器 (Chrome/Edge/Brave/Firefox 等)，且当前项目支持 Web 或用户在 Web 交互，保持置顶
+    browser_names = {"chrome.exe", "msedge.exe", "brave.exe", "firefox.exe"}
+    if actual_name in browser_names:
+        return True
+
+    # 2. 检查 IDE
     for ide in ides or []:
         if not ide.get("running"):
             continue
@@ -178,10 +185,9 @@ def _is_foreground_ide(ides, foreground_path=None):
         if not target:
             continue
         target_path = os.path.normcase(os.path.abspath(target))
-        if actual_path == target_path or actual_name == os.path.basename(target_path):
+        if actual_path == target_path or actual_name == os.path.basename(target_path).lower():
             return True
     return False
-
 
 # ctypes: 在模块加载时一次性配置函数签名，避免拖动过程中频繁重绑 argtypes
 # 触发原生层异常。同时提供 IsWindow 以校验跨 DPI 拖动时根窗口句柄是否仍然有效。
@@ -374,6 +380,7 @@ PROMPT_CATEGORY_TO_CLASSIFICATION_TYPE = {
 }
 QUICK_REPLIES_FILE = Path(__file__).resolve().parent / "state" / "floating_quick_replies.json"
 WINDOW_STATE_FILE = Path(__file__).resolve().parent / "state" / "floating_window_state.json"
+WEB_TARGETS_STATE_FILE = Path(__file__).resolve().parent / "state" / "web_targets.json"
 # 记录浮窗启动时获取 Codex 额度的时间戳，10 分钟内重启不重复获取。
 QUOTA_LAST_FETCH_FILE = Path(__file__).resolve().parent / "state" / "floating_window_quota_last_fetch.json"
 QUOTA_STARTUP_FETCH_INTERVAL = 600
@@ -626,6 +633,11 @@ def build_home_model(payload):
                 "updated_at": task.get("updated_at") or task.get("created_at") or "",
                 "content_kind": (task.get("metadata") or {}).get("content_kind") or "task",
                 "version": task.get("app_version") or task.get("version") or task.get("git_version") or "",
+                "task_type": task.get("task_type") or (task.get("metadata") or {}).get("task_type") or "",
+                "metadata": task.get("metadata") or {},
+                "image_path": task.get("image_path") or (task.get("metadata") or {}).get("image_path") or "",
+                "prompt": task.get("prompt") or (task.get("metadata") or {}).get("prompt") or "",
+                "dialogue": task.get("dialogue") or (task.get("metadata") or {}).get("dialogue") or "",
             }
             for task in tasks
         ],
@@ -750,6 +762,18 @@ class FloatingWindowApp:
 
         self.tk = tk
         self.refresh_seconds = refresh_seconds
+        self.thumbnail_cache = {}
+        self.archived_shots_collapsed = True
+        self.auto_bind_enabled = False
+        self.calibration_mode_enabled = False
+        self._calib_thread = None
+        self._calib_stop_event = None
+        self.shot_target_bindings = {}
+        self.web_targets = self._load_web_targets()
+        self.selected_target_id = self.web_targets[0]["id"] if self.web_targets else None
+        self.auto_harvest_enabled = False
+        self._harvest_thread = None
+        self._harvest_stop_event = None
         self.drag_start = (0, 0)
         self.drag_moved = False
         self.is_dragging = False
@@ -998,7 +1022,7 @@ class FloatingWindowApp:
         tabs.pack(fill="x", pady=(0, 3))
         self.tab_buttons = {}
         self.tab_lines = {}
-        for key, label in (("create", "创建任务"), ("manage", "任务管理"), ("tools", "工具")):
+        for key, label in (("create", "创建任务"), ("manage", "任务管理"), ("web", "Web 注入"), ("tools", "工具")):
             cell = tk.Frame(tabs, bg=bg)
             cell.pack(side="left", fill="x", expand=True)
             button = tk.Button(
@@ -1296,6 +1320,19 @@ class FloatingWindowApp:
         canvas.bind("<Button-1>", lambda _event: command())
         return canvas
 
+    def _web_mode_button(self, parent, selected):
+        s = self.ui_scale
+        width, height = max(1, round(30 * s)), max(1, round(30 * s))
+        canvas = self.tk.Canvas(parent, width=width, height=height, bg=parent.cget("bg"), highlightthickness=0, cursor="hand2")
+        bg_fill = "#eff6ff" if selected else "#ffffff"
+        border_col = "#0867f2" if selected else "#dbe2ea"
+        self._draw_round_rect(canvas, 1, 1, width - 1, height - 1, round(8 * s), fill=bg_fill, outline=border_col)
+        icon_img = self.icons.get("globe", 15, "#0867f2" if selected else "#526078")
+        canvas._icon = icon_img
+        canvas.create_image(width / 2, height / 2, image=icon_img)
+        canvas.bind("<Button-1>", lambda _event: self.select_ide("web"))
+        return canvas
+
     def _ide_button(self, parent, ide, selected):
         s = self.ui_scale
         width, height = max(1, round(30 * s)), max(1, round(30 * s))
@@ -1356,12 +1393,33 @@ class FloatingWindowApp:
             card_outline = "#e1e6ed"
         s = self.ui_scale
         self._draw_round_rect(canvas, 1, 1, width - 1, height - 1, round(12 * s), fill="#ffffff", outline=card_outline, tags="card-hit")
+        metadata = task.get("metadata") or {}
+        img_path = metadata.get("image_path")
+        thumb_img = None
+        s = self.ui_scale
+        if img_path and os.path.exists(img_path):
+            if img_path not in self.thumbnail_cache:
+                try:
+                    from PIL import Image, ImageTk
+                    with Image.open(img_path) as im:
+                        im_copy = im.copy()
+                        # 缩略图是分镜卡片的主要识别信息，原来的 48x72 在宽浮窗里
+                        # 只占很小一块；放大后仍保持原图比例，避免拉伸变形。
+                        im_copy.thumbnail((round(78 * s), round(106 * s)))
+                        self.thumbnail_cache[img_path] = ImageTk.PhotoImage(im_copy)
+                except Exception:
+                    pass
+            thumb_img = self.thumbnail_cache.get(img_path)
+
         body = _clean_task_text(task.get("text") or task.get("title")) or "无内容"
         show_test_checkbox = (
             _task_group_name(task) == "待测试"
             and self.test_selection_mode
         )
         body_x = round(32 * s) if show_test_checkbox else round(12 * s)
+        if thumb_img:
+            canvas.create_image(body_x + round(39 * s), height // 2, image=thumb_img, tags="card-hit")
+            body_x += round(90 * s)
         # 任务内容区域只显示任务要求：右侧留白仅容纳复制/派发按钮，
         # 不再绘制版本号徽章与 IDE/状态/进度行，让正文占满卡片。
         canvas.create_text(body_x, round(9 * s), text=body, fill="#20293a", anchor="nw", width=max(round(130 * s), width - body_x - round(52 * s)), font=("Microsoft YaHei UI", 9), tags="card-hit")
@@ -1377,10 +1435,11 @@ class FloatingWindowApp:
         # 待测试卡片右侧图标是"原任务重新派发"；"派发测试"只放在展开操作里。
         dispatch_action = "dispatch"
         dispatch_label = "派发"
+        action_y = max(round(18 * s), height // 2 - round(22 * s))
         actions = (
-            (("复制", "copy", round(14 * s)), ("已完成", "confirm_done", round(36 * s)), (dispatch_label, dispatch_action, round(58 * s)))
+            (("复制", "copy", action_y), ("已完成", "confirm_done", action_y + round(22 * s)), (dispatch_label, dispatch_action, action_y + round(44 * s)))
             if _task_group_name(task) == "待测试"
-            else (("复制", "copy", round(14 * s)), (dispatch_label, dispatch_action, round(36 * s)))
+            else (("复制", "copy", action_y), (dispatch_label, dispatch_action, action_y + round(22 * s)))
         )
         action_images = []
         for action, action_name, center_y in actions:
@@ -1447,7 +1506,10 @@ class FloatingWindowApp:
         # 最小高度 76*s（原 68*s）：
         # - 待测试卡片派发按钮 center_y=58*s，热区 ±12*s，rect 底部 70*s；
         #   最小高度 76*s 让卡片底部留 6*s 余量，修复"派发按钮挡住卡片边框"。
-        return max(round(76 * s), round(44 * s) + round(lines * 16 * s))
+        metadata = task.get("metadata") or {}
+        # 图片卡片按缩略图高度决定卡片高度，避免图片上、下留下大块空白。
+        min_h = round(120 * s) if metadata.get("image_path") else round(76 * s)
+        return max(min_h, round(44 * s) + round(lines * 16 * s))
 
     def _task_card_height(self, task):
         height = self._task_base_height(task)
@@ -1458,7 +1520,19 @@ class FloatingWindowApp:
         return height
 
     @staticmethod
+    @staticmethod
     def _expanded_actions(task):
+        metadata = task.get("metadata") or {}
+        if metadata.get("task_type") == "media_shot" or task.get("task_type") == "media_shot":
+            return (
+                ("copy_image", "复制图片"),
+                ("copy_prompt", "复制Prompt"),
+                ("copy_dialogue", "复制台词"),
+                ("inject_web", "注入网页"),
+                ("harvest_download", "监听下载"),
+                ("complete", "已完成"),
+                ("delete", "删除"),
+            )
         actions = [
             ("edit", "编辑"),
             ("smart_prompt", "智能提示词"),
@@ -1827,6 +1901,2267 @@ class FloatingWindowApp:
                 )
                 button.pack(fill="x", padx=9, pady=(0, 3))
 
+    def _load_web_targets(self):
+        try:
+            if WEB_TARGETS_STATE_FILE.exists():
+                with open(WEB_TARGETS_STATE_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    return data if isinstance(data, list) else []
+        except Exception:
+            pass
+        return []
+
+    def _save_web_targets(self):
+        try:
+            WEB_TARGETS_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(WEB_TARGETS_STATE_FILE, "w", encoding="utf-8") as f:
+                json.dump(self.web_targets, f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            print(f"[WARN] Save web targets failed: {e}")
+
+
+    def toggle_global_auto_harvest(self):
+        self.auto_harvest_enabled = not getattr(self, "auto_harvest_enabled", False)
+        if self.auto_harvest_enabled:
+            self._start_global_harvest_daemon()
+            self._set_status("🟢 自动监听已开启：网页下载视频将自动按顺序归集入库！", "#239957", 2500)
+        else:
+            self._stop_global_harvest_daemon()
+            self._set_status("⚪ 自动监听已关闭", "#64748b", 1500)
+        self._render(self.current_model)
+
+    def _start_global_harvest_daemon(self):
+        import threading
+        if getattr(self, "_harvest_stop_event", None):
+            self._harvest_stop_event.set()
+
+        self._harvest_stop_event = threading.Event()
+        stop_ev = self._harvest_stop_event
+
+        def _daemon_loop():
+            import time
+            from media_watcher import media_shot_video_path, watch_and_harvest_download
+            while not stop_ev.is_set():
+                model = getattr(self, "current_model", {}) or {}
+                all_tasks = getattr(self, "_raw_tasks_with_media", model.get("tasks", []))
+                shot_tasks = [
+                    t for t in all_tasks
+                    if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")
+                ]
+                pending_shot = next((t for t in shot_tasks if str(t.get("status") or "").lower() not in {"done", "completed", "已完成"}), None)
+
+                if not pending_shot:
+                    time.sleep(2.0)
+                    continue
+
+                meta = pending_shot.get("metadata") or {}
+                shot_idx = meta.get("shot_index") or 1
+                target_path = str(media_shot_video_path(shot_idx))
+
+                try:
+                    res = watch_and_harvest_download(target_path, timeout_sec=3, min_mtime=time.time() - 300.0)
+                    if res.get("ok"):
+                        tid = pending_shot.get("task_id") or pending_shot.get("id")
+                        try:
+                            from shared_runtime import runtime
+                            runtime.confirm_task_done(tid, is_manual=True)
+                        except Exception:
+                            try:
+                                from shared_runtime import runtime
+                                runtime.update_task(tid, status="done", _skip_status_check=True)
+                            except Exception:
+                                pass
+                        self.root.after(0, lambda idx=shot_idx: (
+                            self._set_status(f"🎉 镜头 {idx} 视频已自动归集完成！", "#239957", 3000),
+                            self.refresh()
+                        ))
+                except Exception:
+                    pass
+
+                time.sleep(1.0)
+
+        t = threading.Thread(target=_daemon_loop, daemon=True, name="aide-auto-harvest")
+        t.start()
+        self._harvest_thread = t
+
+    def _stop_global_harvest_daemon(self):
+        if getattr(self, "_harvest_stop_event", None):
+            self._harvest_stop_event.set()
+            self._harvest_stop_event = None
+
+    def _select_web_target(self, target_id):
+        self.selected_target_id = target_id
+        self._render(self.current_model)
+
+    def _delete_web_target(self, target_id):
+        self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target_id]
+        self._save_web_targets()
+        if self.selected_target_id == target_id:
+            self.selected_target_id = self.web_targets[0]["id"] if self.web_targets else None
+        self._render(self.current_model)
+
+    def _start_native_calibration_flow(self):
+        self._set_status("🎯 标定已就绪：请点击目标网页输入框...", "#0867f2", 12000)
+        import threading
+        def _do():
+            try:
+                from media_watcher import start_native_calibration
+                res = start_native_calibration(timeout_sec=12.0)
+                if res.get("ok"):
+                    target = res["target"]
+                    # 1. 立即写入本地配置
+                    self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
+                    self.web_targets.insert(0, target)
+                    self.web_targets = self.web_targets[:20]
+                    self._save_web_targets()
+                    self.selected_target_id = target.get("id")
+
+                    # 2. 同步通知服务端持久化
+                    try:
+                        import urllib.request, json
+                        req = urllib.request.Request(
+                            f"{BRIDGE_URL.rstrip('/')}/api/web-targets/register",
+                            data=json.dumps(target).encode("utf-8"),
+                            headers={"Content-Type": "application/json"}
+                        )
+                        urllib.request.urlopen(req, timeout=3)
+                    except Exception:
+                        pass
+
+                    self.root.after(0, lambda: (
+                        self._set_status(f"🎯 成功标定: {target.get('name', '')[:18]}", "#239957", 2500),
+                        self._render(self.current_model)
+                    ))
+                else:
+                    self.root.after(0, lambda: self._set_status(res.get("error", "标定未完成"), "#b42318", 2500))
+            except Exception as e:
+                self.root.after(0, lambda: self._set_status(f"标定异常: {e}", "#b42318", 2500))
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _dispatch_to_calibrated_target(self, prompt, image_path, target):
+        if not target:
+            self._set_status("请先在顶部标定或选择一个目标输入框", "#b42318", 2000)
+            return
+        self._set_status(f"正在向 {target.get('name', '')[:14]} 派发图文...", "#0867f2", 2000)
+        import threading
+        def _do():
+            try:
+                from media_watcher import inject_to_native_target
+                res = inject_to_native_target(target, prompt=prompt, image_path=image_path)
+                if res.get("ok"):
+                    self.root.after(0, lambda: self._set_status("✅ 派发成功！已注入图文到输入框", "#239957", 2500))
+                else:
+                    self.root.after(0, lambda: self._set_status(f"派发失败: {res.get('error', '')}", "#b42318", 2500))
+            except Exception as e:
+                self.root.after(0, lambda: self._set_status(f"派发异常: {e}", "#b42318", 2500))
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _toggle_archived_shots(self):
+        self.archived_shots_collapsed = not getattr(self, "archived_shots_collapsed", True)
+        self._render(self.current_model)
+
+    def _show_bind_shot_menu(self, target_obj):
+        model = getattr(self, "current_model", {}) or {}
+        all_tasks = getattr(self, "_raw_tasks_with_media", model.get("tasks", []))
+        shot_tasks = [
+            t for t in all_tasks
+            if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")
+        ]
+        if not shot_tasks:
+            self._set_status("当前没有可绑定的分镜任务", "#b42318", 1500)
+            return
+
+        menu = self.tk.Menu(self.root, tearoff=False)
+        t_id = target_obj.get("id")
+        t_name = target_obj.get("name") or "目标"
+
+        for task in shot_tasks:
+            title = task.get("title") or "分镜"
+            tid = task.get("task_id") or task.get("id")
+            is_bound = self.shot_target_bindings.get(tid) == t_id
+            label = f"{'✓ ' if is_bound else '  '}{title}"
+
+            def _bind(task_id_val=tid):
+                self.shot_target_bindings[task_id_val] = t_id
+                self._set_status(f"已将 {title} 绑定给 {t_name}", "#239957", 2000)
+                self._render(self.current_model)
+
+            menu.add_command(label=label, command=_bind)
+
+        menu.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+
+    def _batch_dispatch_bound_shots(self):
+        bindings = getattr(self, "shot_target_bindings", {})
+        if not bindings:
+            self._set_status("请先在目标账号右侧点击 [🔗 绑定任务] 关联分镜", "#b42318", 2200)
+            return
+
+        model = getattr(self, "current_model", {}) or {}
+        all_tasks = getattr(self, "_raw_tasks_with_media", model.get("tasks", []))
+        shot_tasks = {
+            (t.get("task_id") or t.get("id")): t
+            for t in all_tasks
+            if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")
+        }
+
+        targets_map = {t["id"]: t for t in (self.web_targets or [])}
+        dispatched_count = 0
+        failures = []
+        ordered_task_ids = [
+            (t.get("task_id") or t.get("id"))
+            for t in all_tasks
+            if (t.get("task_id") or t.get("id")) in bindings
+        ]
+        ordered_task_ids.extend(tid for tid in bindings if tid not in ordered_task_ids)
+
+        self._set_status(f"准备依次派发 {len(ordered_task_ids)} 个分镜...", "#7c3aed", 3000)
+
+        import threading
+        def _do_batch():
+            nonlocal dispatched_count
+            total = len(ordered_task_ids)
+            for index, tid in enumerate(ordered_task_ids, start=1):
+                tgt_id = bindings.get(tid)
+                task = shot_tasks.get(tid)
+                target = targets_map.get(tgt_id)
+                if task and target:
+                    meta = task.get("metadata") or {}
+                    p = task.get("prompt") or meta.get("prompt") or ""
+                    im = task.get("image_path") or meta.get("image_path") or ""
+                    target_name = target.get("name") or "目标"
+                    self.root.after(0, lambda i=index, n=target_name: self._set_status(
+                        f"正在依次派发 {i}/{total}: {n}", "#7c3aed", 5000
+                    ))
+                    try:
+                        from media_watcher import inject_to_native_target
+                        res = inject_to_native_target(target, prompt=p, image_path=im)
+                        if res.get("ok"):
+                            dispatched_count += 1
+                        else:
+                            failures.append(f"{target_name}: {res.get('error') or '未确认完成'}")
+                        time.sleep(0.4)
+                    except Exception as e:
+                        failures.append(f"{target_name}: {e}")
+                        print(f"[BATCH-DISPATCH] Error on {tid}: {e}")
+                else:
+                    failures.append(f"{tid}: 绑定的分镜或目标不存在")
+
+            if failures:
+                summary = f"依次派发完成：成功 {dispatched_count}/{total}；失败 {len(failures)} 个：{failures[0]}"
+                color = "#b42318"
+            else:
+                summary = f"✅ 依次派发完成：{dispatched_count}/{total} 个页面均已确认写入"
+                color = "#239957"
+            self.root.after(0, lambda text=summary, fg=color: (
+                self._set_status(text, fg, 6000),
+                self.refresh()
+            ))
+
+        threading.Thread(target=_do_batch, daemon=True).start()
+
+    def _copy_single_image(self, image_path):
+        if not image_path or not os.path.exists(image_path):
+            self._set_status("图片文件不存在", "#b42318", 1500)
+            return
+        try:
+            from media_watcher import set_image_to_clipboard
+            if set_image_to_clipboard(image_path):
+                self._set_status("✅ 图片已写入剪贴板 (去页面按 Ctrl+V 粘贴)", "#239957", 2500)
+            else:
+                self._set_status("写入图片剪贴板失败", "#b42318", 1500)
+        except Exception as e:
+            self._set_status(f"复制异常: {e}", "#b42318", 1500)
+
+    def _copy_single_text(self, text, success_msg="已复制"):
+        if not text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+        self._set_status(f"✅ {success_msg}", "#239957", 1500)
+
+
+    def toggle_auto_bind(self):
+        self.auto_bind_enabled = not getattr(self, "auto_bind_enabled", False)
+        if self.auto_bind_enabled:
+            self._do_auto_bind_distribution()
+            self._set_status("🟢 自动绑定已开启：未完成分镜已自动轮询分配给有额度目标！", "#239957", 2500)
+        else:
+            self.shot_target_bindings.clear()
+            self._set_status("⚪ 自动绑定已关闭：已清空自动绑定", "#64748b", 1500)
+        self._render(self.current_model)
+
+    def _do_auto_bind_distribution(self):
+        """将未完成的分镜按顺序自动轮询分配给所有有额度的目标账号。"""
+        # 1. 过滤出有额度的目标
+        eligible_targets = [
+            t for t in (self.web_targets or [])
+            if t.get("quota_status", "has_quota") != "no_quota"
+        ]
+        if not eligible_targets:
+            self._set_status("没有可用的有额度目标账号", "#b42318", 2000)
+            return
+
+        # 2. 找到所有未完成的分镜
+        model = getattr(self, "current_model", {}) or {}
+        all_tasks = getattr(self, "_raw_tasks_with_media", model.get("tasks", []))
+        shot_tasks = [
+            t for t in all_tasks
+            if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")
+        ]
+        active_shots = [t for t in shot_tasks if str(t.get("status") or "").lower() not in {"done", "completed", "已完成"}]
+
+        self.shot_target_bindings.clear()
+        for idx, shot in enumerate(active_shots):
+            tid = shot.get("task_id") or shot.get("id")
+            target = eligible_targets[idx % len(eligible_targets)]
+            self.shot_target_bindings[tid] = target.get("id")
+
+    def _toggle_target_quota(self, target_id):
+        """切换目标的有/无额度状态。"""
+        for t in (self.web_targets or []):
+            if t.get("id") == target_id:
+                cur = t.get("quota_status", "has_quota")
+                t["quota_status"] = "no_quota" if cur == "has_quota" else "has_quota"
+                break
+        self._save_web_targets()
+        if getattr(self, "auto_bind_enabled", False):
+            self._do_auto_bind_distribution()
+        self._render(self.current_model)
+
+    def _move_target_order(self, target_id, direction):
+        """上移/下移目标手动排序。"""
+        targets = self.web_targets or []
+        idx = next((i for i, t in enumerate(targets) if t.get("id") == target_id), -1)
+        if idx == -1:
+            return
+        new_idx = idx + direction
+        if 0 <= new_idx < len(targets):
+            targets[idx], targets[new_idx] = targets[new_idx], targets[idx]
+            self.web_targets = targets
+            self._save_web_targets()
+            if getattr(self, "auto_bind_enabled", False):
+                self._do_auto_bind_distribution()
+            self._render(self.current_model)
+
+    def _render_web_tab(self):
+        tk = self.tk
+        # Web 注入页是独立的图文工作区；不要让跨屏 DPI 的全局缩放把它压成
+        # 难以阅读的缩略界面，保持最小可读字号和按钮尺寸。
+        s = 1.0
+        bg = "#ffffff"
+
+        self.web_targets = self._load_web_targets()
+        targets = self.web_targets or []
+        if not hasattr(self, "selected_target_id") or not any(t.get("id") == self.selected_target_id for t in targets):
+            self.selected_target_id = targets[0]["id"] if targets else None
+
+        # -------------------------------------------------------------
+        # 1. 顶部目标与账号管理卡片
+        # -------------------------------------------------------------
+        top_card = tk.Frame(self.task_frame, bg="#f8fafc", bd=1, relief="solid", padx=round(8 * s), pady=round(6 * s))
+        top_card.pack(fill="x", pady=(0, 6), padx=1)
+
+        t_header = tk.Frame(top_card, bg="#f8fafc")
+        t_header.pack(fill="x", pady=(0, 4))
+
+        tk.Label(
+            t_header,
+            text="🎯 派发目标与账号",
+            font=("Microsoft YaHei UI", round(8 * s), "bold"),
+            bg="#f8fafc",
+            fg="#0f172a",
+        ).pack(side="left")
+
+        # 监听开关
+        is_auto_on = getattr(self, "auto_harvest_enabled", False)
+        sw_bg = "#239957" if is_auto_on else "#f1f5f9"
+        sw_fg = "#ffffff" if is_auto_on else "#475569"
+        sw_txt = "🟢 监听中" if is_auto_on else "⚪ 开启监听"
+        tk.Button(
+            t_header,
+            text=sw_txt,
+            command=self.toggle_global_auto_harvest,
+            relief="flat",
+            bg=sw_bg,
+            fg=sw_fg,
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+            bd=1,
+        ).pack(side="right")
+
+        # 自动绑定开关
+        is_ab_on = getattr(self, "auto_bind_enabled", False)
+        ab_bg = "#2563eb" if is_ab_on else "#f1f5f9"
+        ab_fg = "#ffffff" if is_ab_on else "#475569"
+        ab_txt = "🟢 自动绑定" if is_ab_on else "⚪ 自动绑定"
+        tk.Button(
+            t_header,
+            text=ab_txt,
+            command=self.toggle_auto_bind,
+            relief="flat",
+            bg=ab_bg,
+            fg=ab_fg,
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+            bd=1,
+        ).pack(side="right", padx=(0, 4))
+
+        # 标定目标开关按钮
+        is_calib_on = getattr(self, "calibration_mode_enabled", False)
+        cal_bg = "#0867f2" if is_calib_on else "#f1f5f9"
+        cal_fg = "#ffffff" if is_calib_on else "#475569"
+        cal_txt = "🎯 标定中" if is_calib_on else "⚪ 标定目标"
+        tk.Button(
+            t_header,
+            text=cal_txt,
+            command=self._show_smart_window_picker,
+            relief="flat",
+            bg=cal_bg,
+            fg=cal_fg,
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+            bd=1,
+        ).pack(side="right", padx=(0, 4))
+
+        # 一键派发按钮（去掉⚡图标）
+        tk.Button(
+            t_header,
+            text="一键派发",
+            command=self._batch_dispatch_bound_shots,
+            relief="flat",
+            bg="#7c3aed",
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+        ).pack(side="right", padx=(0, 4))
+
+        # 目标账号列表
+        if not targets:
+            tk.Label(
+                top_card,
+                text="暂无标定。点击右上角 [标定目标] 然后点击网页输入框即可捕获！",
+                font=("Microsoft YaHei UI", round(7.5 * s)),
+                bg="#f8fafc",
+                fg="#64748b",
+                anchor="w",
+            ).pack(fill="x", pady=2)
+        else:
+            for idx, t in enumerate(targets):
+                t_id = t.get("id")
+                t_name = t.get("name") or t.get("window_title") or "Web 输入框"
+                is_sel = t_id == self.selected_target_id
+                today_str = time.strftime("%Y-%m-%d")
+                d_count = t.get("daily_count", 0) if t.get("count_date") == today_str else 0
+                has_quota = t.get("quota_status", "has_quota") != "no_quota"
+
+                t_row = tk.Frame(top_card, bg="#f8fafc")
+                t_row.pack(fill="x", pady=1)
+
+                # 先挂载最左侧: 排序与单选点
+                tk.Button(
+                    t_row,
+                    text="▲",
+                    command=lambda sel_id=t_id: self._move_target_order(sel_id, -1),
+                    relief="flat",
+                    bg="#f1f5f9",
+                    fg="#475569",
+                    font=("Microsoft YaHei UI", round(6 * s)),
+                    cursor="hand2",
+                    padx=1,
+                    pady=0,
+                ).pack(side="left", padx=(0, 1))
+
+                tk.Button(
+                    t_row,
+                    text="▼",
+                    command=lambda sel_id=t_id: self._move_target_order(sel_id, 1),
+                    relief="flat",
+                    bg="#f1f5f9",
+                    fg="#475569",
+                    font=("Microsoft YaHei UI", round(6 * s)),
+                    cursor="hand2",
+                    padx=1,
+                    pady=0,
+                ).pack(side="left", padx=(0, 2))
+
+                rad_lbl = tk.Label(
+                    t_row,
+                    text="●" if is_sel else "○",
+                    font=("Microsoft YaHei UI", round(7.5 * s), "bold"),
+                    bg="#f8fafc",
+                    fg="#0867f2" if is_sel else "#94a3b8",
+                    cursor="hand2",
+                )
+                rad_lbl.pack(side="left", padx=(0, 2))
+                rad_lbl.bind("<Button-1>", lambda _e, sel_id=t_id: self._select_web_target(sel_id))
+
+                # 先挂载所有右侧控制按钮 (保证 100% 优先显示在屏幕内，不被文本挤压)
+                del_btn = tk.Label(
+                    t_row,
+                    text="×",
+                    font=("Microsoft YaHei UI", round(8 * s), "bold"),
+                    bg="#f8fafc",
+                    fg="#94a3b8",
+                    cursor="hand2",
+                )
+                del_btn.pack(side="right", padx=(1, 0))
+                del_btn.bind("<Button-1>", lambda _e, sel_id=t_id: self._delete_web_target(sel_id))
+
+                tk.Button(
+                    t_row,
+                    text="额度" if has_quota else "无额",
+                    command=lambda sel_id=t_id: self._toggle_target_quota(sel_id),
+                    relief="flat",
+                    bg="#ecfdf5" if has_quota else "#fef2f2",
+                    fg="#059669" if has_quota else "#dc2626",
+                    font=("Microsoft YaHei UI", round(6.5 * s), "bold"),
+                    cursor="hand2",
+                    padx=2,
+                    pady=0,
+                    bd=1,
+                ).pack(side="right", padx=1)
+
+                tk.Button(
+                    t_row,
+                    text="绑定",
+                    command=lambda tgt_obj=t: self._show_bind_shot_menu(tgt_obj),
+                    relief="flat",
+                    bg="#eff6ff",
+                    fg="#1d4ed8",
+                    font=("Microsoft YaHei UI", round(6.5 * s)),
+                    cursor="hand2",
+                    padx=2,
+                    pady=0,
+                ).pack(side="right", padx=1)
+
+                tk.Button(
+                    t_row,
+                    text="聚焦",
+                    command=lambda tgt_obj=t: self._test_focus_target(tgt_obj),
+                    relief="flat",
+                    bg="#f0fdf4",
+                    fg="#15803d",
+                    font=("Microsoft YaHei UI", round(6.5 * s), "bold"),
+                    cursor="hand2",
+                    padx=2,
+                    pady=0,
+                    bd=1,
+                ).pack(side="right", padx=1)
+
+                # 最后挂载中间的名称标签 (占据中间剩余区域)
+                name_lbl = self.tk.Label(
+                    t_row,
+                    text=f"{t_name[:12]} [{d_count}]",
+                    font=("Microsoft YaHei UI", round(7.5 * s), "bold" if is_sel else "normal"),
+                    bg="#f8fafc",
+                    fg="#0867f2" if is_sel else ("#1e293b" if has_quota else "#94a3b8"),
+                    anchor="w",
+                    cursor="hand2",
+                )
+                name_lbl.pack(side="left", fill="x", expand=True)
+                name_lbl.bind("<Button-1>", lambda _e, sel_id=t_id: self._select_web_target(sel_id))
+
+        # -------------------------------------------------------------
+        # 2. 读取并拆分【待生成】与【已就绪】分镜任务
+        # -------------------------------------------------------------
+        model = getattr(self, "current_model", {}) or {}
+        all_tasks = getattr(self, "_raw_tasks_with_media", model.get("tasks", []))
+        shot_tasks = [
+            t for t in all_tasks
+            if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")
+        ]
+        if not shot_tasks:
+            try:
+                from shared_runtime import runtime
+                raw_all = runtime.read_tasks()
+                shot_tasks = [t for t in raw_all if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")]
+            except Exception:
+                pass
+
+        active_shots = [t for t in shot_tasks if str(t.get("status") or "").lower() not in {"done", "completed", "已完成"}]
+        ready_shots = [t for t in shot_tasks if str(t.get("status") or "").lower() in {"done", "completed", "已完成"}]
+
+        if not active_shots and not ready_shots:
+            tk.Label(
+                self.task_frame,
+                text="暂无排队中的 Web 分镜任务\n\n在 Codex 中输入 $aide-video 即可全自动规划分镜并推送到这里！",
+                bg="#ffffff",
+                fg="#777f8f",
+                font=("Microsoft YaHei UI", self._navigation_font_size()),
+                justify="center",
+                pady=16,
+            ).pack(fill="x")
+            return
+
+        # -------------------------------------------------------------
+        # 3. 待生成分镜卡片 (主工作区)
+        # -------------------------------------------------------------
+        for task in active_shots:
+            self._render_single_shot_ui_card(task, is_done=False)
+
+        # -------------------------------------------------------------
+        # 4. 已就绪/已归档分镜抽屉 (默认折叠收缩)
+        # -------------------------------------------------------------
+        if ready_shots:
+            archive_bar = tk.Frame(self.task_frame, bg="#f1faf4", bd=1, relief="solid", padx=round(6 * s), pady=round(4 * s))
+            archive_bar.pack(fill="x", pady=(8, 4), padx=1)
+
+            collapsed = getattr(self, "archived_shots_collapsed", True)
+            arrow_sym = "▶" if collapsed else "▼"
+            toggle_lbl = tk.Label(
+                archive_bar,
+                text=f"{arrow_sym} 已就绪/已归档分镜 ({len(ready_shots)}个)",
+                font=("Microsoft YaHei UI", round(7.5 * s), "bold"),
+                bg="#f1faf4",
+                fg="#166534",
+                cursor="hand2",
+            )
+            toggle_lbl.pack(side="left")
+            toggle_lbl.bind("<Button-1>", lambda _e: self._toggle_archived_shots())
+
+            def _clean_all_archived():
+                try:
+                    from shared_runtime import runtime
+                    all_t = runtime.read_tasks()
+                    remain = [t for t in all_t if (t.get("task_id") or t.get("id")) not in [x.get("task_id") or x.get("id") for x in ready_shots]]
+                    runtime.write_tasks(remain)
+                    self._set_status(f"已清理归档 {len(ready_shots)} 个分镜任务", "#239957", 2000)
+                    self.refresh()
+                except Exception as err:
+                    self._set_status(f"归档失败: {err}", "#b42318", 2000)
+
+            tk.Button(
+                archive_bar,
+                text="🧹 一键清理已完成",
+                command=_clean_all_archived,
+                relief="flat",
+                bg="#ffffff",
+                fg="#166534",
+                font=("Microsoft YaHei UI", round(7 * s)),
+                cursor="hand2",
+                padx=4,
+                pady=1,
+                bd=1,
+            ).pack(side="right")
+
+            if not collapsed:
+                for task in ready_shots:
+                    self._render_single_shot_ui_card(task, is_done=True)
+
+    def _render_single_shot_ui_card(self, task, is_done=False):
+        tk = self.tk
+        s = 1.0
+        meta = task.get("metadata") or {}
+        title = task.get("title") or "分镜"
+        dialogue = task.get("dialogue") or meta.get("dialogue") or ""
+        prompt = task.get("prompt") or meta.get("prompt") or ""
+        img_path = task.get("image_path") or meta.get("image_path") or ""
+        tid = task.get("task_id") or task.get("id") or ""
+
+        # 检查是否绑定了特定目标
+        bound_tgt_id = getattr(self, "shot_target_bindings", {}).get(tid)
+        bound_tgt = next((t for t in (self.web_targets or []) if t.get("id") == bound_tgt_id), None)
+        bound_label = f" ➔ [{bound_tgt.get('name', '')[:12]}]" if bound_tgt else ""
+
+        border_col = "#2e9d55" if is_done else "#dbe2ea"
+        card = tk.Frame(self.task_frame, bg="#ffffff", bd=1, relief="solid", padx=round(8 * s), pady=round(8 * s))
+        card.pack(fill="x", pady=(0, 6), padx=1)
+
+        # 头部
+        head = tk.Frame(card, bg="#ffffff")
+        head.pack(fill="x", pady=(0, 3))
+        tk.Label(
+            head,
+            text=f"{'✅ [已就绪] ' if is_done else '🎬 '}{title}{bound_label}",
+            font=("Microsoft YaHei UI", round(8 * s), "bold"),
+            bg="#ffffff",
+            fg="#059669" if is_done else ("#7c3aed" if bound_tgt else "#0f172a"),
+        ).pack(side="left")
+
+        # 主体：左侧使用更大的分镜缩略图，右侧文本随浮窗宽度展开。
+        body = tk.Frame(card, bg="#ffffff")
+        body.pack(fill="x", pady=(0, 4))
+
+        if img_path and os.path.exists(img_path):
+            # 使用尺寸版本号，避免进程内缓存继续复用旧的小缩略图。
+            thumb_cache_key = f"{img_path}::shot-full-height-v3"
+            if thumb_cache_key not in self.thumbnail_cache:
+                try:
+                    from PIL import Image, ImageTk
+                    with Image.open(img_path) as im:
+                        im_c = im.copy()
+                        # 让缩略图成为卡片左侧的满高视觉列，减少上下留白；
+                        # 保持原比例，不拉伸图片。
+                        # ui_scale 可能低于 1（高 DPI 缩放兼容层），这里按实际显示
+                        # 像素补偿，否则 210x320 会被缩成截图中的约 105x160。
+                        display_scale = max(s, 1.0)
+                        im_c.thumbnail((round(360 * display_scale), round(520 * display_scale)))
+                        self.thumbnail_cache[thumb_cache_key] = ImageTk.PhotoImage(im_c)
+                except Exception:
+                    pass
+            thumb = self.thumbnail_cache.get(thumb_cache_key)
+            if thumb:
+                lbl_t = tk.Label(body, image=thumb, bg="#f8fafc", bd=1, relief="solid", cursor="hand2")
+                lbl_t._thumb = thumb
+                lbl_t.pack(side="left", padx=(0, 8))
+                lbl_t.bind("<Button-1>", lambda _e, p=img_path: self._copy_single_image(p))
+
+        text_f = tk.Frame(body, bg="#ffffff")
+        text_f.pack(side="left", fill="both", expand=True)
+
+        def _fit_shot_text(event=None):
+            # 不使用固定 210/260px 换行；文本区会随浮窗宽度变化，
+            # 否则宽卡片右侧会留下大片空白，同时内容被迫变成窄长块。
+            available = max(round(220 * s), text_f.winfo_width() - round(8 * s))
+            for widget in text_f.winfo_children():
+                if isinstance(widget, tk.Label):
+                    widget.configure(wraplength=available)
+
+        text_f.bind("<Configure>", _fit_shot_text)
+
+        if dialogue:
+            dialogue_label = tk.Label(
+                text_f,
+                text=f"💬 {dialogue}",
+                font=("Microsoft YaHei UI", round(7.5 * s)),
+                bg="#ffffff",
+                fg="#334155",
+                wraplength=round(220 * s),
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 2))
+
+        if prompt:
+            p_box = tk.Label(
+                text_f,
+                text=prompt,
+                font=("Microsoft YaHei UI", round(7 * s)),
+                bg="#f0fdf4",
+                fg="#15803d",
+                wraplength=round(220 * s),
+                justify="left",
+                anchor="w",
+                padx=4,
+                pady=3,
+                bd=1,
+                relief="solid",
+                cursor="hand2",
+            )
+            p_box.pack(fill="x")
+            p_box.bind("<Button-1>", lambda _e, p=prompt: self._copy_single_text(p, "Prompt 已复制"))
+
+        # 底部操作按钮行
+        btn_row = tk.Frame(card, bg="#ffffff")
+        btn_row.pack(fill="x", pady=(3, 0))
+
+        # 优先使用绑定的目标，未绑定则使用当前选中的目标
+        active_tgt = bound_tgt or next((t for t in (self.web_targets or []) if t.get("id") == self.selected_target_id), None)
+
+        tk.Button(
+            btn_row,
+            text="🚀 派发到输入框",
+            command=lambda p=prompt, im=img_path, tgt=active_tgt: self._dispatch_to_calibrated_target(p, im, tgt),
+            relief="flat",
+            bg="#0867f2",
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+        ).pack(side="left", padx=(0, 3))
+
+        if img_path:
+            tk.Button(
+                btn_row,
+                text="📋 贴图",
+                command=lambda p=img_path: self._copy_single_image(p),
+                relief="flat",
+                bg="#f1f5f9",
+                fg="#334155",
+                font=("Microsoft YaHei UI", round(7 * s)),
+                cursor="hand2",
+                padx=3,
+                pady=1,
+            ).pack(side="left", padx=(0, 3))
+
+        if prompt:
+            tk.Button(
+                btn_row,
+                text="📝 贴词",
+                command=lambda p=prompt: self._copy_single_text(p, "Prompt 已复制"),
+                relief="flat",
+                bg="#f1f5f9",
+                fg="#334155",
+                font=("Microsoft YaHei UI", round(7 * s)),
+                cursor="hand2",
+                padx=3,
+                pady=1,
+                ).pack(side="left", padx=(0, 3))
+
+        tk.Button(
+            btn_row,
+            text="✅ 已完成" if is_done else "标记完成",
+            command=lambda t=task: self.execute_task_action("complete", t),
+            relief="flat",
+            bg="#ecfdf5" if is_done else "#f1f5f9",
+            fg="#047857" if is_done else "#64748b",
+            font=("Microsoft YaHei UI", round(7 * s)),
+            cursor="hand2",
+            padx=3,
+            pady=1,
+        ).pack(side="right")
+
+
+    def _ensure_global_combo_calibration_daemon(self):
+        if getattr(self, "_combo_daemon_started", False):
+            return
+        self._combo_daemon_started = True
+
+        import threading
+        def _loop():
+            import ctypes, time
+            user32 = ctypes.windll.user32
+            VK_MENU, VK_SHIFT, VK_LBUTTON, VK_RBUTTON = 0x12, 0x10, 0x01, 0x02
+            print("[CALIBRATE-DAEMON] Global Alt+Shift+Click daemon active...", flush=True)
+
+            while True:
+                try:
+                    alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                    l_btn = bool((user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_LBUTTON) & 0x0001))
+                    r_btn = bool((user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_RBUTTON) & 0x0001))
+
+                    if alt and shift and (l_btn or r_btn):
+                        from media_watcher import capture_target_at_point, POINT
+                        pt = POINT()
+                        user32.GetCursorPos(ctypes.byref(pt))
+                        res = capture_target_at_point(pt)
+                        if res.get("ok"):
+                            target = res["target"]
+                            self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
+                            self.web_targets.insert(0, target)
+                            self.web_targets = self.web_targets[:20]
+                            self._save_web_targets()
+                            self.selected_target_id = target.get("id")
+
+                            try:
+                                import urllib.request, json
+                                req = urllib.request.Request(
+                                    f"{BRIDGE_URL.rstrip('/')}/api/web-targets/register",
+                                    data=json.dumps(target).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"}
+                                )
+                                urllib.request.urlopen(req, timeout=3)
+                            except Exception:
+                                pass
+
+                            self.root.after(0, lambda: (
+                                self._set_status(f"🎯 快捷捕获成功: {target.get('name', '')[:18]}", "#239957", 2500),
+                                self._render(self.current_model)
+                            ))
+                        time.sleep(1.0) # 避免单次按键重复触发
+                except Exception:
+                    pass
+                time.sleep(0.02)
+
+        threading.Thread(target=_loop, daemon=True, name="aide-combo-calib").start()
+
+
+    def toggle_calibration_mode(self):
+        self.calibration_mode_enabled = not getattr(self, "calibration_mode_enabled", False)
+        if self.calibration_mode_enabled:
+            self._start_calibration_listener()
+            self._set_status("🎯 标定模式已开启：在网页输入框按 [Alt+Shift+点击] 即可捕获！", "#0867f2", 3500)
+        else:
+            self._stop_calibration_listener()
+            self._set_status("⚪ 标定模式已关闭", "#64748b", 1500)
+        self._render(self.current_model)
+
+    def _start_calibration_listener(self):
+        import threading
+        if getattr(self, "_calib_stop_event", None):
+            self._calib_stop_event.set()
+
+        self._calib_stop_event = threading.Event()
+        stop_ev = self._calib_stop_event
+
+        def _loop():
+            import ctypes, time
+            user32 = ctypes.windll.user32
+            VK_MENU, VK_SHIFT, VK_LBUTTON, VK_RBUTTON = 0x12, 0x10, 0x01, 0x02
+            print("[CALIBRATE-SWITCH] Calibration mode active, listening for Alt+Shift+Click...", flush=True)
+
+            while not stop_ev.is_set():
+                try:
+                    alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                    l_btn = bool((user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_LBUTTON) & 0x0001))
+                    r_btn = bool((user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_RBUTTON) & 0x0001))
+
+                    if alt and shift and (l_btn or r_btn):
+                        from media_watcher import capture_target_at_point, POINT
+                        pt = POINT()
+                        user32.GetCursorPos(ctypes.byref(pt))
+                        res = capture_target_at_point(pt)
+                        if res.get("ok"):
+                            target = res["target"]
+                            self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
+                            self.web_targets.insert(0, target)
+                            self.web_targets = self.web_targets[:20]
+                            self._save_web_targets()
+                            self.selected_target_id = target.get("id")
+
+                            try:
+                                import urllib.request, json
+                                req = urllib.request.Request(
+                                    f"{BRIDGE_URL.rstrip('/')}/api/web-targets/register",
+                                    data=json.dumps(target).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"}
+                                )
+                                urllib.request.urlopen(req, timeout=3)
+                            except Exception:
+                                pass
+
+                            # 捕获成功后自动关闭标定模式
+                            self.calibration_mode_enabled = False
+                            stop_ev.set()
+
+                            self.root.after(0, lambda: (
+                                self._set_status(f"🎯 成功标定: {target.get('name', '')[:18]} (标定模式已自动完成关闭)", "#239957", 3000),
+                                self._render(self.current_model)
+                            ))
+                            break
+                        time.sleep(0.5)
+                except Exception:
+                    pass
+                time.sleep(0.02)
+
+        t = threading.Thread(target=_loop, daemon=True, name="aide-switch-calib")
+        t.start()
+        self._calib_thread = t
+
+    def _stop_calibration_listener(self):
+        if getattr(self, "_calib_stop_event", None):
+            self._calib_stop_event.set()
+            self._calib_stop_event = None
+
+
+    def _show_smart_window_picker(self):
+        """智能探测当前所有打开的浏览器窗口，一键快速标定，彻底免受物理点击监听失效困扰。"""
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+
+        browser_windows = []
+        def enum_cb(h, _):
+            if user32.IsWindowVisible(h):
+                length = user32.GetWindowTextLengthW(h)
+                if length > 0:
+                    buff = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(h, buff, length + 1)
+                    title = buff.value
+
+                    cls_buff = ctypes.create_unicode_buffer(256)
+                    user32.GetClassNameW(h, cls_buff, 256)
+                    cls_name = cls_buff.value
+
+                    # 识别浏览器类名或标题
+                    if any(k in title.lower() or k in cls_name.lower() for k in ["chrome", "edge", "360", "firefox", "brave", "dreamina", "flow", "jimeng", "kling"]):
+                        # 排除 AideLink 浮窗自身
+                        if "aidelink" not in title.lower() and "moneyprinter" not in title.lower():
+                            browser_windows.append({"hwnd": h, "title": title, "class": cls_name})
+            return True
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+
+        if not browser_windows:
+            self._set_status("未检测到打开的浏览器窗口", "#b42318", 2000)
+            return
+
+        menu = self.tk.Menu(self.root, tearoff=False)
+        for w in browser_windows:
+            w_hwnd = w["hwnd"]
+            w_title = w["title"]
+            from media_watcher import _extract_clean_platform_name, _disambiguate_target_name
+            p_name = _extract_clean_platform_name(w_title, "chrome.exe")
+            p_name = _disambiguate_target_name(p_name, w_hwnd, "chrome.exe", w_title, self.web_targets or [])
+
+            def _pick(hwnd_val=w_hwnd, title_val=w_title, name_val=p_name):
+                target_id = f"target_{int(time.time() * 1000) % 100000}"
+                import psutil
+                pid_value = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_value))
+                process_name = "chrome.exe"
+                browser_identity = {}
+                try:
+                    proc = psutil.Process(int(pid_value.value))
+                    process_name = proc.name() or process_name
+                    browser_identity["browser_executable"] = proc.exe() or ""
+                    for arg in proc.cmdline() or []:
+                        if arg.startswith("--user-data-dir="):
+                            browser_identity["browser_user_data_dir"] = arg.split("=", 1)[1].strip('"')
+                        elif arg.startswith("--profile-directory="):
+                            browser_identity["browser_profile_directory"] = arg.split("=", 1)[1].strip('"')
+                except Exception:
+                    pass
+                launch_url = self._capture_browser_url(hwnd_val) or self._web_target_url({"name": name_val})
+                from web_platform_profiles import profile_for_url
+                platform_profile = profile_for_url(launch_url) or {}
+                entry = {
+                    "id": target_id,
+                    "name": name_val,
+                    "window_title": title_val,
+                    "process_name": process_name,
+                    "hwnd": hwnd_val,
+                    "cdp_port": 9222 + (int(target_id.split("_")[-1]) % 100),
+                    **browser_identity,
+                    # 记录当前浏览器地址栏中的完整 URL（包含 query string），
+                    # 例如 /ai-tool/generate?type=video；失败时才回退到平台首页。
+                    "launch_url": launch_url,
+                    "download_dir": str(Path.home() / "Downloads"),
+                    "pct_x": 0.5, # 默认居中偏下输入框位置
+                    "pct_y": 0.88,
+                    "daily_count": 0,
+                    "count_date": time.strftime("%Y-%m-%d"),
+                    "quota_status": "has_quota",
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "platform_id": platform_profile.get("id") or "custom",
+                    "platform_config_id": platform_profile.get("id") or "custom",
+                    "calibration_status": "awaiting_alt_shift_click",
+                }
+                self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target_id]
+                self.web_targets.insert(0, entry)
+                self.web_targets = self.web_targets[:20]
+                self._save_web_targets()
+                self.selected_target_id = target_id
+                from media_watcher import _launch_target_browser
+                if not _launch_target_browser(entry, target_id):
+                    self._set_status(f"无法使用原 Profile 打开页面: {name_val}", "#b42318", 3000)
+                    return
+                self._set_status("浏览器已加载内置扩展；请按住 Alt+Shift 点击真实输入框", "#0867f2", 5000)
+                self._render(self.current_model)
+
+            menu.add_command(label=f"🌐 {p_name} ({w_title[:28]}...)", command=_pick)
+
+        menu.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+
+
+
+        '''
+        Legacy duplicated focus implementation retained only as a historical
+        reference. The active implementation is defined later in the class.
+        def _test_focus_target(self, target_obj=None):
+        target = target_obj
+        if not target:
+            targets = self.web_targets or []
+            target = next((t for t in targets if t.get("id") == self.selected_target_id), None)
+            if not target:
+                self._set_status("未指定目标或目标不存在", "#b42318", 2000)
+                return
+        t_name = target.get("name") or "目标"
+        self._set_status(f"🎯 正在聚焦 {t_name} 输入框...", "#0867f2", 1500)
+        import threading
+        def _do_focus():
+            try:
+                from inject_to_ide import activate_window
+                import ctypes, time, pyautogui
+                from ctypes import wintypes
+                import pygetwindow as gw
+                win = None
+                target_hwnd = target.get("hwnd")
+                user32 = ctypes.windll.user32
+                if target_hwnd and user32.IsWindow(target_hwnd):
+                    for w in gw.getAllWindows():
+                        if w._hWnd == target_hwnd:
+                            win = w
+                            break
+                if not win:
+                    win_title = target.get("window_title") or target.get("name") or ""
+                    for w in gw.getAllWindows():
+                        if w.title and win_title.lower() in w.title.lower():
+                            win = w
+                            break
+                if not win:
+                    self.root.after(0, lambda: self._set_status(f"未找到窗口: {t_name}", "#b42318", 2000))
+                    return
+                activate_window(win)
+                time.sleep(0.3)
+                hwnd = win._hWnd
+                client_rect = wintypes.RECT()
+                if user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+                    win_w = max(client_rect.right - client_rect.left, 1)
+                    win_h = max(client_rect.bottom - client_rect.top, 1)
+                    pct_x = target.get("pct_x", 0.5)
+                    pct_y = target.get("pct_y", 0.88)
+                    click_x = int(pct_x * win_w)
+                    click_y = int(pct_y * win_h)
+                    screen_pt = wintypes.POINT(click_x, click_y)
+                    user32.ClientToScreen(hwnd, ctypes.byref(screen_pt))
+                    pyautogui.click(screen_pt.x, screen_pt.y)
+                    self.root.after(0, lambda: self._set_status(f"✅ 成功聚焦 {t_name} 输入框！", "#239957", 2500))
+            except Exception as e:
+                self.root.after(0, lambda: self._set_status(f"聚焦异常: {e}", "#b42318", 2000))
+        threading.Thread(target=_do_focus, daemon=True).start()
+    def _do_focus():
+            try:
+                from inject_to_ide import activate_window
+                import ctypes, time, pyautogui
+                from ctypes import wintypes
+                import pygetwindow as gw
+                win = None
+                target_hwnd = target.get("hwnd")
+                user32 = ctypes.windll.user32
+                if target_hwnd and user32.IsWindow(target_hwnd):
+                    for w in gw.getAllWindows():
+                        if w._hWnd == target_hwnd:
+                            win = w
+                            break
+                if not win:
+                    win_title = target.get("window_title") or target.get("name") or ""
+                    for w in gw.getAllWindows():
+                        if w.title and win_title.lower() in w.title.lower():
+                            win = w
+                            break
+                if not win:
+                    self.root.after(0, lambda: self._set_status(f"未找到窗口: {t_name}", "#b42318", 2000))
+                    return
+                activate_window(win)
+                time.sleep(0.3)
+                hwnd = win._hWnd
+                client_rect = wintypes.RECT()
+                if user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+                    win_w = max(client_rect.right - client_rect.left, 1)
+                    win_h = max(client_rect.bottom - client_rect.top, 1)
+                    pct_x = target.get("pct_x", 0.5)
+                    pct_y = target.get("pct_y", 0.88)
+                    click_x = int(pct_x * win_w)
+                    click_y = int(pct_y * win_h)
+                    screen_pt = wintypes.POINT(click_x, click_y)
+                    user32.ClientToScreen(hwnd, ctypes.byref(screen_pt))
+                    pyautogui.click(screen_pt.x, screen_pt.y)
+                    self.root.after(0, lambda: self._set_status(f"✅ 成功聚焦 {t_name} 输入框！", "#239957", 2500))
+            except Exception as e:
+                self.root.after(0, lambda: self._set_status(f"聚焦异常: {e}", "#b42318", 2000))
+        threading.Thread(target=_do_focus, daemon=True).start()
+    def _do_focus():
+            try:
+                from inject_to_ide import activate_window
+                import ctypes, time, pyautogui
+                from ctypes import wintypes
+                import pygetwindow as gw
+
+                if target.get("platform_config_id") or "dreamina.capcut.com" in launch_url:
+                    from cdp_browser import ensure_cdp_focus
+                    if ensure_cdp_focus(target, launch_url):
+                        self.root.after(0, lambda: self._set_status(f"✅ 已通过 CDP 聚焦 {t_name} 输入框", "#239957", 2500))
+                    else:
+                        self.root.after(0, lambda: self._set_status(f"{t_name} CDP 页面未就绪，未执行坐标点击", "#b42318", 3500))
+                    return
+
+                # 1. 查找窗口
+                win = None
+                target_hwnd = target.get("hwnd")
+                user32 = ctypes.windll.user32
+                if target_hwnd and user32.IsWindow(target_hwnd):
+                    for w in gw.getAllWindows():
+                        if w._hWnd == target_hwnd:
+                            win = w
+                            break
+                if not win:
+                    win_title = target.get("window_title") or target.get("name") or ""
+                    for w in gw.getAllWindows():
+                        if w.title and win_title.lower() in w.title.lower():
+                            win = w
+                            break
+
+                # 页面名称（Dreamina / Google Flow / 即梦 AI）不是账号标识，
+                # 不能拿它去匹配任意浏览器窗口，否则多账号时会串台。
+                # 只允许使用原窗口标题 + 原浏览器进程进行恢复；恢复不了就要求重新标定。
+                if not win:
+                    from inject_to_ide import find_window_by_aliases
+                    process_name = str(target.get("process_name") or "").strip()
+                    win = find_window_by_aliases(
+                        title_aliases=[win_title] if win_title else [],
+                        process_names=[process_name] if process_name else [],
+                    )
+
+                if not win:
+                    self.root.after(0, lambda: self._set_status(f"未找到窗口: {t_name}", "#b42318", 2000))
+                    return
+
+                # 2. 激活窗口到最前台
+                activate_window(win)
+                time.sleep(0.3)
+
+                # 3. 聚焦点击标定坐标
+                hwnd = win._hWnd
+                client_rect = wintypes.RECT()
+                if user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+                    win_w = max(client_rect.right - client_rect.left, 1)
+                    win_h = max(client_rect.bottom - client_rect.top, 1)
+                    if target.get("top_y") is not None:
+                        click_x = int(float(target.get("pct_x", 0.5)) * win_w)
+                        click_y = int(target["top_y"])
+                    else:
+                        pct_x = target.get("pct_x", 0.5)
+                        pct_y = target.get("pct_y", 0.88)
+                        click_x = int(pct_x * win_w)
+                        click_y = int(pct_y * win_h)
+
+                    screen_pt = wintypes.POINT(click_x, click_y)
+                    user32.ClientToScreen(hwnd, ctypes.byref(screen_pt))
+
+                    pyautogui.click(screen_pt.x, screen_pt.y)
+                    self.root.after(0, lambda: self._set_status(f"✅ 成功聚焦 {t_name} 输入框！", "#239957", 2500))
+            except Exception as e:
+                self.root.after(0, lambda: self._set_status(f"聚焦异常: {e}", "#b42318", 2000))
+
+        threading.Thread(target=_do_focus, daemon=True).start()
+
+    def _copy_single_image(self, image_path):
+        if not image_path or not os.path.exists(image_path):
+            self._set_status("图片文件不存在", "#b42318", 1500)
+            return
+        try:
+            from media_watcher import set_image_to_clipboard
+            if set_image_to_clipboard(image_path):
+                self._set_status("✅ 图片已写入剪贴板 (去页面按 Ctrl+V 粘贴)", "#239957", 2500)
+            else:
+                self._set_status("写入图片剪贴板失败", "#b42318", 1500)
+        except Exception as e:
+            self._set_status(f"复制异常: {e}", "#b42318", 1500)
+
+    def _copy_single_text(self, text, success_msg="已复制"):
+        if not text:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.root.update_idletasks()
+        self._set_status(f"✅ {success_msg}", "#239957", 1500)
+
+
+    def toggle_auto_bind(self):
+        self.auto_bind_enabled = not getattr(self, "auto_bind_enabled", False)
+        if self.auto_bind_enabled:
+            self._do_auto_bind_distribution()
+            self._set_status("🟢 自动绑定已开启：未完成分镜已自动轮询分配给有额度目标！", "#239957", 2500)
+        else:
+            self.shot_target_bindings.clear()
+            self._set_status("⚪ 自动绑定已关闭：已清空自动绑定", "#64748b", 1500)
+        self._render(self.current_model)
+
+    def _do_auto_bind_distribution(self):
+        """将未完成的分镜按顺序自动轮询分配给所有有额度的目标账号。"""
+        # 1. 过滤出有额度的目标
+        eligible_targets = [
+            t for t in (self.web_targets or [])
+            if t.get("quota_status", "has_quota") != "no_quota"
+        ]
+        if not eligible_targets:
+            self._set_status("没有可用的有额度目标账号", "#b42318", 2000)
+            return
+
+        # 2. 找到所有未完成的分镜
+        model = getattr(self, "current_model", {}) or {}
+        all_tasks = getattr(self, "_raw_tasks_with_media", model.get("tasks", []))
+        shot_tasks = [
+            t for t in all_tasks
+            if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")
+        ]
+        active_shots = [t for t in shot_tasks if str(t.get("status") or "").lower() not in {"done", "completed", "已完成"}]
+
+        self.shot_target_bindings.clear()
+        for idx, shot in enumerate(active_shots):
+            tid = shot.get("task_id") or shot.get("id")
+            target = eligible_targets[idx % len(eligible_targets)]
+            self.shot_target_bindings[tid] = target.get("id")
+
+        '''
+
+    def _toggle_target_quota(self, target_id):
+        """切换目标的有/无额度状态。"""
+        for t in (self.web_targets or []):
+            if t.get("id") == target_id:
+                cur = t.get("quota_status", "has_quota")
+                t["quota_status"] = "no_quota" if cur == "has_quota" else "has_quota"
+                break
+        self._save_web_targets()
+        if getattr(self, "auto_bind_enabled", False):
+            self._do_auto_bind_distribution()
+        self._render(self.current_model)
+
+    def _move_target_order(self, target_id, direction):
+        """上移/下移目标手动排序。"""
+        targets = self.web_targets or []
+        idx = next((i for i, t in enumerate(targets) if t.get("id") == target_id), -1)
+        if idx == -1:
+            return
+        new_idx = idx + direction
+        if 0 <= new_idx < len(targets):
+            targets[idx], targets[new_idx] = targets[new_idx], targets[idx]
+            self.web_targets = targets
+            self._save_web_targets()
+            if getattr(self, "auto_bind_enabled", False):
+                self._do_auto_bind_distribution()
+            self._render(self.current_model)
+
+    def _render_web_tab(self):
+        tk = self.tk
+        s = 1.0
+        bg = "#ffffff"
+
+        self.web_targets = self._load_web_targets()
+        targets = self.web_targets or []
+        if not hasattr(self, "selected_target_id") or not any(t.get("id") == self.selected_target_id for t in targets):
+            self.selected_target_id = targets[0]["id"] if targets else None
+
+        # -------------------------------------------------------------
+        # 1. 顶部目标与账号管理卡片
+        # -------------------------------------------------------------
+        top_card = tk.Frame(self.task_frame, bg="#f8fafc", bd=1, relief="solid", padx=round(8 * s), pady=round(6 * s))
+        top_card.pack(fill="x", pady=(0, 6), padx=1)
+
+        t_header = tk.Frame(top_card, bg="#f8fafc")
+        t_header.pack(fill="x", pady=(0, 4))
+
+        tk.Label(
+            t_header,
+            text="🎯 派发目标与账号",
+            font=("Microsoft YaHei UI", round(8 * s), "bold"),
+            bg="#f8fafc",
+            fg="#0f172a",
+        ).pack(side="left")
+
+        # 监听开关
+        is_auto_on = getattr(self, "auto_harvest_enabled", False)
+        sw_bg = "#239957" if is_auto_on else "#f1f5f9"
+        sw_fg = "#ffffff" if is_auto_on else "#475569"
+        sw_txt = "🟢 监听中" if is_auto_on else "⚪ 开启监听"
+        tk.Button(
+            t_header,
+            text=sw_txt,
+            command=self.toggle_global_auto_harvest,
+            relief="flat",
+            bg=sw_bg,
+            fg=sw_fg,
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+            bd=1,
+        ).pack(side="right")
+
+        # 自动绑定开关
+        is_ab_on = getattr(self, "auto_bind_enabled", False)
+        ab_bg = "#2563eb" if is_ab_on else "#f1f5f9"
+        ab_fg = "#ffffff" if is_ab_on else "#475569"
+        ab_txt = "🟢 自动绑定" if is_ab_on else "⚪ 自动绑定"
+        tk.Button(
+            t_header,
+            text=ab_txt,
+            command=self.toggle_auto_bind,
+            relief="flat",
+            bg=ab_bg,
+            fg=ab_fg,
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+            bd=1,
+        ).pack(side="right", padx=(0, 4))
+
+        # 标定目标开关按钮
+        is_calib_on = getattr(self, "calibration_mode_enabled", False)
+        cal_bg = "#0867f2" if is_calib_on else "#f1f5f9"
+        cal_fg = "#ffffff" if is_calib_on else "#475569"
+        cal_txt = "🎯 标定中" if is_calib_on else "⚪ 标定目标"
+        tk.Button(
+            t_header,
+            text=cal_txt,
+            command=self._show_smart_window_picker,
+            relief="flat",
+            bg=cal_bg,
+            fg=cal_fg,
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+            bd=1,
+        ).pack(side="right", padx=(0, 4))
+
+        # 一键派发按钮（去掉⚡图标）
+        tk.Button(
+            t_header,
+            text="一键派发",
+            command=self._batch_dispatch_bound_shots,
+            relief="flat",
+            bg="#7c3aed",
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+        ).pack(side="right", padx=(0, 4))
+
+        # 目标账号列表
+        if not targets:
+            tk.Label(
+                top_card,
+                text="暂无标定。点击右上角 [标定目标] 然后点击网页输入框即可捕获！",
+                font=("Microsoft YaHei UI", round(7.5 * s)),
+                bg="#f8fafc",
+                fg="#64748b",
+                anchor="w",
+            ).pack(fill="x", pady=2)
+        else:
+            for idx, t in enumerate(targets):
+                t_id = t.get("id")
+                t_name = t.get("name") or t.get("window_title") or "Web 输入框"
+                is_sel = t_id == self.selected_target_id
+                today_str = time.strftime("%Y-%m-%d")
+                d_count = t.get("daily_count", 0) if t.get("count_date") == today_str else 0
+                has_quota = t.get("quota_status", "has_quota") != "no_quota"
+
+                t_row = tk.Frame(top_card, bg="#f8fafc")
+                t_row.pack(fill="x", pady=1)
+
+                # 手动排序按钮 [▲] [▼]
+                tk.Button(
+                    t_row,
+                    text="▲",
+                    command=lambda sel_id=t_id: self._move_target_order(sel_id, -1),
+                    relief="flat",
+                    bg="#f1f5f9",
+                    fg="#475569",
+                    font=("Microsoft YaHei UI", round(6.5 * s)),
+                    cursor="hand2",
+                    padx=1,
+                    pady=0,
+                ).pack(side="left", padx=(0, 1))
+
+                tk.Button(
+                    t_row,
+                    text="▼",
+                    command=lambda sel_id=t_id: self._move_target_order(sel_id, 1),
+                    relief="flat",
+                    bg="#f1f5f9",
+                    fg="#475569",
+                    font=("Microsoft YaHei UI", round(6.5 * s)),
+                    cursor="hand2",
+                    padx=1,
+                    pady=0,
+                ).pack(side="left", padx=(0, 3))
+
+                # 选中圆点
+                rad_lbl = tk.Label(
+                    t_row,
+                    text="●" if is_sel else "○",
+                    font=("Microsoft YaHei UI", round(8 * s), "bold"),
+                    bg="#f8fafc",
+                    fg="#0867f2" if is_sel else "#94a3b8",
+                    cursor="hand2",
+                )
+                rad_lbl.pack(side="left", padx=(0, 3))
+                rad_lbl.bind("<Button-1>", lambda _e, sel_id=t_id: self._select_web_target(sel_id))
+
+                # 平台名称与生成次数
+                name_lbl = self.tk.Label(
+                    t_row,
+                    text=f"{t_name[:16]} [{d_count}次]",
+                    font=("Microsoft YaHei UI", round(7.5 * s), "bold" if is_sel else "normal"),
+                    bg="#f8fafc",
+                    fg="#0867f2" if is_sel else ("#1e293b" if has_quota else "#94a3b8"),
+                    cursor="hand2",
+                )
+                name_lbl.pack(side="left")
+                name_lbl.bind("<Button-1>", lambda _e, sel_id=t_id: self._select_web_target(sel_id))
+
+                # 右侧控制按钮
+                # 删除 × 按钮
+                del_btn = self.tk.Label(
+                    t_row,
+                    text="×",
+                    font=("Microsoft YaHei UI", round(8 * s), "bold"),
+                    bg="#f8fafc",
+                    fg="#94a3b8",
+                    cursor="hand2",
+                )
+                del_btn.pack(side="right")
+                del_btn.bind("<Button-1>", lambda _e, sel_id=t_id: self._delete_web_target(sel_id))
+
+                # 有无额度切换开关按钮
+                q_btn = tk.Button(
+                    t_row,
+                    text="额度" if has_quota else "无额",
+                    command=lambda sel_id=t_id: self._toggle_target_quota(sel_id),
+                    relief="flat",
+                    bg="#ecfdf5" if has_quota else "#fef2f2",
+                    fg="#059669" if has_quota else "#dc2626",
+                    font=("Microsoft YaHei UI", round(6.5 * s), "bold"),
+                    cursor="hand2",
+                    padx=3,
+                    pady=0,
+                    bd=1,
+                )
+                q_btn.pack(side="right", padx=(3, 2))
+
+                # 绑定任务按钮
+                tk.Button(
+                    t_row,
+                    text="绑定",
+                    command=lambda tgt_obj=t: self._show_bind_shot_menu(tgt_obj),
+                    relief="flat",
+                    bg="#eff6ff",
+                    fg="#1d4ed8",
+                    font=("Microsoft YaHei UI", round(7 * s)),
+                    cursor="hand2",
+                    padx=3,
+                    pady=0,
+                ).pack(side="right", padx=(2, 0))
+
+                # 测试当前目标的输入框聚焦；聚焦逻辑使用当前选中的目标，
+                # 因此点击行内按钮前先选中该目标，避免误操作其它账号。
+                tk.Button(
+                    t_row,
+                    text="聚焦",
+                    command=lambda sel_id=t_id: self._select_and_test_focus_target(sel_id),
+                    relief="flat",
+                    bg="#f0fdf4",
+                    fg="#15803d",
+                    font=("Microsoft YaHei UI", round(6.5 * s), "bold"),
+                    cursor="hand2",
+                    padx=3,
+                    pady=0,
+                    bd=1,
+                ).pack(side="right", padx=(2, 0))
+
+        # -------------------------------------------------------------
+        # 2. 读取并拆分【待生成】与【已就绪】分镜任务
+        # -------------------------------------------------------------
+        model = getattr(self, "current_model", {}) or {}
+        all_tasks = getattr(self, "_raw_tasks_with_media", model.get("tasks", []))
+        shot_tasks = [
+            t for t in all_tasks
+            if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")
+        ]
+        if not shot_tasks:
+            try:
+                from shared_runtime import runtime
+                raw_all = runtime.read_tasks()
+                shot_tasks = [t for t in raw_all if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")]
+            except Exception:
+                pass
+
+        active_shots = [t for t in shot_tasks if str(t.get("status") or "").lower() not in {"done", "completed", "已完成"}]
+        ready_shots = [t for t in shot_tasks if str(t.get("status") or "").lower() in {"done", "completed", "已完成"}]
+
+        if not active_shots and not ready_shots:
+            tk.Label(
+                self.task_frame,
+                text="暂无排队中的 Web 分镜任务\n\n在 Codex 中输入 $aide-video 即可全自动规划分镜并推送到这里！",
+                bg="#ffffff",
+                fg="#777f8f",
+                font=("Microsoft YaHei UI", self._navigation_font_size()),
+                justify="center",
+                pady=16,
+            ).pack(fill="x")
+            return
+
+        # -------------------------------------------------------------
+        # 3. 待生成分镜卡片 (主工作区)
+        # -------------------------------------------------------------
+        for task in active_shots:
+            self._render_single_shot_ui_card(task, is_done=False)
+
+        # -------------------------------------------------------------
+        # 4. 已就绪/已归档分镜抽屉 (默认折叠收缩)
+        # -------------------------------------------------------------
+        if ready_shots:
+            archive_bar = tk.Frame(self.task_frame, bg="#f1faf4", bd=1, relief="solid", padx=round(6 * s), pady=round(4 * s))
+            archive_bar.pack(fill="x", pady=(8, 4), padx=1)
+
+            collapsed = getattr(self, "archived_shots_collapsed", True)
+            arrow_sym = "▶" if collapsed else "▼"
+            toggle_lbl = tk.Label(
+                archive_bar,
+                text=f"{arrow_sym} 已就绪/已归档分镜 ({len(ready_shots)}个)",
+                font=("Microsoft YaHei UI", round(7.5 * s), "bold"),
+                bg="#f1faf4",
+                fg="#166534",
+                cursor="hand2",
+            )
+            toggle_lbl.pack(side="left")
+            toggle_lbl.bind("<Button-1>", lambda _e: self._toggle_archived_shots())
+
+            def _clean_all_archived():
+                try:
+                    from shared_runtime import runtime
+                    all_t = runtime.read_tasks()
+                    remain = [t for t in all_t if (t.get("task_id") or t.get("id")) not in [x.get("task_id") or x.get("id") for x in ready_shots]]
+                    runtime.write_tasks(remain)
+                    self._set_status(f"已清理归档 {len(ready_shots)} 个分镜任务", "#239957", 2000)
+                    self.refresh()
+                except Exception as err:
+                    self._set_status(f"归档失败: {err}", "#b42318", 2000)
+
+            tk.Button(
+                archive_bar,
+                text="🧹 一键清理已完成",
+                command=_clean_all_archived,
+                relief="flat",
+                bg="#ffffff",
+                fg="#166534",
+                font=("Microsoft YaHei UI", round(7 * s)),
+                cursor="hand2",
+                padx=4,
+                pady=1,
+                bd=1,
+            ).pack(side="right")
+
+            if not collapsed:
+                for task in ready_shots:
+                    self._render_single_shot_ui_card(task, is_done=True)
+
+    def _render_single_shot_ui_card(self, task, is_done=False):
+        tk = self.tk
+        s = 1.0
+        meta = task.get("metadata") or {}
+        title = task.get("title") or "分镜"
+        dialogue = task.get("dialogue") or meta.get("dialogue") or ""
+        prompt = task.get("prompt") or meta.get("prompt") or ""
+        img_path = task.get("image_path") or meta.get("image_path") or ""
+        tid = task.get("task_id") or task.get("id") or ""
+
+        # 检查是否绑定了特定目标
+        bound_tgt_id = getattr(self, "shot_target_bindings", {}).get(tid)
+        bound_tgt = next((t for t in (self.web_targets or []) if t.get("id") == bound_tgt_id), None)
+        bound_label = f" ➔ [{bound_tgt.get('name', '')[:12]}]" if bound_tgt else ""
+
+        border_col = "#2e9d55" if is_done else "#dbe2ea"
+        card = tk.Frame(self.task_frame, bg="#ffffff", bd=1, relief="solid", padx=round(8 * s), pady=round(8 * s))
+        card.pack(fill="x", pady=(0, 6), padx=1)
+
+        # 头部
+        head = tk.Frame(card, bg="#ffffff")
+        head.pack(fill="x", pady=(0, 3))
+        tk.Label(
+            head,
+            text=f"{'✅ [已就绪] ' if is_done else '🎬 '}{title}{bound_label}",
+            font=("Microsoft YaHei UI", round(8 * s), "bold"),
+            bg="#ffffff",
+            fg="#059669" if is_done else ("#7c3aed" if bound_tgt else "#0f172a"),
+        ).pack(side="left")
+
+        # 主体: 左侧大尺寸清晰缩略图 (宽72x高108，占足版面不被挤压) + 右侧文本
+        body = tk.Frame(card, bg="#ffffff")
+        body.pack(fill="x", pady=(0, 4))
+
+        if img_path and os.path.exists(img_path):
+            thumb_cache_key = f"{img_path}::active-shot-full-height-v4"
+            if thumb_cache_key not in self.thumbnail_cache:
+                try:
+                    from PIL import Image, ImageTk
+                    with Image.open(img_path) as im:
+                        im_c = im.copy()
+                        # 这是后定义且实际生效的 Web 分镜渲染路径。
+                        # 缩略图按卡片主体高度放大，避免左侧只剩一条小图。
+                        im_c.thumbnail((round(180 * s), round(300 * s)))
+                        self.thumbnail_cache[thumb_cache_key] = ImageTk.PhotoImage(im_c)
+                except Exception:
+                    pass
+            thumb = self.thumbnail_cache.get(thumb_cache_key)
+            if thumb:
+                lbl_t = tk.Label(body, image=thumb, bg="#f8fafc", bd=1, relief="solid", cursor="hand2")
+                lbl_t._thumb = thumb
+                lbl_t.pack(side="left", padx=(0, 8))
+                lbl_t.bind("<Button-1>", lambda _e, p=img_path: self._copy_single_image(p))
+
+        text_f = tk.Frame(body, bg="#ffffff")
+        text_f.pack(side="left", fill="both", expand=True)
+
+        def _fit_active_shot_text(_event=None):
+            # 文本区跟随卡片剩余宽度，不能固定成 210/220px，
+            # 否则缩略图变大后文字会继续挤在左侧，右边留下空白。
+            wrap = max(round(260 * s), text_f.winfo_width() - round(8 * s))
+            for widget in text_f.winfo_children():
+                if isinstance(widget, tk.Label):
+                    widget.configure(wraplength=wrap)
+
+        text_f.bind("<Configure>", _fit_active_shot_text)
+
+        if dialogue:
+            tk.Label(
+                text_f,
+                text=f"💬 {dialogue}",
+                font=("Microsoft YaHei UI", round(7.5 * s)),
+                bg="#ffffff",
+                fg="#334155",
+                wraplength=round(260 * s),
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 2))
+
+        if prompt:
+            p_box = tk.Label(
+                text_f,
+                text=prompt,
+                font=("Microsoft YaHei UI", round(7 * s)),
+                bg="#f0fdf4",
+                fg="#15803d",
+                wraplength=round(260 * s),
+                justify="left",
+                anchor="w",
+                padx=4,
+                pady=3,
+                bd=1,
+                relief="solid",
+                cursor="hand2",
+            )
+            p_box.pack(fill="x")
+            p_box.bind("<Button-1>", lambda _e, p=prompt: self._copy_single_text(p, "Prompt 已复制"))
+
+        # 底部操作按钮行
+        btn_row = tk.Frame(card, bg="#ffffff")
+        btn_row.pack(fill="x", pady=(3, 0))
+
+        # 优先使用绑定的目标，未绑定则使用当前选中的目标
+        active_tgt = bound_tgt or next((t for t in (self.web_targets or []) if t.get("id") == self.selected_target_id), None)
+
+        tk.Button(
+            btn_row,
+            text="🚀 派发到输入框",
+            command=lambda p=prompt, im=img_path, tgt=active_tgt: self._dispatch_to_calibrated_target(p, im, tgt),
+            relief="flat",
+            bg="#0867f2",
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", round(7 * s), "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+        ).pack(side="left", padx=(0, 3))
+
+        if img_path:
+            tk.Button(
+                btn_row,
+                text="📋 贴图",
+                command=lambda p=img_path: self._copy_single_image(p),
+                relief="flat",
+                bg="#f1f5f9",
+                fg="#334155",
+                font=("Microsoft YaHei UI", round(7 * s)),
+                cursor="hand2",
+                padx=3,
+                pady=1,
+            ).pack(side="left", padx=(0, 3))
+
+        if prompt:
+            tk.Button(
+                btn_row,
+                text="📝 贴词",
+                command=lambda p=prompt: self._copy_single_text(p, "Prompt 已复制"),
+                relief="flat",
+                bg="#f1f5f9",
+                fg="#334155",
+                font=("Microsoft YaHei UI", round(7 * s)),
+                cursor="hand2",
+                padx=3,
+                pady=1,
+                ).pack(side="left", padx=(0, 3))
+
+        tk.Button(
+            btn_row,
+            text="✅ 已完成" if is_done else "标记完成",
+            command=lambda t=task: self.execute_task_action("complete", t),
+            relief="flat",
+            bg="#ecfdf5" if is_done else "#f1f5f9",
+            fg="#047857" if is_done else "#64748b",
+            font=("Microsoft YaHei UI", round(7 * s)),
+            cursor="hand2",
+            padx=3,
+            pady=1,
+        ).pack(side="right")
+
+
+    def _ensure_global_combo_calibration_daemon(self):
+        if getattr(self, "_combo_daemon_started", False):
+            return
+        self._combo_daemon_started = True
+
+        import threading
+        def _loop():
+            import ctypes, time
+            user32 = ctypes.windll.user32
+            VK_MENU, VK_SHIFT, VK_LBUTTON, VK_RBUTTON = 0x12, 0x10, 0x01, 0x02
+            print("[CALIBRATE-DAEMON] Global Alt+Shift+Click daemon active...", flush=True)
+
+            while True:
+                try:
+                    alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                    l_btn = bool((user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_LBUTTON) & 0x0001))
+                    r_btn = bool((user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_RBUTTON) & 0x0001))
+
+                    if alt and shift and (l_btn or r_btn):
+                        from media_watcher import capture_target_at_point, POINT
+                        pt = POINT()
+                        user32.GetCursorPos(ctypes.byref(pt))
+                        res = capture_target_at_point(pt)
+                        if res.get("ok"):
+                            target = res["target"]
+                            self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
+                            self.web_targets.insert(0, target)
+                            self.web_targets = self.web_targets[:20]
+                            self._save_web_targets()
+                            self.selected_target_id = target.get("id")
+
+                            try:
+                                import urllib.request, json
+                                req = urllib.request.Request(
+                                    f"{BRIDGE_URL.rstrip('/')}/api/web-targets/register",
+                                    data=json.dumps(target).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"}
+                                )
+                                urllib.request.urlopen(req, timeout=3)
+                            except Exception:
+                                pass
+
+                            self.root.after(0, lambda: (
+                                self._set_status(f"🎯 快捷捕获成功: {target.get('name', '')[:18]}", "#239957", 2500),
+                                self._render(self.current_model)
+                            ))
+                        time.sleep(1.0) # 避免单次按键重复触发
+                except Exception:
+                    pass
+                time.sleep(0.02)
+
+        threading.Thread(target=_loop, daemon=True, name="aide-combo-calib").start()
+
+
+    def toggle_calibration_mode(self):
+        self.calibration_mode_enabled = not getattr(self, "calibration_mode_enabled", False)
+        if self.calibration_mode_enabled:
+            self._start_calibration_listener()
+            self._set_status("🎯 标定模式已开启：在网页输入框按 [Alt+Shift+点击] 即可捕获！", "#0867f2", 3500)
+        else:
+            self._stop_calibration_listener()
+            self._set_status("⚪ 标定模式已关闭", "#64748b", 1500)
+        self._render(self.current_model)
+
+    def _start_calibration_listener(self):
+        import threading
+        if getattr(self, "_calib_stop_event", None):
+            self._calib_stop_event.set()
+
+        self._calib_stop_event = threading.Event()
+        stop_ev = self._calib_stop_event
+
+        def _loop():
+            import ctypes, time
+            user32 = ctypes.windll.user32
+            VK_MENU, VK_SHIFT, VK_LBUTTON, VK_RBUTTON = 0x12, 0x10, 0x01, 0x02
+            print("[CALIBRATE-SWITCH] Calibration mode active, listening for Alt+Shift+Click...", flush=True)
+
+            while not stop_ev.is_set():
+                try:
+                    alt = bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
+                    shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
+                    l_btn = bool((user32.GetAsyncKeyState(VK_LBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_LBUTTON) & 0x0001))
+                    r_btn = bool((user32.GetAsyncKeyState(VK_RBUTTON) & 0x8000) or (user32.GetAsyncKeyState(VK_RBUTTON) & 0x0001))
+
+                    if alt and shift and (l_btn or r_btn):
+                        from media_watcher import capture_target_at_point, POINT
+                        pt = POINT()
+                        user32.GetCursorPos(ctypes.byref(pt))
+                        res = capture_target_at_point(pt)
+                        if res.get("ok"):
+                            target = res["target"]
+                            self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
+                            self.web_targets.insert(0, target)
+                            self.web_targets = self.web_targets[:20]
+                            self._save_web_targets()
+                            self.selected_target_id = target.get("id")
+
+                            try:
+                                import urllib.request, json
+                                req = urllib.request.Request(
+                                    f"{BRIDGE_URL.rstrip('/')}/api/web-targets/register",
+                                    data=json.dumps(target).encode("utf-8"),
+                                    headers={"Content-Type": "application/json"}
+                                )
+                                urllib.request.urlopen(req, timeout=3)
+                            except Exception:
+                                pass
+
+                            # 捕获成功后自动关闭标定模式
+                            self.calibration_mode_enabled = False
+                            stop_ev.set()
+
+                            self.root.after(0, lambda: (
+                                self._set_status(f"🎯 成功标定: {target.get('name', '')[:18]} (标定模式已自动完成关闭)", "#239957", 3000),
+                                self._render(self.current_model)
+                            ))
+                            break
+                        time.sleep(0.5)
+                except Exception:
+                    pass
+                time.sleep(0.02)
+
+        t = threading.Thread(target=_loop, daemon=True, name="aide-switch-calib")
+        t.start()
+        self._calib_thread = t
+
+    def _stop_calibration_listener(self):
+        if getattr(self, "_calib_stop_event", None):
+            self._calib_stop_event.set()
+            self._calib_stop_event = None
+
+
+    def _show_smart_window_picker(self):
+        """智能探测当前所有打开的浏览器窗口，一键快速标定，彻底免受物理点击监听失效困扰。"""
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+
+        browser_windows = []
+        def enum_cb(h, _):
+            if user32.IsWindowVisible(h):
+                length = user32.GetWindowTextLengthW(h)
+                if length > 0:
+                    buff = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(h, buff, length + 1)
+                    title = buff.value
+
+                    cls_buff = ctypes.create_unicode_buffer(256)
+                    user32.GetClassNameW(h, cls_buff, 256)
+                    cls_name = cls_buff.value
+
+                    # 识别浏览器类名或标题
+                    if any(k in title.lower() or k in cls_name.lower() for k in ["chrome", "edge", "360", "firefox", "brave", "dreamina", "flow", "jimeng", "kling"]):
+                        # 排除 AideLink 浮窗自身
+                        if "aidelink" not in title.lower() and "moneyprinter" not in title.lower():
+                            browser_windows.append({"hwnd": h, "title": title, "class": cls_name})
+            return True
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
+
+        if not browser_windows:
+            self._set_status("未检测到打开的浏览器窗口", "#b42318", 2000)
+            return
+
+        menu = self.tk.Menu(self.root, tearoff=False)
+        for w in browser_windows:
+            w_hwnd = w["hwnd"]
+            w_title = w["title"]
+            from media_watcher import _extract_clean_platform_name, _disambiguate_target_name
+            p_name = _extract_clean_platform_name(w_title, "chrome.exe")
+            p_name = _disambiguate_target_name(p_name, w_hwnd, "chrome.exe", w_title, self.web_targets or [])
+
+            def _pick(hwnd_val=w_hwnd, title_val=w_title, name_val=p_name):
+                target_id = f"target_{int(time.time() * 1000) % 100000}"
+                import psutil
+                pid_value = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd_val, ctypes.byref(pid_value))
+                process_name = "chrome.exe"
+                browser_identity = {}
+                try:
+                    proc = psutil.Process(int(pid_value.value))
+                    process_name = proc.name() or process_name
+                    browser_identity["browser_executable"] = proc.exe() or ""
+                    for arg in proc.cmdline() or []:
+                        if arg.startswith("--user-data-dir="):
+                            browser_identity["browser_user_data_dir"] = arg.split("=", 1)[1].strip('"')
+                        elif arg.startswith("--profile-directory="):
+                            browser_identity["browser_profile_directory"] = arg.split("=", 1)[1].strip('"')
+                except Exception:
+                    pass
+                entry = {
+                    "id": target_id,
+                    "name": name_val,
+                    "window_title": title_val,
+                    "process_name": process_name,
+                    "hwnd": hwnd_val,
+                    "cdp_port": 9222 + (int(target_id.split("_")[-1]) % 100),
+                    **browser_identity,
+                    # 记录当前浏览器地址栏中的完整 URL（包含 query string），
+                    # 例如 /ai-tool/generate?type=video；失败时才回退到平台首页。
+                    "launch_url": self._capture_browser_url(hwnd_val) or self._web_target_url({"name": name_val}),
+                    "download_dir": str(Path.home() / "Downloads"),
+                    "pct_x": 0.5, # 默认居中偏下输入框位置
+                    "pct_y": 0.88,
+                    "daily_count": 0,
+                    "count_date": time.strftime("%Y-%m-%d"),
+                    "quota_status": "has_quota",
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target_id]
+                self.web_targets.insert(0, entry)
+                self.web_targets = self.web_targets[:20]
+                self._save_web_targets()
+                self.selected_target_id = target_id
+                self._set_status(f"🎯 成功标定: {name_val}", "#239957", 2500)
+                self._render(self.current_model)
+
+            menu.add_command(label=f"🌐 {p_name} ({w_title[:28]}...)", command=_pick)
+
+        menu.tk_popup(self.root.winfo_pointerx(), self.root.winfo_pointery())
+
+    def _restart_after_web_calibration(self):
+        """Exit this float and relaunch it after the single-instance port is released."""
+        script = Path(__file__).resolve()
+
+        def relaunch():
+            time.sleep(1.2)
+            subprocess.Popen(
+                [str(Path(sys.executable)), str(script)],
+                cwd=str(script.parent),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+
+        threading.Thread(target=relaunch, daemon=False, name="AideLinkWebCalibrationRestart").start()
+        self.root.destroy()
+
+
+    def _select_and_test_focus_target(self, target_id):
+        """选中行内目标后测试其输入框聚焦，避免依赖用户先点圆点。"""
+        self.selected_target_id = target_id
+        self._test_focus_target()
+
+    @staticmethod
+    def _web_target_url(target):
+        """Return the official landing page used to reopen a calibrated Web target."""
+        explicit = str(target.get("launch_url") or "").strip()
+        if explicit:
+            return explicit
+        name = str(target.get("name") or "").lower()
+        if "flow" in name:
+            return "https://labs.google/fx/tools/flow"
+        if "即梦" in name or "jimeng" in name:
+            return "https://www.jimeng.com/"
+        if "dreamina" in name:
+            return "https://dreamina.capcut.com/"
+        return ""
+
+    def _capture_browser_url(self, hwnd):
+        """Read the active browser address bar once during calibration."""
+        try:
+            import pyautogui
+            from inject_to_ide import activate_window
+            import pygetwindow as gw
+
+            win = next((item for item in gw.getAllWindows() if item._hWnd == hwnd), None)
+            if not win or not activate_window(win):
+                return ""
+            old_clipboard = ""
+            try:
+                old_clipboard = self.root.clipboard_get()
+            except Exception:
+                pass
+            pyautogui.hotkey("ctrl", "l")
+            time.sleep(0.12)
+            pyautogui.hotkey("ctrl", "c")
+            time.sleep(0.12)
+            try:
+                url = str(self.root.clipboard_get() or "").strip()
+            except Exception:
+                url = ""
+            pyautogui.press("esc")
+            if old_clipboard:
+                try:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(old_clipboard)
+                except Exception:
+                    pass
+            return url if url.startswith(("http://", "https://")) else ""
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _launch_web_target(target, url):
+        """Open a missing target page in the exact recorded browser/profile."""
+        import subprocess
+        browser = str(target.get("browser_executable") or "").strip()
+        if not browser:
+            process_name = str(target.get("process_name") or "").strip().lower()
+            browser = {
+                "msedge.exe": "msedge.exe",
+                "firefox.exe": "firefox.exe",
+                "brave.exe": "brave.exe",
+                "360chromex.exe": "360chromex.exe",
+            }.get(process_name, process_name or "chrome.exe")
+        args = [browser, "--new-window"]
+        user_data = str(target.get("browser_user_data_dir") or "").strip()
+        profile = str(target.get("browser_profile_directory") or "").strip()
+        if user_data:
+            args.append(f"--user-data-dir={user_data}")
+        if profile:
+            args.append(f"--profile-directory={profile}")
+        args.append(url)
+        try:
+            # 新目标优先以 CDP 模式启动；旧目标仍保留普通启动回退。
+            try:
+                from cdp_browser import launch_with_cdp
+                cdp_port = int(target.get("cdp_port") or 9222)
+                if launch_with_cdp(target, url, cdp_port):
+                    return True
+            except Exception:
+                pass
+            subprocess.Popen(args)
+            return True
+        except OSError:
+            try:
+                os.startfile(url)
+                return True
+            except OSError:
+                return False
+
+    def _test_focus_target(self):
+        targets = self.web_targets or []
+        target = next((t for t in targets if t.get("id") == self.selected_target_id), None)
+        if not target:
+            self._set_status("请先在上方列表选择一个标定目标", "#b42318", 2000)
+            return
+
+        t_name = target.get("name") or "目标"
+        launch_url = str(target.get("launch_url") or "").strip() or self._web_target_url(target)
+        self._set_status(f"🎯 正在测试聚焦 {t_name} 输入框...", "#0867f2", 1500)
+
+        import threading
+        def _do_focus():
+            try:
+                from inject_to_ide import activate_window
+                import ctypes, time, pyautogui
+                from ctypes import wintypes
+                import pygetwindow as gw
+                user32 = ctypes.windll.user32
+
+                if target.get("platform_config_id"):
+                    from media_watcher import dispatch_via_web_accessibility, dispatch_via_web_extension
+                    if "360" in str(target.get("process_name") or "").lower():
+                        # 360 会长期缓存旧 service worker；使用兼容的 DOM 注入
+                        # 指令写入可见标记，写入成功本身就是最可靠的聚焦验证。
+                        result = dispatch_via_web_extension(
+                            target,
+                            prompt="聚焦成功",
+                            action="inject",
+                        )
+                    else:
+                        result = dispatch_via_web_accessibility(target, action="focus")
+                    if result.get("ok"):
+                        self.root.after(0, lambda: self._set_status(f"✅ 已通过网页元素聚焦 {t_name} 输入框", "#239957", 2500))
+                    else:
+                        error = result.get("error") or "浏览器插件未确认聚焦"
+                        self.root.after(0, lambda err=error: self._set_status(f"{t_name}: {err}", "#b42318", 4500))
+                    return
+
+                # 1. 查找窗口
+                win = None
+                target_hwnd = target.get("hwnd")
+                user32 = ctypes.windll.user32
+                if target_hwnd and user32.IsWindow(target_hwnd):
+                    for w in gw.getAllWindows():
+                        if w._hWnd == target_hwnd:
+                            win = w
+                            break
+                if not win:
+                    win_title = target.get("window_title") or target.get("name") or ""
+                    for w in gw.getAllWindows():
+                        if w.title and win_title.lower() in w.title.lower():
+                            win = w
+                            break
+
+                if not win:
+                    process_name = str(target.get("process_name") or "").strip().lower()
+                    if not launch_url or not self._launch_web_target(target, launch_url):
+                        self.root.after(0, lambda: self._set_status(f"未找到窗口且无法打开页面: {t_name}", "#b42318", 2500))
+                        return
+                    self.root.after(0, lambda: self._set_status(f"正在打开 {t_name} 页面并等待输入框...", "#0867f2", 2500))
+                    # 新窗口启动和网页加载是异步的，轮询原窗口标题/进程，
+                    # 找到后再继续激活和点击标定坐标。
+                    deadline = time.time() + 12
+                    while time.time() < deadline and not win:
+                        time.sleep(0.5)
+                        for candidate in gw.getAllWindows():
+                            if not candidate.title or not candidate.title.strip():
+                                continue
+                            if win_title and win_title.lower() in candidate.title.lower():
+                                win = candidate
+                                break
+                            if process_name:
+                                try:
+                                    from inject_to_ide import _window_process_name
+                                    if _window_process_name(candidate) == process_name:
+                                        win = candidate
+                                        break
+                                except Exception:
+                                    pass
+                    if not win:
+                        self.root.after(0, lambda: self._set_status(f"页面已打开但尚未找到对应窗口，请稍后再点聚焦: {t_name}", "#b42318", 3000))
+                        return
+
+                # 2. 激活窗口到前台
+                activate_window(win)
+                # 窗口出现不代表页面已经完成导航；360 会先创建窗口，随后才加载
+                # React 页面。给页面一个稳定等待期，避免点击到空白/旧页面位置。
+                self.root.after(0, lambda: self._set_status(f"正在等待 {t_name} 页面加载完成...", "#0867f2", 2500))
+                previous_title = str(getattr(win, "title", "") or "")
+                stable_since = time.time()
+                deadline = time.time() + 8
+                while time.time() < deadline:
+                    time.sleep(0.5)
+                    current_title = str(getattr(win, "title", "") or "")
+                    if current_title != previous_title:
+                        previous_title = current_title
+                        stable_since = time.time()
+                    if time.time() - stable_since >= 2.0:
+                        break
+                time.sleep(1.0)
+                activate_window(win)
+                time.sleep(0.4)
+
+                # CDP 可用时按平台 DOM 规则聚焦真实输入框；不可用时继续使用
+                # 旧目标坐标作为兼容回退。
+                try:
+                    from cdp_browser import focus_prompt
+                    if focus_prompt(int(target.get("cdp_port") or 9222), launch_url):
+                        self.root.after(0, lambda: self._set_status(f"✅ 已通过页面元素聚焦 {t_name}", "#239957", 2500))
+                        return
+                except Exception:
+                    pass
+
+                # 3. CDP 不可用时，使用已保存的账号坐标；若账号没有单独坐标，
+                # 目标加载时已经继承平台级 Dreamina 坐标，不使用临时硬编码位置。
+                hwnd = win._hWnd
+                client_rect = wintypes.RECT()
+                if user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+                    win_w = max(client_rect.right - client_rect.left, 1)
+                    win_h = max(client_rect.bottom - client_rect.top, 1)
+                    pct_x = target.get("pct_x", 0.5)
+                    click_x = int(pct_x * win_w)
+                    click_y = int(target.get("top_y", 250))
+
+                    screen_pt = wintypes.POINT(click_x, click_y)
+                    user32.ClientToScreen(hwnd, ctypes.byref(screen_pt))
+
+                    pyautogui.click(screen_pt.x, screen_pt.y)
+                    self.root.after(0, lambda: self._set_status(f"✅ 成功聚焦 {t_name} 输入框！", "#239957", 2500))
+            except Exception as e:
+                self.root.after(0, lambda: self._set_status(f"聚焦异常: {e}", "#b42318", 2000))
+
+        threading.Thread(target=_do_focus, daemon=True).start()
+
     def _render_tools_tab(self):
         if self._active_tool_surface((self.current_model or {}).get("capabilities")) == "android":
             self._render_apk_queue_cards()
@@ -2125,13 +4460,18 @@ class FloatingWindowApp:
         if len(platforms) < 2 or self.selected_surface not in platforms:
             self.selected_surface = None
         self.current_model = model
+        self._raw_tasks_with_media = model.get("tasks", [])
         self.selected_ide_key = choose_selected_ide(
             self.selected_ide_key,
             model["ides"],
             model.get("selected_target_key"),
         )
         self.root.title(model["title"])
-        visible_tasks = [task for task in model["tasks"] if task.get("content_kind") != "inspiration"]
+        raw_model_tasks = [task for task in model["tasks"] if task.get("content_kind") != "inspiration"]
+        # media_shot 专属分镜任务只给 web_tab 使用，严禁流入常规待派发或普通任务列表
+        visible_tasks = [t for t in raw_model_tasks if t.get("task_type") != "media_shot" and not (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")]
+        if self.active_tab != "web":
+            visible_tasks = [t for t in visible_tasks if t.get("task_type") != "media_shot" and not (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")]
         pending_tasks = [
             task for task in visible_tasks
             if _task_group_name(task) == "待派发"
@@ -2156,6 +4496,9 @@ class FloatingWindowApp:
                 + 185
                 + min(3, len(getattr(self, "prompt_candidates", []) or [])) * 38
             )
+        elif self.active_tab == "web":
+            shot_tasks = [t for t in visible_tasks if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")]
+            content_height = 50 + max(1, len(shot_tasks)) * 140
         elif self.active_tab == "manage":
             grouped = (
                 ("进行中", [task for task in visible_tasks if _task_group_name(task) == "进行中"]),
@@ -2241,11 +4584,13 @@ class FloatingWindowApp:
             )
             self.tab_lines[key].config(bg="#0867f2" if active else "#dbe2ea")
         self._clear_rows(self.task_frame)
-        tasks = [task for task in model["tasks"] if task.get("content_kind") != "inspiration"]
+        tasks = list(visible_tasks)
         if self.compact_mode:
             self._render_compact_pending_task(compact_pending_task)
         elif self.active_tab == "create":
             self._render_create_tab(tasks, summary_styles)
+        elif self.active_tab == "web":
+            self._render_web_tab()
         elif self.active_tab == "tools":
             self._render_tools_tab()
         elif any(_task_group_name(task) != "待派发" for task in tasks):
@@ -2944,7 +5289,7 @@ class FloatingWindowApp:
             self._set_status("请先在标题栏选择 Android、Web 或 Windows", "#b42318", 2200)
             return
         active_tab = getattr(self, "active_tab", "")
-        current_page = active_tab if active_tab in {"create", "manage", "tools"} else ""
+        current_page = active_tab if active_tab in {"create", "manage", "web", "tools"} else ""
         page_query = f"&current_page={current_page}" if current_page else ""
         self._run_api(
             f"/api/project-map/interfaces?surface={surface}{page_query}",
@@ -4167,7 +6512,7 @@ class FloatingWindowApp:
             self._stop_quota_poll()
 
     def select_tab(self, tab):
-        if tab not in {"create", "manage", "tools"}:
+        if tab not in {"create", "manage", "web", "tools"}:
             return
         self.active_tab = tab
         self._render(self.current_model)
@@ -4967,6 +7312,98 @@ class FloatingWindowApp:
         if not task_id:
             self._set_status("任务缺少 ID", "#b42318")
             return
+        metadata = task.get("metadata") or {}
+        if action == "copy_image":
+            img_path = metadata.get("image_path")
+            if not img_path or not os.path.exists(img_path):
+                self._set_status("图片不存在", "#b42318", 1500)
+                return
+            try:
+                from media_watcher import set_image_to_clipboard
+                if set_image_to_clipboard(img_path):
+                    self._set_status("图片已复制 (可在 Flow 按 Ctrl+V 粘贴)", "#239957", 2000)
+                else:
+                    self._set_status("复制图片失败", "#b42318", 1500)
+            except Exception as e:
+                self._set_status(f"复制失败: {e}", "#b42318", 1500)
+            return
+
+        if action == "copy_prompt":
+            prompt = metadata.get("prompt") or ""
+            if not prompt:
+                self._set_status("无 Prompt", "#b42318", 1500)
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append(prompt)
+            self.root.update_idletasks()
+            self._set_status("Prompt 已复制", "#239957", 1500)
+            return
+
+        if action == "copy_dialogue":
+            dialogue = metadata.get("dialogue") or ""
+            if not dialogue:
+                self._set_status("无台词", "#b42318", 1500)
+                return
+            self.root.clipboard_clear()
+            self.root.clipboard_append(dialogue)
+            self.root.update_idletasks()
+            self._set_status("台词已复制", "#239957", 1500)
+            return
+
+        if action == "harvest_download":
+            shot_idx = metadata.get("shot_index") or 1
+            from media_watcher import media_shot_video_path
+            target = str(media_shot_video_path(shot_idx))
+            self._set_status("正在监听 Downloads 目录新视频...", "#0867f2", 3000)
+            import threading
+            def _do_harvest():
+                try:
+                    from media_watcher import watch_and_harvest_download
+                    res = watch_and_harvest_download(target, timeout_sec=120)
+                    if res.get("ok"):
+                        self.root.after(0, lambda: (
+                            self._set_status(f"分镜 {shot_idx} 视频已归集!", "#239957", 2500),
+                            self.execute_task_action("complete", task)
+                        ))
+                    else:
+                        self.root.after(0, lambda: self._set_status("未检测到新下载", "#b42318", 2000))
+                except Exception as e:
+                    self.root.after(0, lambda: self._set_status(f"监听失败: {e}", "#b42318", 2000))
+            threading.Thread(target=_do_harvest, daemon=True).start()
+            return
+
+        if action == "inject_web":
+            img_path = metadata.get("image_path")
+            prompt = metadata.get("prompt") or ""
+            self._set_status("正在注入浏览器...", "#0867f2", 1500)
+            import threading
+            def _do_inject():
+                try:
+                    from inject_to_ide import find_window_by_aliases, activate_window, _send_key_combination
+                    VK_CONTROL, VK_V = 0x11, 0x56
+                    win = find_window_by_aliases(title_aliases=["Flow", "Google", "Chrome", "Edge", "Labs"], process_names=["chrome.exe", "msedge.exe"])
+                    if not win:
+                        self.root.after(0, lambda: self._set_status("未找到浏览器窗口", "#b42318", 2000))
+                        return
+                    activate_window(win)
+                    time.sleep(0.3)
+                    if img_path and os.path.exists(img_path):
+                        from media_watcher import set_image_to_clipboard
+                        set_image_to_clipboard(img_path)
+                        time.sleep(0.1)
+                        _send_key_combination(VK_CONTROL, VK_V)
+                        time.sleep(1.2)
+                    if prompt:
+                        from inject_to_ide import robust_copy
+                        robust_copy(prompt)
+                        time.sleep(0.1)
+                        _send_key_combination(VK_CONTROL, VK_V)
+                    self.root.after(0, lambda: self._set_status("已注入图文到浏览器!", "#239957", 2000))
+                except Exception as e:
+                    self.root.after(0, lambda: self._set_status(f"注入失败: {e}", "#b42318", 2000))
+            threading.Thread(target=_do_inject, daemon=True).start()
+            return
+
         if action == "edit":
             self.test_feedback_task_id = None
             self.input_draft_before_test_feedback = ""
@@ -5453,6 +7890,8 @@ class FloatingWindowApp:
 
     def _set_monitor_profile(self, monitor):
         geometry = _geometry_for_monitor(monitor)
+        # 保留原有的 per-monitor UI 缩放策略。其它页面已经按该倍率正常工作，
+        # Web 注入页的可读性在各自渲染函数中单独处理，不能在这里改变全局尺寸。
         ui_scale = geometry.ui_scale
         monitor_signature = (
             *monitor[:4],
@@ -5748,7 +8187,7 @@ class FloatingWindowApp:
         state = self._read_window_state()
         draft = str(state.get("input_draft") or "")
         restored_tab = str(state.get("active_tab") or "")
-        if restored_tab in {"create", "manage", "tools"}:
+        if restored_tab in {"create", "manage", "web", "tools"}:
             self.active_tab = restored_tab
         self.compact_mode = state.get("compact_mode") is True
         self._sync_compact_button()
@@ -6239,6 +8678,8 @@ class FloatingWindowApp:
                             self._post_ui(self.activate)
                         if command == b"activate_focus":
                             self._post_ui(self.activate_focus)
+                        if command == b"reload_web_targets":
+                            self._post_ui(self.reload_web_targets)
             except OSError:
                 return
             finally:
@@ -6252,6 +8693,13 @@ class FloatingWindowApp:
 
     def open_settings(self):
         webbrowser.open(f"{BRIDGE_URL.rstrip('/')}/settings.html")
+
+    def reload_web_targets(self):
+        self.web_targets = self._load_web_targets()
+        if not any(item.get("id") == self.selected_target_id for item in self.web_targets):
+            self.selected_target_id = self.web_targets[0].get("id") if self.web_targets else None
+        self._render(self.current_model)
+        self._set_status("🎯 网页目标已标定并通过自动聚焦验证", "#239957", 3500)
 
     def open_project_management(self):
         webbrowser.open(f"{BRIDGE_URL.rstrip('/')}/?page=tasks")

@@ -23,9 +23,10 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | AI 协作层 | ✅ 可用，继续优化 | 支持任务派发、IDE 注入、模型调用、反馈通知等流程 |
 | 文档治理 | ✅ 基本完成 | `TECH_DEBT.md` 与 `PROGRESS.md` 已按职责分离；2026-07-24 完成 P0/P1/P2/P3 复核与状态更新 |
 
-### 当前版本：1.0.14（Server / 2026-08-03 bump）
+### 当前版本：1.0.15（迁移前基线 / 2026-08-20 bump）
 
-- **版本号**：`version.json` = 1.0.14；Android 端保持 1.0.10（`versionCode` = 81，`versionName` = "1.0.10"）
+- **版本号**：`version.json` / `server/version.json` / Android `versionName` = 1.0.15；Android `versionCode` = 84。
+- **本次基线**：纳入 Web Agent 动态标定、DOM 输入框验证、网页注入队列、媒体分镜工作流与浮窗 Web 注入能力，作为视频插件化迁移前的可回滚版本。
 - **Windows 安装方式**：Release 安装包优先；内置 Python 运行时、依赖锁定、安装/卸载自检和单一托盘互斥已纳入发布流程。
 - **基线 tag**：`v0.8.0-productization-baseline`
 - **用途**：产品化工作（见 `docs/productization/productization-plan.md`）的回滚锚点。任何阶段把功能改坏时，`git checkout v0.8.0-productization-baseline` 可精确回到此基线。
@@ -46,6 +47,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | `model_registry` 集成 | `phone_chat_bridge.py` | ✅ 正常 |
 | IDE 扫描器 | `ide_scanner.py` | ✅ 正常 |
 | IDE 扫描安全修复 | `ide_scanner.py` | ✅ 正常，不再启动 GUI IDE 进程 |
+| Web 媒体流协作与下载归集 | `server/media_watcher.py`, `server/mcp_server.py` | ✅ 正常，支持图像剪贴板写入、Downloads目录自动嗅探与 MPT 本地终剪 |
 | 桌面 IDE API | `/api/desktop-ides`, `/api/scan-ides` | ✅ 正常 |
 | OC Web 停止进程兜底 | `routes/ide_routes.py` | ✅ 正常 |
 | Aide 显示名统一 | `routes/*`, `static/*`, `templates/dashboard.html` | ✅ 正常 |

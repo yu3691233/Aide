@@ -1,0 +1,43 @@
+import sys
+from pathlib import Path
+
+
+SERVER_DIR = Path(__file__).resolve().parents[2] / "server"
+sys.path.insert(0, str(SERVER_DIR))
+
+from web_platform_profiles import parse_prompt_element
+
+
+def test_parse_prompt_element_prefers_placeholder_and_prompt_class():
+    parsed = parse_prompt_element(
+        '<input translate="no" placeholder="输入文字，描述你想创作的画面内容" '
+        'class="lv-input input-GtpbNd prompt-input-ZAmc58" value="">'
+    )
+
+    assert parsed["prompt_element_tag"] == "input"
+    assert parsed["prompt_placeholder"] == "输入文字，描述你想创作的画面内容"
+    assert parsed["prompt_selectors"][0] == "input[placeholder='输入文字，描述你想创作的画面内容']"
+    assert "input.prompt-input-ZAmc58" in parsed["prompt_selectors"]
+    assert parsed["uia_prompt_terms"] == ["输入文字，描述你想创作的画面内容"]
+
+
+def test_parse_prompt_element_rejects_non_editable_markup():
+    try:
+        parse_prompt_element('<div class="search-result"></div>')
+    except ValueError as exc:
+        assert "没有解析到" in str(exc)
+    else:
+        raise AssertionError("non-editable markup must be rejected")
+
+
+def test_parse_multiple_synchronised_prompt_elements_keeps_dom_order():
+    parsed = parse_prompt_element(
+        '<div class="prompt-textarea-sizer-REfmOW">这是输入框</div>'
+        '<textarea class="lv-textarea prompt-textarea-t8tkKh" placeholder="描述画面">这是输入框</textarea>'
+        '<input class="lv-input prompt-input-ZAmc58" placeholder="描述画面" value="这是输入框">'
+    )
+
+    assert parsed["prompt_element_tag"] == "textarea"
+    assert parsed["prompt_selectors"][0] == "textarea[placeholder='描述画面']"
+    assert "textarea.prompt-textarea-t8tkKh" in parsed["prompt_selectors"]
+    assert "input.prompt-input-ZAmc58" in parsed["prompt_selectors"]

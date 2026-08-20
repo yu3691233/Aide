@@ -1014,6 +1014,130 @@ def handle_adb_install_project_apk(arguments):
     return {"content": [{"type": "text", "text": json.dumps(success, ensure_ascii=False, indent=2)}]}
 
 
+
+
+def handle_push_media_shot_tasks(arguments):
+    """批量向 AideLink 任务队列推入 Web 媒体分镜任务（每个镜头一张卡片，包含图片路径与英文 Prompt）。"""
+    shots = arguments.get("shots") or []
+    if not shots or not isinstance(shots, list):
+        return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 shots（列表）"}]}
+
+    runtime = get_runtime()
+    created_tasks = []
+    for idx, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            continue
+        title = shot.get("title") or f"分镜 {idx + 1}"
+        image_path = (shot.get("image_path") or "").strip()
+        prompt = (shot.get("prompt") or "").strip()
+        dialogue = (shot.get("dialogue") or "").strip()
+
+        body_text = f"【镜头】{title} | 【台词】{dialogue} | 【Prompt】{prompt}"
+
+        metadata = {
+            "surface": "web",
+            "task_type": "media_shot",
+            "shot_index": idx + 1,
+            "image_path": image_path,
+            "prompt": prompt,
+            "dialogue": dialogue,
+        }
+        task = runtime.create_task(
+
+            text=body_text,
+            title=title,
+            source="primary_ide",
+            target_ide=None,
+            priority="medium",
+            metadata=metadata,
+        )
+        created_tasks.append({
+            "task_id": task.get("task_id"),
+            "title": title,
+            "image_path": image_path,
+            "prompt": prompt,
+        })
+
+    return {"content": [{"type": "text", "text": json.dumps({"ok": True, "count": len(created_tasks), "tasks": created_tasks}, ensure_ascii=False, indent=2)}]}
+
+
+def handle_copy_image_to_clipboard(arguments):
+    """将图片直接作为 Bitmap 写入 Windows 系统剪贴板，供浏览器中直接 Ctrl+V 粘贴。"""
+    image_path = (arguments.get("image_path") or "").strip()
+    if not image_path:
+        return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 image_path"}]}
+    try:
+        from media_watcher import set_image_to_clipboard
+        ok = set_image_to_clipboard(image_path)
+        if not ok:
+            return {"isError": True, "content": [{"type": "text", "text": f"写入剪贴板失败，请检查文件是否存在: {image_path}"}]}
+        return {"content": [{"type": "text", "text": f"成功将图片写入系统剪贴板: {image_path}"}]}
+    except Exception as e:
+        return {"isError": True, "content": [{"type": "text", "text": f"写入剪贴板异常: {e}"}]}
+
+
+def handle_harvest_media_download(arguments):
+    """监听并搬运 Downloads 目录中最新生成的媒体文件至目标路径。"""
+    target_path = (arguments.get("target_path") or "").strip()
+    if not target_path:
+        return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 target_path"}]}
+    timeout = int(arguments.get("timeout") or 120)
+    min_mtime = arguments.get("min_mtime")
+    try:
+        from media_watcher import watch_and_harvest_download
+        res = watch_and_harvest_download(target_path=target_path, timeout_sec=timeout, min_mtime=min_mtime)
+        if not res.get("ok"):
+            return {"isError": True, "content": [{"type": "text", "text": f"归集失败: {res.get('error')}"}]}
+        return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]}
+    except Exception as e:
+        return {"isError": True, "content": [{"type": "text", "text": f"归集异常: {e}"}]}
+
+
+def handle_assemble_video_via_mpt(arguments):
+    """调用 MoneyPrinterTurbo (MPT) CLI 管道完成视频合成。"""
+    script = (arguments.get("video_script") or arguments.get("script") or "").strip()
+    materials = arguments.get("video_materials") or arguments.get("materials") or []
+    if isinstance(materials, str):
+        mat_str = materials
+    else:
+        mat_str = ",".join(str(p).strip() for p in materials if p)
+
+    if not script or not mat_str:
+        return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 video_script 或 video_materials"}]}
+
+    voice_name = (arguments.get("voice_name") or "minimax:Chinese (Mandarin)_Sweet_Lady").strip()
+    voice_rate = float(arguments.get("voice_rate") or 1.2)
+    video_aspect = (arguments.get("video_aspect") or "9:16").strip()
+    clip_duration = int(arguments.get("video_clip_duration") or 5)
+    from media_watcher import resolve_moneyprinter_turbo_dir
+    mpt_dir = str(resolve_moneyprinter_turbo_dir(arguments.get("mpt_dir") or ""))
+
+    cmd = [
+        "uv", "run", "python", "cli.py",
+        "--video-script", script,
+        "--voice-name", voice_name,
+        "--voice-rate", str(voice_rate),
+        "--video-source", "local",
+        "--video-materials", mat_str,
+        "--video-aspect", video_aspect,
+        "--video-clip-duration", str(clip_duration),
+        "--video-concat-mode", "sequential",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            cwd=mpt_dir,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if res.returncode != 0:
+            return {"isError": True, "content": [{"type": "text", "text": f"MPT 合成失败: {res.stderr or res.stdout}"}]}
+        return {"content": [{"type": "text", "text": res.stdout}]}
+    except Exception as e:
+        return {"isError": True, "content": [{"type": "text", "text": f"MPT 调度异常: {e}"}]}
+
+
 def get_tool_definitions():
     return [
         {

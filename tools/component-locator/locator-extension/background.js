@@ -382,6 +382,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: e && e.message ? e.message : String(e) });
       });
     return true;
+  } else if (msg.type === "FOCUS_OWN_TAB") {
+    Promise.resolve()
+      .then(async () => {
+        if (!sender.tab || sender.tab.id == null || sender.tab.windowId == null) {
+          throw new Error("无法识别当前浏览器标签页");
+        }
+        await chrome.tabs.update(sender.tab.id, { active: true });
+        await chrome.windows.update(sender.tab.windowId, { focused: true });
+        sendResponse({ ok: true });
+      })
+      .catch((e) => sendResponse({ ok: false, error: e && e.message ? e.message : String(e) }));
+    return true;
   }
   return true;
 });

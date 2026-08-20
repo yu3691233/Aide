@@ -21,7 +21,7 @@ $trays = @(Get-CimInstance Win32_Process | Where-Object {
     # name avoids counting this PowerShell verifier's own command line.
     $_.Name -match '^python(w)?\.exe$' -and
         $_.CommandLine -and
-        ($_.CommandLine -match '(manager_tray|tray_app|mascot_tray)\.py')
+        ($_.CommandLine -match '(manager_tray|tray_app)\.py')
 })
 if ($trays.Count -gt 1) {
     throw "检测到多个托盘进程 ($($trays.Count))，请检查旧进程或重启系统"

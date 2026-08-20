@@ -53,7 +53,14 @@ def set_image_to_clipboard(image_path):
         print(f'[ERROR] set_image_to_clipboard failed: {e}', flush=True)
         return False
 
-def dispatch_i2i_to_chatgpt(prompt, image_path=None, image_paths=None, upload_wait_sec=4.0, force_new_chat=False):
+def dispatch_i2i_to_chatgpt(
+    prompt,
+    image_path=None,
+    image_paths=None,
+    upload_wait_sec=4.0,
+    force_new_chat=False,
+    auto_switch_back=False,
+):
     """极速派发生图任务（优化等待时延）"""
     from inject_to_ide import resolve_target_window, activate_window, robust_copy, _send_key_combination
     win = resolve_target_window('codex')

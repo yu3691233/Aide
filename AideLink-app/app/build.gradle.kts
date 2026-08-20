@@ -18,8 +18,8 @@ android {
         applicationId = "cc.aidelink.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 83
-        versionName = "1.0.14"
+        versionCode = 84
+        versionName = "1.0.15"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

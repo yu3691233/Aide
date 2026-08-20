@@ -48,7 +48,6 @@ class SettingsRepository @Inject constructor(
         private val IMAGE_ATTACHMENT_MAX_LONG_SIDE_KEY = intPreferencesKey("image_attachment_max_long_side")
         private val IMAGE_ATTACHMENT_WEBP_QUALITY_KEY = intPreferencesKey("image_attachment_webp_quality")
         private val SHOW_LOCAL_RUNTIME_KEY = booleanPreferencesKey("show_local_runtime")
-        private val TERMINAL_FONT_SIZE_KEY = floatPreferencesKey("terminal_font_size")
         private val LOCAL_SETUP_COMPLETED_KEY = booleanPreferencesKey("local_setup_completed")
         private val LOCAL_PROXY_ENABLED_KEY = booleanPreferencesKey("local_proxy_enabled")
         private val LOCAL_PROXY_URL_KEY = stringPreferencesKey("local_proxy_url")
@@ -544,18 +543,7 @@ class SettingsRepository @Inject constructor(
         }
     }
 
-    /**
-     * Default terminal font size in sp. Default: 13.
-     */
-    val terminalFontSize: Flow<Float> = dataStore.data.map { preferences ->
-        (preferences[TERMINAL_FONT_SIZE_KEY] ?: 13f).coerceIn(6f, 20f)
-    }
 
-    suspend fun setTerminalFontSize(size: Float) {
-        dataStore.edit { preferences ->
-            preferences[TERMINAL_FONT_SIZE_KEY] = size.coerceIn(6f, 20f)
-        }
-    }
 
     /**
      * Whether the local Termux setup has been completed at least once.
