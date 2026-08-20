@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "id": "video-workflow",
+  "name": "AI 视频制作工作流",
+  "version": "0.1.0",
+  "entrypoint": "plugin.py:create_plugin",
+  "feature_flag": "video_workflow_plugin",
+  "capabilities": [
+    "task.media_shot",
+    "mcp.video_workflow",
+    "floating_window.video_workspace"
+  ],
+  "migration_status": "p0-scaffold"
+}

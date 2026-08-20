@@ -69,3 +69,7 @@ def register_all_routes(app):
     # <AIDE> 浏览器指令协议
     from .browser_command_routes import browser_command_bp
     app.register_blueprint(browser_command_bp)
+
+    # Optional plugins are fail-closed and disabled unless explicitly enabled.
+    from plugin_loader import load_enabled_plugins
+    app.extensions["aidelink_plugins"] = load_enabled_plugins(app=app)
