@@ -83,6 +83,25 @@ class TaskClassificationTests(unittest.TestCase):
         )
         self.assertEqual(["task-1"], [task["task_id"] for task in summary["tasks"]])
 
+    def test_plugin_global_task_is_visible_across_project_scopes(self):
+        task = {
+            "task_id": "shot-1",
+            "project": "",
+            "status": "draft",
+            "metadata": {
+                "task_type": "media_shot",
+                "project_scope": "global",
+                "plugin_id": "video-workflow",
+            },
+        }
+        summary = summarize_tasks_for_project(
+            [task],
+            project_path="F:/aide",
+            strict_project=True,
+            limit=10,
+        )
+        self.assertEqual(["shot-1"], [item["task_id"] for item in summary["tasks"]])
+
     def test_batch_confirmation_updates_metadata_only(self):
         runtime = FakeRuntime()
         module = SimpleNamespace(runtime=runtime)

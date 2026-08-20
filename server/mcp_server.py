@@ -1016,49 +1016,31 @@ def handle_adb_install_project_apk(arguments):
 
 
 
-def handle_push_media_shot_tasks(arguments):
-    """批量向 AideLink 任务队列推入 Web 媒体分镜任务（每个镜头一张卡片，包含图片路径与英文 Prompt）。"""
-    shots = arguments.get("shots") or []
-    if not shots or not isinstance(shots, list):
-        return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 shots（列表）"}]}
+_video_workflow_plugin = None
 
-    runtime = get_runtime()
-    created_tasks = []
-    for idx, shot in enumerate(shots):
-        if not isinstance(shot, dict):
-            continue
-        title = shot.get("title") or f"分镜 {idx + 1}"
-        image_path = (shot.get("image_path") or "").strip()
-        prompt = (shot.get("prompt") or "").strip()
-        dialogue = (shot.get("dialogue") or "").strip()
 
-        body_text = f"【镜头】{title} | 【台词】{dialogue} | 【Prompt】{prompt}"
+def _get_video_workflow_plugin():
+    """Load the installed video plugin for the P1 MCP compatibility bridge."""
+    global _video_workflow_plugin
+    if _video_workflow_plugin is None:
+        from plugin_loader import instantiate_plugin
 
-        metadata = {
-            "surface": "web",
-            "task_type": "media_shot",
-            "shot_index": idx + 1,
-            "image_path": image_path,
-            "prompt": prompt,
-            "dialogue": dialogue,
+        _video_workflow_plugin, _ = instantiate_plugin("video-workflow")
+    return _video_workflow_plugin
+
+
+def _handle_video_workflow_tool(tool_name, arguments):
+    try:
+        return _get_video_workflow_plugin().handle_mcp_tool(tool_name, arguments)
+    except Exception as exc:
+        return {
+            "isError": True,
+            "content": [{"type": "text", "text": f"视频工作流插件不可用: {exc}"}],
         }
-        task = runtime.create_task(
 
-            text=body_text,
-            title=title,
-            source="primary_ide",
-            target_ide=None,
-            priority="medium",
-            metadata=metadata,
-        )
-        created_tasks.append({
-            "task_id": task.get("task_id"),
-            "title": title,
-            "image_path": image_path,
-            "prompt": prompt,
-        })
 
-    return {"content": [{"type": "text", "text": json.dumps({"ok": True, "count": len(created_tasks), "tasks": created_tasks}, ensure_ascii=False, indent=2)}]}
+def handle_push_media_shot_tasks(arguments):
+    return _handle_video_workflow_tool("push_media_shot_tasks", arguments)
 
 
 def handle_copy_image_to_clipboard(arguments):
@@ -1077,69 +1059,15 @@ def handle_copy_image_to_clipboard(arguments):
 
 
 def handle_harvest_media_download(arguments):
-    """监听并搬运 Downloads 目录中最新生成的媒体文件至目标路径。"""
-    target_path = (arguments.get("target_path") or "").strip()
-    if not target_path:
-        return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 target_path"}]}
-    timeout = int(arguments.get("timeout") or 120)
-    min_mtime = arguments.get("min_mtime")
-    try:
-        from media_watcher import watch_and_harvest_download
-        res = watch_and_harvest_download(target_path=target_path, timeout_sec=timeout, min_mtime=min_mtime)
-        if not res.get("ok"):
-            return {"isError": True, "content": [{"type": "text", "text": f"归集失败: {res.get('error')}"}]}
-        return {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}]}
-    except Exception as e:
-        return {"isError": True, "content": [{"type": "text", "text": f"归集异常: {e}"}]}
+    return _handle_video_workflow_tool("harvest_media_download", arguments)
 
 
 def handle_assemble_video_via_mpt(arguments):
-    """调用 MoneyPrinterTurbo (MPT) CLI 管道完成视频合成。"""
-    script = (arguments.get("video_script") or arguments.get("script") or "").strip()
-    materials = arguments.get("video_materials") or arguments.get("materials") or []
-    if isinstance(materials, str):
-        mat_str = materials
-    else:
-        mat_str = ",".join(str(p).strip() for p in materials if p)
-
-    if not script or not mat_str:
-        return {"isError": True, "content": [{"type": "text", "text": "缺少必填参数 video_script 或 video_materials"}]}
-
-    voice_name = (arguments.get("voice_name") or "minimax:Chinese (Mandarin)_Sweet_Lady").strip()
-    voice_rate = float(arguments.get("voice_rate") or 1.2)
-    video_aspect = (arguments.get("video_aspect") or "9:16").strip()
-    clip_duration = int(arguments.get("video_clip_duration") or 5)
-    from media_watcher import resolve_moneyprinter_turbo_dir
-    mpt_dir = str(resolve_moneyprinter_turbo_dir(arguments.get("mpt_dir") or ""))
-
-    cmd = [
-        "uv", "run", "python", "cli.py",
-        "--video-script", script,
-        "--voice-name", voice_name,
-        "--voice-rate", str(voice_rate),
-        "--video-source", "local",
-        "--video-materials", mat_str,
-        "--video-aspect", video_aspect,
-        "--video-clip-duration", str(clip_duration),
-        "--video-concat-mode", "sequential",
-    ]
-    try:
-        res = subprocess.run(
-            cmd,
-            cwd=mpt_dir,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-        if res.returncode != 0:
-            return {"isError": True, "content": [{"type": "text", "text": f"MPT 合成失败: {res.stderr or res.stdout}"}]}
-        return {"content": [{"type": "text", "text": res.stdout}]}
-    except Exception as e:
-        return {"isError": True, "content": [{"type": "text", "text": f"MPT 调度异常: {e}"}]}
+    return _handle_video_workflow_tool("assemble_video_via_mpt", arguments)
 
 
 def get_tool_definitions():
-    return [
+    tools = [
         {
             "name": "get_aidelink_tasks",
             "description": "获取 AideLink 应用后端的当前开发任务列表，了解哪些任务待办、进行中或已完成",
@@ -1321,7 +1249,21 @@ def get_tool_definitions():
                 "user_confirmed": {"type": "boolean", "description": "高风险写操作必须 ===true"},
             }, "required": ["user_confirmed"]},
         },
+        {
+            "name": "copy_image_to_clipboard",
+            "description": "将本地图片作为 Bitmap 写入系统剪贴板，供网页输入框直接粘贴",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"image_path": {"type": "string"}},
+                "required": ["image_path"],
+            },
+        },
     ]
+    try:
+        tools.extend(_get_video_workflow_plugin().get_mcp_tool_definitions())
+    except Exception as exc:
+        log_debug(f"Video workflow plugin tools unavailable: {exc}")
+    return tools
 
 def process_message(line):
     try:
@@ -1393,6 +1335,14 @@ def process_message(line):
             result = handle_generate_image_via_chatgpt(arguments)
         elif tool_name == "adb_install_project_apk":
             result = handle_adb_install_project_apk(arguments)
+        elif tool_name == "copy_image_to_clipboard":
+            result = handle_copy_image_to_clipboard(arguments)
+        elif tool_name in {
+            "push_media_shot_tasks",
+            "harvest_media_download",
+            "assemble_video_via_mpt",
+        }:
+            result = _handle_video_workflow_tool(tool_name, arguments)
         else:
             result = {"isError": True, "content": [{"type": "text", "text": f"未知工具: {tool_name}"}]}
             

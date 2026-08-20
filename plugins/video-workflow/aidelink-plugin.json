@@ -10,5 +10,5 @@
     "mcp.video_workflow",
     "floating_window.video_workspace"
   ],
-  "migration_status": "p0-scaffold"
+  "migration_status": "p1-mcp-and-task-contract"
 }

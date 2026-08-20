@@ -50,10 +50,21 @@ def is_internal_test_task(task):
     return bool(metadata.get("is_test"))
 
 
+def has_global_project_scope(task):
+    metadata = task.get("metadata") or {}
+    if metadata.get("project_scope") == "global":
+        return True
+    # P1 compatibility for media tasks created before the plugin contract
+    # started persisting project_scope=global.
+    if task.get("task_type") == "media_shot" or metadata.get("task_type") == "media_shot":
+        return True
+    return False
+
+
 def task_matches_project(task, project_path, strict_project=True):
     if not project_path:
         return True
-    if task.get("task_type") == "media_shot" or (task.get("metadata") and task.get("metadata", {}).get("task_type") == "media_shot"):
+    if has_global_project_scope(task):
         return True
     task_project = task.get("project")
     if not task_project:
@@ -77,7 +88,12 @@ def summarize_tasks_for_project(tasks, project_path="", strict_project=True, lim
             continue
         if is_internal_test_task(task):
             continue
-        if project_path and strict_project and not task.get("project"):
+        if (
+            project_path
+            and strict_project
+            and not task.get("project")
+            and not has_global_project_scope(task)
+        ):
             skipped_legacy_without_project += 1
             continue
         if not task_matches_project(task, project_path, strict_project=strict_project):

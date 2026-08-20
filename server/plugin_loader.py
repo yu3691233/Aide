@@ -9,8 +9,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import sys
 from pathlib import Path
-from typing import Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from adapter_core import PluginContext, PluginManifest
 from feature_flags import is_feature_enabled
@@ -100,11 +101,34 @@ def _load_factory(manifest: PluginManifest):
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot create import spec for {module_path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    sys.modules[module_key] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(module_key, None)
+        raise
     factory = getattr(module, factory_name, None)
     if not callable(factory):
         raise TypeError(f"plugin factory is not callable: {factory_name}")
     return factory
+
+
+def get_plugin_manifest(plugin_id: str, plugins_dir: Optional[Path] = None) -> PluginManifest:
+    manifests, errors = discover_plugins(plugins_dir)
+    manifest = next((item for item in manifests if item.plugin_id == plugin_id), None)
+    if manifest is not None:
+        return manifest
+    detail = next(
+        (item["error"] for item in errors if plugin_id in item.get("manifest", "")),
+        "plugin is not installed",
+    )
+    raise PluginManifestError(f"{plugin_id}: {detail}")
+
+
+def instantiate_plugin(plugin_id: str, plugins_dir: Optional[Path] = None):
+    """Instantiate an installed plugin for a transitional compatibility proxy."""
+    manifest = get_plugin_manifest(plugin_id, plugins_dir)
+    return _load_factory(manifest)(), manifest
 
 
 def load_enabled_plugins(
