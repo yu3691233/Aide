@@ -42,6 +42,10 @@ def register_all_routes(app):
     from . import task_routes_management  # noqa: F401
     from . import task_routes_workflow  # noqa: F401
 
+    # Media harvest HTTP bridge: thin async wrapper around media_watcher.watch_and_harvest_download.
+    from .media_harvest_routes import media_harvest_bp
+    app.register_blueprint(media_harvest_bp)
+
     app.register_blueprint(log_bp)
     app.register_blueprint(config_bp)
     app.register_blueprint(model_bp)

@@ -873,9 +873,13 @@ def watch_and_harvest_download(
     min_mtime: Optional[float] = None,
     custom_dir: Optional[str] = None,
     extensions: tuple = (".mp4", ".mov", ".webm", ".png", ".jpg", ".webp"),
+    cancel_event=None,
 ) -> Dict[str, Any]:
     """
     监听所有已知下载目录（或指定目录）中新生成的文件，自动搬运至 target_path。
+
+    ``cancel_event``: 可选的 ``threading.Event`` 兼容对象。设置后会尽快退出轮询
+    并返回 {"ok": False, "error": "cancelled"}；为 None 时行为完全保持向后兼容。
     """
     scan_dirs = []
     if custom_dir and os.path.isdir(custom_dir):
@@ -896,7 +900,19 @@ def watch_and_harvest_download(
 
     print(f"[WATCHER] Start listening to {[str(d) for d in scan_dirs]} for new media files since {start_time:.1f}...", flush=True)
 
+    def _is_cancelled() -> bool:
+        return cancel_event is not None and bool(cancel_event.is_set())
+
+    def _poll_sleep(seconds: float) -> bool:
+        if cancel_event is None:
+            time.sleep(seconds)
+            return False
+        return bool(cancel_event.wait(seconds))
+
     while time.time() < deadline:
+        if _is_cancelled():
+            return {"ok": False, "error": "cancelled"}
+
         candidates = []
         for d in scan_dirs:
             try:
@@ -945,8 +961,11 @@ def watch_and_harvest_download(
                     except Exception as copy_err:
                         return {"ok": False, "error": f"Move file failed: {e}; copy failed: {copy_err}"}
 
-        time.sleep(1.0)
+        if _poll_sleep(1.0):
+            return {"ok": False, "error": "cancelled"}
 
+    if _is_cancelled():
+        return {"ok": False, "error": "cancelled"}
     return {"ok": False, "error": f"Timeout waiting for new download after {timeout_sec}s"}
 
 # ------------------------------------------------------------
