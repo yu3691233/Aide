@@ -5,10 +5,11 @@
   "version": "0.1.0",
   "entrypoint": "plugin.py:create_plugin",
   "feature_flag": "video_workflow_plugin",
+  "default_enabled": true,
   "capabilities": [
     "task.media_shot",
     "mcp.video_workflow",
     "floating_window.video_workspace"
   ],
-  "migration_status": "p1-mcp-and-task-contract"
+  "migration_status": "p2-floating-window-ui"
 }

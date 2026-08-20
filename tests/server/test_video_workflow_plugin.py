@@ -20,7 +20,7 @@ class VideoWorkflowPluginTests(unittest.TestCase):
         self.module = sys.modules[self.plugin.__class__.__module__]
 
     def test_manifest_and_mcp_tools_expose_p1_contract(self):
-        self.assertEqual("p1-mcp-and-task-contract", self.manifest.metadata["migration_status"])
+        self.assertEqual("p2-floating-window-ui", self.manifest.metadata["migration_status"])
         names = {tool["name"] for tool in self.plugin.get_mcp_tool_definitions()}
         self.assertEqual(
             {
@@ -100,6 +100,93 @@ class VideoWorkflowPluginTests(unittest.TestCase):
         self.assertEqual("shot_1.mp4,shot_2.mp4", command[materials_index])
         self.assertEqual("sequential", command[concat_index])
         self.assertEqual("MPT", run.call_args.kwargs["cwd"])
+
+    def test_registers_video_workspace_contributions(self):
+        from adapter_core import PluginContext
+        from floating_window_ui_registry import FloatingWindowUiRegistry
+
+        registry = FloatingWindowUiRegistry()
+        self.plugin.register(
+            PluginContext(app=None, ui_registry=registry, manifest=self.manifest)
+        )
+        contributions = registry.list_contributions("web")
+        self.assertEqual(
+            {
+                "header_after_listener",
+                "header_after_calibration",
+                "target_row_actions",
+                "content",
+            },
+            {item.slot for item in contributions},
+        )
+        self.assertTrue(all(item.owner == "video-workflow" for item in contributions))
+
+    def test_video_workspace_renders_shot_card_through_plugin(self):
+        widgets = []
+
+        class Widget:
+            def __init__(self, parent=None, **kwargs):
+                self.parent = parent
+                self.kwargs = kwargs
+                self.children = []
+                if parent is not None and hasattr(parent, "children"):
+                    parent.children.append(self)
+                widgets.append(self)
+
+            def pack(self, **_kwargs):
+                return self
+
+            def bind(self, *_args, **_kwargs):
+                return None
+
+            def winfo_children(self):
+                return list(self.children)
+
+            def winfo_width(self):
+                return 500
+
+            def configure(self, **kwargs):
+                self.kwargs.update(kwargs)
+
+        class FakeTk:
+            Frame = Widget
+            Label = Widget
+            Button = Widget
+
+        parent = Widget()
+        host = SimpleNamespace(
+            tk=FakeTk,
+            current_model={
+                "tasks": [
+                    {
+                        "task_id": "shot-1",
+                        "title": "Shot 1",
+                        "status": "draft",
+                        "metadata": {
+                            "task_type": "media_shot",
+                            "prompt": "camera pans right",
+                            "dialogue": "第一幕",
+                        },
+                    }
+                ]
+            },
+            web_targets=[],
+            selected_target_id=None,
+            shot_target_bindings={},
+            thumbnail_cache={},
+            _navigation_font_size=lambda: 8,
+            _copy_single_image=lambda _path: None,
+            _copy_single_text=lambda _text, _message: None,
+            _dispatch_to_calibrated_target=lambda *_args: None,
+            execute_task_action=lambda *_args: None,
+        )
+
+        self.plugin.render_video_workspace(host, parent, {})
+
+        texts = {widget.kwargs.get("text") for widget in widgets}
+        self.assertIn("🎬 Shot 1", texts)
+        self.assertIn("🚀 派发到输入框", texts)
+        self.assertIn("camera pans right", texts)
 
 
 if __name__ == "__main__":

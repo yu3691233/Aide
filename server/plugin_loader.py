@@ -145,14 +145,18 @@ def load_enabled_plugins(
 
     for manifest in manifests:
         enabled = (
-            bool(flags.get(manifest.feature_flag, False))
+            bool(flags.get(manifest.feature_flag, manifest.metadata.get("default_enabled", False)))
             if flags is not None
-            else is_feature_enabled(manifest.feature_flag, default=False)
+            else is_feature_enabled(
+                manifest.feature_flag,
+                default=bool(manifest.metadata.get("default_enabled", False)),
+            )
         )
         if not enabled:
             disabled.append(manifest.plugin_id)
             continue
         try:
+            registry.unregister_owner(manifest.plugin_id)
             plugin = _load_factory(manifest)()
             register = getattr(plugin, "register", None)
             if not callable(register):

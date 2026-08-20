@@ -47,7 +47,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | `model_registry` 集成 | `phone_chat_bridge.py` | ✅ 正常 |
 | IDE 扫描器 | `ide_scanner.py` | ✅ 正常 |
 | IDE 扫描安全修复 | `ide_scanner.py` | ✅ 正常，不再启动 GUI IDE 进程 |
-| Web 媒体流协作与下载归集 | `server/media_watcher.py`, `plugins/video-workflow/` | ✅ P1 插件化：`media_shot` 创建契约和三个视频 MCP 工具已迁入插件，Core 保留兼容代理；支持 Downloads 自动嗅探与 MPT 顺序终剪 |
+| Web 媒体流协作与下载归集 | `server/media_watcher.py`, `plugins/video-workflow/` | ✅ P2 插件化：`media_shot` 契约、三个视频 MCP 工具、自动绑定/一键派发与分镜卡片 UI 已迁入插件；Core 保留通用网页目标管理与兼容代理 |
 | 桌面 IDE API | `/api/desktop-ides`, `/api/scan-ides` | ✅ 正常 |
 | OC Web 停止进程兜底 | `routes/ide_routes.py` | ✅ 正常 |
 | Aide 显示名统一 | `routes/*`, `static/*`, `templates/dashboard.html` | ✅ 正常 |

@@ -111,6 +111,18 @@ def create_plugin():
         with self.assertRaises(ValueError):
             registry.register_tab(tab)
 
+    def test_bundled_plugin_can_be_enabled_by_manifest_default(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            self._write_plugin(root)
+            manifest_path = root / "example" / "aidelink-plugin.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["default_enabled"] = True
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            registry = FloatingWindowUiRegistry()
+            report = load_enabled_plugins(plugins_dir=root, ui_registry=registry, flags={})
+            self.assertEqual(["example"], report["loaded"])
+
 
 if __name__ == "__main__":
     unittest.main()

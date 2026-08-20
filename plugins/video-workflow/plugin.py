@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -89,6 +90,383 @@ MCP_TOOL_DEFINITIONS = [
 class VideoWorkflowPlugin:
     def register(self, context) -> None:
         self.context = context
+        from floating_window_ui_registry import FloatingWindowContribution
+
+        contributions = [
+            FloatingWindowContribution(
+                contribution_id="video-workflow.auto-bind",
+                host_tab="web",
+                slot="header_after_listener",
+                render=self.render_auto_bind_action,
+                order=10,
+                owner="video-workflow",
+            ),
+            FloatingWindowContribution(
+                contribution_id="video-workflow.batch-dispatch",
+                host_tab="web",
+                slot="header_after_calibration",
+                render=self.render_batch_dispatch_action,
+                order=10,
+                owner="video-workflow",
+            ),
+            FloatingWindowContribution(
+                contribution_id="video-workflow.target-binding",
+                host_tab="web",
+                slot="target_row_actions",
+                render=self.render_target_binding_action,
+                order=10,
+                owner="video-workflow",
+            ),
+            FloatingWindowContribution(
+                contribution_id="video-workflow.workspace",
+                host_tab="web",
+                slot="content",
+                render=self.render_video_workspace,
+                order=10,
+                owner="video-workflow",
+            ),
+        ]
+        for contribution in contributions:
+            context.ui_registry.register_contribution(contribution)
+
+    def render_auto_bind_action(self, host, parent, _context):
+        tk = host.tk
+        enabled = getattr(host, "auto_bind_enabled", False)
+        tk.Button(
+            parent,
+            text="🟢 自动绑定" if enabled else "⚪ 自动绑定",
+            command=host.toggle_auto_bind,
+            relief="flat",
+            bg="#2563eb" if enabled else "#f1f5f9",
+            fg="#ffffff" if enabled else "#475569",
+            font=("Microsoft YaHei UI", 7, "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+            bd=1,
+        ).pack(side="right", padx=(0, 4))
+
+    def render_batch_dispatch_action(self, host, parent, _context):
+        host.tk.Button(
+            parent,
+            text="一键派发",
+            command=host._batch_dispatch_bound_shots,
+            relief="flat",
+            bg="#7c3aed",
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", 7, "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+        ).pack(side="right", padx=(0, 4))
+
+    def render_target_binding_action(self, host, parent, context):
+        target = context.get("target") or {}
+        host.tk.Button(
+            parent,
+            text="绑定",
+            command=lambda target_obj=target: host._show_bind_shot_menu(target_obj),
+            relief="flat",
+            bg="#eff6ff",
+            fg="#1d4ed8",
+            font=("Microsoft YaHei UI", 7),
+            cursor="hand2",
+            padx=3,
+            pady=0,
+        ).pack(side="right", padx=(2, 0))
+
+    @staticmethod
+    def _is_media_shot(task):
+        metadata = task.get("metadata") or {}
+        return task.get("task_type") == "media_shot" or metadata.get("task_type") == "media_shot"
+
+    def render_video_workspace(self, host, parent, _context):
+        tk = host.tk
+        model = getattr(host, "current_model", {}) or {}
+        all_tasks = getattr(host, "_raw_tasks_with_media", model.get("tasks", []))
+        shot_tasks = [task for task in all_tasks if self._is_media_shot(task)]
+        if not shot_tasks:
+            try:
+                from shared_runtime import runtime
+
+                shot_tasks = [task for task in runtime.read_tasks() if self._is_media_shot(task)]
+            except Exception:
+                shot_tasks = []
+
+        completed_statuses = {"done", "completed", "已完成"}
+        active_shots = [
+            task
+            for task in shot_tasks
+            if str(task.get("status") or "").lower() not in completed_statuses
+        ]
+        ready_shots = [
+            task
+            for task in shot_tasks
+            if str(task.get("status") or "").lower() in completed_statuses
+        ]
+
+        if not active_shots and not ready_shots:
+            tk.Label(
+                parent,
+                text=(
+                    "暂无排队中的 Web 分镜任务\n\n"
+                    "在 Codex 中输入 $aide-video 即可全自动规划分镜并推送到这里！"
+                ),
+                bg="#ffffff",
+                fg="#777f8f",
+                font=("Microsoft YaHei UI", host._navigation_font_size()),
+                justify="center",
+                pady=16,
+            ).pack(fill="x")
+            return
+
+        for task in active_shots:
+            self.render_shot_card(host, parent, task, is_done=False)
+
+        if ready_shots:
+            archive_bar = tk.Frame(
+                parent,
+                bg="#f1faf4",
+                bd=1,
+                relief="solid",
+                padx=6,
+                pady=4,
+            )
+            archive_bar.pack(fill="x", pady=(8, 4), padx=1)
+            collapsed = getattr(host, "archived_shots_collapsed", True)
+            arrow = "▶" if collapsed else "▼"
+            toggle = tk.Label(
+                archive_bar,
+                text=f"{arrow} 已就绪/已归档分镜 ({len(ready_shots)}个)",
+                font=("Microsoft YaHei UI", 7.5, "bold"),
+                bg="#f1faf4",
+                fg="#166534",
+                cursor="hand2",
+            )
+            toggle.pack(side="left")
+            toggle.bind("<Button-1>", lambda _event: host._toggle_archived_shots())
+
+            def clean_all_archived():
+                try:
+                    from shared_runtime import runtime
+
+                    completed_ids = {
+                        task.get("task_id") or task.get("id") for task in ready_shots
+                    }
+                    remaining = [
+                        task
+                        for task in runtime.read_tasks()
+                        if (task.get("task_id") or task.get("id")) not in completed_ids
+                    ]
+                    runtime.write_tasks(remaining)
+                    host._set_status(
+                        f"已清理归档 {len(ready_shots)} 个分镜任务",
+                        "#239957",
+                        2000,
+                    )
+                    host.refresh()
+                except Exception as exc:
+                    host._set_status(f"归档失败: {exc}", "#b42318", 2000)
+
+            tk.Button(
+                archive_bar,
+                text="🧹 一键清理已完成",
+                command=clean_all_archived,
+                relief="flat",
+                bg="#ffffff",
+                fg="#166534",
+                font=("Microsoft YaHei UI", 7),
+                cursor="hand2",
+                padx=4,
+                pady=1,
+                bd=1,
+            ).pack(side="right")
+
+            if not collapsed:
+                for task in ready_shots:
+                    self.render_shot_card(host, parent, task, is_done=True)
+
+    def render_shot_card(self, host, parent, task, is_done=False):
+        tk = host.tk
+        metadata = task.get("metadata") or {}
+        title = task.get("title") or "分镜"
+        dialogue = task.get("dialogue") or metadata.get("dialogue") or ""
+        prompt = task.get("prompt") or metadata.get("prompt") or ""
+        image_path = task.get("image_path") or metadata.get("image_path") or ""
+        task_id = task.get("task_id") or task.get("id") or ""
+        bound_target_id = getattr(host, "shot_target_bindings", {}).get(task_id)
+        bound_target = next(
+            (
+                target
+                for target in (host.web_targets or [])
+                if target.get("id") == bound_target_id
+            ),
+            None,
+        )
+        bound_label = (
+            f" ➔ [{bound_target.get('name', '')[:12]}]" if bound_target else ""
+        )
+
+        card = tk.Frame(
+            parent,
+            bg="#ffffff",
+            bd=1,
+            relief="solid",
+            padx=8,
+            pady=8,
+        )
+        card.pack(fill="x", pady=(0, 6), padx=1)
+        header = tk.Frame(card, bg="#ffffff")
+        header.pack(fill="x", pady=(0, 3))
+        tk.Label(
+            header,
+            text=f"{'✅ [已就绪] ' if is_done else '🎬 '}{title}{bound_label}",
+            font=("Microsoft YaHei UI", 8, "bold"),
+            bg="#ffffff",
+            fg="#059669" if is_done else ("#7c3aed" if bound_target else "#0f172a"),
+        ).pack(side="left")
+
+        body = tk.Frame(card, bg="#ffffff")
+        body.pack(fill="x", pady=(0, 4))
+        if image_path and os.path.exists(image_path):
+            cache_key = f"{image_path}::video-plugin-full-height-v1"
+            if cache_key not in host.thumbnail_cache:
+                try:
+                    from PIL import Image, ImageTk
+
+                    with Image.open(image_path) as image:
+                        thumbnail = image.copy()
+                        thumbnail.thumbnail((180, 300))
+                        host.thumbnail_cache[cache_key] = ImageTk.PhotoImage(thumbnail)
+                except Exception:
+                    pass
+            thumbnail = host.thumbnail_cache.get(cache_key)
+            if thumbnail:
+                image_label = tk.Label(
+                    body,
+                    image=thumbnail,
+                    bg="#f8fafc",
+                    bd=1,
+                    relief="solid",
+                    cursor="hand2",
+                )
+                image_label._thumb = thumbnail
+                image_label.pack(side="left", padx=(0, 8))
+                image_label.bind(
+                    "<Button-1>",
+                    lambda _event, path=image_path: host._copy_single_image(path),
+                )
+
+        text_frame = tk.Frame(body, bg="#ffffff")
+        text_frame.pack(side="left", fill="both", expand=True)
+
+        def fit_text(_event=None):
+            wrap = max(260, text_frame.winfo_width() - 8)
+            for widget in text_frame.winfo_children():
+                if isinstance(widget, tk.Label):
+                    widget.configure(wraplength=wrap)
+
+        text_frame.bind("<Configure>", fit_text)
+        if dialogue:
+            tk.Label(
+                text_frame,
+                text=f"💬 {dialogue}",
+                font=("Microsoft YaHei UI", 7.5),
+                bg="#ffffff",
+                fg="#334155",
+                wraplength=260,
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 2))
+        if prompt:
+            prompt_box = tk.Label(
+                text_frame,
+                text=prompt,
+                font=("Microsoft YaHei UI", 7),
+                bg="#f0fdf4",
+                fg="#15803d",
+                wraplength=260,
+                justify="left",
+                anchor="w",
+                padx=4,
+                pady=3,
+                bd=1,
+                relief="solid",
+                cursor="hand2",
+            )
+            prompt_box.pack(fill="x")
+            prompt_box.bind(
+                "<Button-1>",
+                lambda _event, value=prompt: host._copy_single_text(
+                    value,
+                    "Prompt 已复制",
+                ),
+            )
+
+        button_row = tk.Frame(card, bg="#ffffff")
+        button_row.pack(fill="x", pady=(3, 0))
+        active_target = bound_target or next(
+            (
+                target
+                for target in (host.web_targets or [])
+                if target.get("id") == host.selected_target_id
+            ),
+            None,
+        )
+        tk.Button(
+            button_row,
+            text="🚀 派发到输入框",
+            command=lambda: host._dispatch_to_calibrated_target(
+                prompt,
+                image_path,
+                active_target,
+            ),
+            relief="flat",
+            bg="#0867f2",
+            fg="#ffffff",
+            font=("Microsoft YaHei UI", 7, "bold"),
+            cursor="hand2",
+            padx=4,
+            pady=1,
+        ).pack(side="left", padx=(0, 3))
+        if image_path:
+            tk.Button(
+                button_row,
+                text="📋 贴图",
+                command=lambda: host._copy_single_image(image_path),
+                relief="flat",
+                bg="#f1f5f9",
+                fg="#334155",
+                font=("Microsoft YaHei UI", 7),
+                cursor="hand2",
+                padx=3,
+                pady=1,
+            ).pack(side="left", padx=(0, 3))
+        if prompt:
+            tk.Button(
+                button_row,
+                text="📝 贴词",
+                command=lambda: host._copy_single_text(prompt, "Prompt 已复制"),
+                relief="flat",
+                bg="#f1f5f9",
+                fg="#334155",
+                font=("Microsoft YaHei UI", 7),
+                cursor="hand2",
+                padx=3,
+                pady=1,
+            ).pack(side="left", padx=(0, 3))
+        tk.Button(
+            button_row,
+            text="✅ 已完成" if is_done else "标记完成",
+            command=lambda: host.execute_task_action("complete", task),
+            relief="flat",
+            bg="#ecfdf5" if is_done else "#f1f5f9",
+            fg="#047857" if is_done else "#64748b",
+            font=("Microsoft YaHei UI", 7),
+            cursor="hand2",
+            padx=3,
+            pady=1,
+        ).pack(side="right")
 
     def get_mcp_tool_definitions(self):
         return [dict(tool) for tool in MCP_TOOL_DEFINITIONS]
