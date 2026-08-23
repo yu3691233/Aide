@@ -12,6 +12,27 @@ from urllib.parse import urlparse
 
 
 PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
+    "gemini": {
+        "domains": ("gemini.google.com",),
+        "prompt_selectors": (
+            "textarea",
+            "textarea[placeholder*='Enter a prompt' i]",
+            "textarea[placeholder*='Ask Gemini' i]",
+            "[contenteditable='true']",
+            "[role='textbox']",
+        ),
+        "model_selectors": ("[role='combobox']", "button"),
+        "mode_selectors": ("[role='tab']", "button"),
+        "load_markers": ("textarea", "Gemini", "Ask Gemini"),
+        "uia_prompt_terms": (
+            "Enter a prompt",
+            "Ask Gemini",
+            "输入提示",
+        ),
+        "duration_min_sec": 0,
+        "duration_max_sec": 0,
+        "duration_control": "unsupported",
+    },
     "jimeng": {
         "domains": ("jimeng.jianying.com", "jimeng.com"),
         "prompt_selectors": (

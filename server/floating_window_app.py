@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import socket
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
 from floating_icons import IconFactory
@@ -22,6 +22,40 @@ from floating_window_geometry import compute_window_geometry
 import io
 
 from PIL import Image, ImageDraw, ImageTk, ImageFont
+
+
+def _web_target_display_name(target):
+    """Build a compact platform(account) label without exposing full emails."""
+    target = target or {}
+    platform_id = str(
+        target.get("platform_config_id") or target.get("platform_id") or ""
+    ).strip().lower()
+    platform_names = {
+        "gemini": "Google Gemini",
+        "flow": "Google Flow",
+        "jimeng": "即梦AI",
+        "dreamina": "即梦国际版",
+    }
+    platform_name = platform_names.get(platform_id, "")
+    if not platform_name:
+        hostname = urlparse(str(target.get("launch_url") or "")).hostname or ""
+        platform_name = hostname.removeprefix("www.") or str(
+            target.get("name") or target.get("window_title") or "Web"
+        ).strip()
+
+    process_hint = " ".join(
+        str(target.get(key) or "").lower()
+        for key in ("process_name", "browser_executable")
+    )
+    if "360" in process_hint:
+        account_label = "360"
+    else:
+        email = str(target.get("account_email") or "").strip()
+        account_label = email.split("@", 1)[0] if "@" in email else email
+        if not account_label:
+            account_label = str(target.get("account_name") or "").strip()
+
+    return f"{platform_name}（{account_label}）" if account_label else platform_name
 
 
 def _enable_dpi_awareness():
@@ -1764,6 +1798,11 @@ class FloatingWindowApp:
         tasks = [
             task for task in (self.current_model.get("tasks", []) if self.current_model else [])
             if task.get("content_kind") != "inspiration"
+            and task.get("task_type") != "media_shot"
+            and not (
+                task.get("metadata")
+                and task.get("metadata", {}).get("task_type") == "media_shot"
+            )
             and _task_group_name(task) == "待派发"
         ]
         return _latest_task(tasks)
@@ -1773,8 +1812,48 @@ class FloatingWindowApp:
             return self._compact_window_height(self._current_compact_pending_task())
         return 200
 
+    def _enforce_compact_window_geometry(self):
+        """Reapply compact geometry after the tab content has been rebuilt."""
+        if not getattr(self, "compact_mode", False):
+            return
+        compact_height = self._compact_window_height(
+            self._current_compact_pending_task()
+        )
+        try:
+            shell = getattr(self, "shell", None)
+            if shell is not None:
+                shell.pack_propagate(False)
+                shell.configure(height=compact_height)
+            self.root.update_idletasks()
+            self.root.minsize(
+                min(int(350 * self.ui_scale), self.window_width),
+                compact_height,
+            )
+            self.root.geometry(f"{self.window_width}x{compact_height}")
+            self.root.update_idletasks()
+            hwnd = _toplevel_window_handle(self.root)
+            if hwnd:
+                _set_window_rect(
+                    hwnd,
+                    self.root.winfo_x(),
+                    self.root.winfo_y(),
+                    self.window_width,
+                    compact_height,
+                )
+        except Exception:
+            pass
+        self.target_window_height = compact_height
+
     def _apply_compact_widget_layout(self, has_pending_task):
         if self.compact_mode:
+            # shell 默认会把子控件的 requested height 传播给 Toplevel。
+            # Web 注入页的内容重建完成后，这条传播链会把已缩小的窗口再次撑开。
+            self.shell.pack_propagate(False)
+            self.shell.configure(
+                height=self._compact_window_height(
+                    self._current_compact_pending_task()
+                )
+            )
             self.ide_row.pack_forget()
             self.context_tools_frame.pack_forget()
             self.tabs.pack_forget()
@@ -1788,6 +1867,7 @@ class FloatingWindowApp:
                 self.body.pack_forget()
             return
 
+        self.shell.pack_propagate(True)
         if not self.body.winfo_manager():
             self.body.pack(fill="both", expand=True)
         if not self.ide_row.winfo_manager():
@@ -1924,6 +2004,9 @@ class FloatingWindowApp:
                 )
                 button.pack(fill="x", padx=9, pady=(0, 3))
 
+    def _format_web_target_label(self, target):
+        return _web_target_display_name(target)
+
     def _load_web_targets(self):
         try:
             if WEB_TARGETS_STATE_FILE.exists():
@@ -1963,7 +2046,11 @@ class FloatingWindowApp:
 
         def _daemon_loop():
             import time
-            from media_watcher import media_shot_video_path, watch_and_harvest_download
+            from media_watcher import (
+                media_shot_video_path,
+                resolve_shot_video_file,
+                watch_and_harvest_download,
+            )
             while not stop_ev.is_set():
                 model = getattr(self, "current_model", {}) or {}
                 all_tasks = getattr(self, "_raw_tasks_with_media", model.get("tasks", []))
@@ -1971,7 +2058,46 @@ class FloatingWindowApp:
                     t for t in all_tasks
                     if t.get("task_type") == "media_shot" or (t.get("metadata") and t.get("metadata", {}).get("task_type") == "media_shot")
                 ]
-                pending_shot = next((t for t in shot_tasks if str(t.get("status") or "").lower() not in {"done", "completed", "已完成"}), None)
+                completed_statuses = {"done", "completed", "已完成"}
+                uncompleted_shots = [
+                    t for t in shot_tasks
+                    if str(t.get("status") or "").lower() not in completed_statuses
+                ]
+
+                if not uncompleted_shots:
+                    time.sleep(2.0)
+                    continue
+
+                marked_any = False
+                for t in uncompleted_shots:
+                    vpath = resolve_shot_video_file(t)
+                    if vpath:
+                        tid = t.get("task_id") or t.get("id")
+                        try:
+                            from shared_runtime import runtime
+                            runtime.confirm_task_done(tid, is_manual=True)
+                        except Exception:
+                            try:
+                                from shared_runtime import runtime
+                                runtime.update_task(tid, status="done", _skip_status_check=True)
+                            except Exception:
+                                pass
+                        t["status"] = "done"
+                        marked_any = True
+                        s_idx = (t.get("metadata") or {}).get("shot_index") or 1
+                        self.root.after(0, lambda idx=s_idx: self._set_status(f"🎉 镜头 {idx} 视频已自动归集完成！", "#239957", 3000))
+
+                if marked_any:
+                    self.root.after(0, self.refresh)
+
+                pending_shot = next(
+                    (
+                        t for t in shot_tasks
+                        if str(t.get("status") or "").lower() not in completed_statuses
+                        and not resolve_shot_video_file(t)
+                    ),
+                    None,
+                )
 
                 if not pending_shot:
                     time.sleep(2.0)
@@ -1980,9 +2106,11 @@ class FloatingWindowApp:
                 meta = pending_shot.get("metadata") or {}
                 shot_idx = meta.get("shot_index") or 1
                 target_path = str(media_shot_video_path(shot_idx))
+                dispatched_at = meta.get("dispatched_at")
+                min_mtime = float(dispatched_at) if dispatched_at else (time.time() - 300.0)
 
                 try:
-                    res = watch_and_harvest_download(target_path, timeout_sec=3, min_mtime=time.time() - 300.0)
+                    res = watch_and_harvest_download(target_path, timeout_sec=3, min_mtime=min_mtime)
                     if res.get("ok"):
                         tid = pending_shot.get("task_id") or pending_shot.get("id")
                         try:
@@ -2062,6 +2190,9 @@ class FloatingWindowApp:
         threading.Thread(target=_do, daemon=True).start()
 
     def _dispatch_to_calibrated_target(self, prompt, image_path, target):
+        return self.dispatch_to_calibrated_target_with_task(prompt, image_path, target, task=None)
+
+    def dispatch_to_calibrated_target_with_task(self, prompt, image_path, target, task=None):
         if not target:
             self._set_status("请先在顶部标定或选择一个目标输入框", "#b42318", 2000)
             return
@@ -2072,7 +2203,24 @@ class FloatingWindowApp:
                 from media_watcher import inject_to_native_target
                 res = inject_to_native_target(target, prompt=prompt, image_path=image_path)
                 if res.get("ok"):
-                    self.root.after(0, lambda: self._set_status("✅ 派发成功！已注入图文到输入框", "#239957", 2500))
+                    if task:
+                        tid = task.get("task_id") or task.get("id")
+                        if tid:
+                            try:
+                                import time
+                                from shared_runtime import runtime
+                                meta = dict(task.get("metadata") or {})
+                                meta["dispatched_at"] = time.time()
+                                meta["active_target_id"] = target.get("id")
+                                runtime.update_task(tid, status="running", metadata=meta, _skip_status_check=True)
+                                task["status"] = "running"
+                                task["metadata"] = meta
+                            except Exception:
+                                pass
+                    self.root.after(0, lambda: (
+                        self._set_status("✅ 派发成功！已开启自动下载监听", "#239957", 2500),
+                        self.refresh()
+                    ))
                 else:
                     self.root.after(0, lambda: self._set_status(f"派发失败: {res.get('error', '')}", "#b42318", 2500))
             except Exception as e:
@@ -2160,6 +2308,18 @@ class FloatingWindowApp:
                         res = inject_to_native_target(target, prompt=p, image_path=im)
                         if res.get("ok"):
                             dispatched_count += 1
+                            if tid and task:
+                                try:
+                                    import time
+                                    from shared_runtime import runtime
+                                    meta_d = dict(task.get("metadata") or {})
+                                    meta_d["dispatched_at"] = time.time()
+                                    meta_d["active_target_id"] = tgt_id
+                                    runtime.update_task(tid, status="running", metadata=meta_d, _skip_status_check=True)
+                                    task["status"] = "running"
+                                    task["metadata"] = meta_d
+                                except Exception:
+                                    pass
                         else:
                             failures.append(f"{target_name}: {res.get('error') or '未确认完成'}")
                         time.sleep(0.4)
@@ -2843,7 +3003,7 @@ class FloatingWindowApp:
         else:
             for idx, t in enumerate(targets):
                 t_id = t.get("id")
-                t_name = t.get("name") or t.get("window_title") or "Web 输入框"
+                t_name = self._format_web_target_label(t)
                 is_sel = t_id == self.selected_target_id
                 today_str = time.strftime("%Y-%m-%d")
                 d_count = t.get("daily_count", 0) if t.get("count_date") == today_str else 0
@@ -2894,7 +3054,7 @@ class FloatingWindowApp:
                 # 平台名称与生成次数
                 name_lbl = self.tk.Label(
                     t_row,
-                    text=f"{t_name[:16]} [{d_count}次]",
+                    text=f"{t_name} [{d_count}次]",
                     font=("Microsoft YaHei UI", round(7.5 * s), "bold" if is_sel else "normal"),
                     bg="#f8fafc",
                     fg="#0867f2" if is_sel else ("#1e293b" if has_quota else "#94a3b8"),
@@ -3889,6 +4049,10 @@ class FloatingWindowApp:
         else:
             self.send_btn.itemconfigure(self.send_btn._text_item, image=self.icons.get("send", 19, "#8a94a6"))
             self.send_btn.tag_unbind("send-action", "<Button-1>")
+
+        # Web 注入页等内容会在 pack/清空控件后重新计算请求尺寸；紧凑模式
+        # 必须在整次渲染结束后再收敛一次，否则按钮点击后仍可能被撑回普通高度。
+        self._enforce_compact_window_geometry()
 
     def _render_capability_icons(self, capabilities):
         self._clear_rows(self.capability_frame)
@@ -6616,7 +6780,11 @@ class FloatingWindowApp:
 
         if action == "harvest_download":
             shot_idx = metadata.get("shot_index") or 1
-            from media_watcher import media_shot_video_path
+            from media_watcher import media_shot_video_path, resolve_shot_video_file
+            if resolve_shot_video_file(task):
+                self._set_status(f"分镜 {shot_idx} 视频已在磁盘就绪!", "#239957", 2500)
+                self.execute_task_action("complete", task)
+                return
             target = str(media_shot_video_path(shot_idx))
             self._set_status("正在监听 Downloads 目录新视频...", "#0867f2", 3000)
             import threading
@@ -7383,6 +7551,7 @@ class FloatingWindowApp:
             min(int(350 * self.ui_scale), self.window_width),
             self._minimum_window_height(),
         )
+        self._enforce_compact_window_geometry()
         # 拖动 / 缩放时跳过 _render，避免 self.root.geometry(...) 把用户尺寸打回原形。
         if (
             changed

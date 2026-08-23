@@ -5,7 +5,15 @@ from pathlib import Path
 SERVER_DIR = Path(__file__).resolve().parents[2] / "server"
 sys.path.insert(0, str(SERVER_DIR))
 
-from web_platform_profiles import parse_prompt_element
+from web_platform_profiles import parse_prompt_element, profile_for_url
+
+
+def test_gemini_url_resolves_to_gemini_platform():
+    profile = profile_for_url("https://gemini.google.com/app")
+
+    assert profile is not None
+    assert profile["id"] == "gemini"
+    assert "textarea" in profile["prompt_selectors"]
 
 
 def test_parse_prompt_element_prefers_placeholder_and_prompt_class():

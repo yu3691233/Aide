@@ -129,6 +129,7 @@ class VideoWorkflowPluginTests(unittest.TestCase):
                 self.parent = parent
                 self.kwargs = kwargs
                 self.children = []
+                self.bindings = {}
                 if parent is not None and hasattr(parent, "children"):
                     parent.children.append(self)
                 widgets.append(self)
@@ -136,7 +137,8 @@ class VideoWorkflowPluginTests(unittest.TestCase):
             def pack(self, **_kwargs):
                 return self
 
-            def bind(self, *_args, **_kwargs):
+            def bind(self, event, callback, **_kwargs):
+                self.bindings[event] = callback
                 return None
 
             def winfo_children(self):
@@ -159,11 +161,12 @@ class VideoWorkflowPluginTests(unittest.TestCase):
             current_model={
                 "tasks": [
                     {
-                        "task_id": "shot-1",
-                        "title": "Shot 1",
+                        "task_id": "shot-9999",
+                        "title": "Shot 9999",
                         "status": "draft",
                         "metadata": {
                             "task_type": "media_shot",
+                            "shot_index": 9999,
                             "prompt": "camera pans right",
                             "dialogue": "第一幕",
                         },
@@ -183,10 +186,59 @@ class VideoWorkflowPluginTests(unittest.TestCase):
 
         self.plugin.render_video_workspace(host, parent, {})
 
+        for widget in widgets:
+            callback = widget.bindings.get("<Configure>")
+            if callback:
+                callback()
+
         texts = {widget.kwargs.get("text") for widget in widgets}
-        self.assertIn("🎬 Shot 1", texts)
+        self.assertIn("🎬 Shot 9999", texts)
         self.assertIn("🚀 派发到输入框", texts)
         self.assertIn("camera pans right", texts)
+        prompt_widget = next(
+            widget
+            for widget in widgets
+            if widget.kwargs.get("text") == "camera pans right"
+        )
+        self.assertEqual(490, prompt_widget.kwargs["wraplength"])
+        font_sizes = [
+            widget.kwargs["font"][1]
+            for widget in widgets
+            if isinstance(widget.kwargs.get("font"), tuple)
+        ]
+        self.assertTrue(all(isinstance(size, int) for size in font_sizes))
+
+    def test_sync_completed_media_shot_tasks_auto_marks_done(self):
+        import tempfile
+        from media_watcher import resolve_shot_video_file, sync_completed_media_shot_tasks
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            video_file = Path(tmpdir) / "shot_1.mp4"
+            video_file.write_bytes(b"fake mp4 video bytes")
+
+            task = {
+                "task_id": "shot-auto-1",
+                "title": "Shot 1",
+                "status": "draft",
+                "metadata": {
+                    "task_type": "media_shot",
+                    "shot_index": 1,
+                    "video_path": str(video_file),
+                },
+            }
+
+            resolved = resolve_shot_video_file(task)
+            self.assertEqual(str(video_file.resolve()), resolved)
+
+            completed_calls = []
+            class MockRuntime:
+                def confirm_task_done(self, tid, is_manual=True):
+                    completed_calls.append(tid)
+
+            marked = sync_completed_media_shot_tasks(runtime=MockRuntime(), tasks=[task])
+            self.assertEqual(["shot-auto-1"], marked)
+            self.assertEqual("done", task["status"])
+            self.assertEqual(["shot-auto-1"], completed_calls)
 
 
 if __name__ == "__main__":

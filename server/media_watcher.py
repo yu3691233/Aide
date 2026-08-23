@@ -219,6 +219,61 @@ def _capture_browser_url(hwnd: int) -> str:
         return ""
 
 
+def _navigate_browser_url(hwnd: int, url: str) -> bool:
+    """在指定浏览器窗口中复用当前账号，跳转到给定地址。"""
+    if os.name != "nt" or not hwnd or not url:
+        return False
+
+
+def _navigate_foreground_browser_url(url: str) -> bool:
+    """对刚启动或刚激活的浏览器窗口执行地址栏导航。"""
+    if os.name != "nt":
+        return False
+
+
+def _open_browser_devtools(hwnd: int) -> bool:
+    """激活指定浏览器窗口并打开开发者工具。"""
+    if os.name != "nt" or not hwnd:
+        return False
+    try:
+        import pyautogui
+        user32 = ctypes.windll.user32
+        if not user32.IsWindow(int(hwnd)):
+            return False
+        user32.SetForegroundWindow(int(hwnd))
+        time.sleep(0.15)
+        pyautogui.hotkey("ctrl", "shift", "i")
+        return True
+    except Exception:
+        return False
+    try:
+        hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+        return _navigate_browser_url(hwnd, url)
+    except Exception:
+        return False
+    try:
+        import pyautogui
+        import pyperclip
+        user32 = ctypes.windll.user32
+        if not user32.IsWindow(int(hwnd)):
+            return False
+        old_clipboard = pyperclip.paste()
+        user32.SetForegroundWindow(int(hwnd))
+        time.sleep(0.15)
+        pyautogui.hotkey("ctrl", "l")
+        pyperclip.copy(url)
+        pyautogui.hotkey("ctrl", "v")
+        pyautogui.press("enter")
+        time.sleep(0.15)
+        try:
+            pyperclip.copy(old_clipboard)
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
 def _target_launch_url(target: Dict[str, Any]) -> str:
     explicit = str(target.get("launch_url") or "").strip()
     if explicit:
@@ -290,6 +345,8 @@ def dispatch_via_web_extension(
     image_path: Optional[str] = None,
     action: str = "inject",
     timeout_sec: float = 50.0,
+    allow_auto_open: bool = True,
+    focus_text: str = "聚焦成功",
 ) -> Dict[str, Any]:
     """Dispatch through the exact profile's extension and wait for a DOM-level acknowledgement."""
     target_id = str(target.get("id") or "").strip()
@@ -302,7 +359,7 @@ def dispatch_via_web_extension(
             "prompt": prompt or "",
             "image_path": str(image_path or ""),
             "prompt_selectors": target.get("prompt_selectors") or ([target.get("selector")] if target.get("selector") else []),
-            "focus_text": "聚焦成功" if action == "focus" else "",
+            "focus_text": focus_text if action == "focus" else "",
         })
     except Exception as exc:
         return {"ok": False, "error": f"无法连接 AideLink 网页派发服务: {exc}"}
@@ -331,7 +388,7 @@ def dispatch_via_web_extension(
         if state == "failed":
             return {"ok": False, "error": status.get("error") or "浏览器页面执行失败"}
         # 已经打开并绑定过的页面会直接领取命令；首次使用时再打开精确账号页。
-        if not launched and time.time() >= deadline - timeout_sec + 1.2:
+        if allow_auto_open and not launched and time.time() >= deadline - timeout_sec + 1.2:
             if not _launch_target_browser(target, target_id):
                 try:
                     _web_command_request("/api/web-injection/result", {
@@ -356,6 +413,155 @@ def dispatch_via_web_extension(
         "ok": False,
         "error": "浏览器插件等待超时；请确认该账号已加载 AideLink 插件，且页面能够访问本地服务",
     }
+
+
+def _target_page_tokens(target: Dict[str, Any]) -> List[str]:
+    """Build conservative title tokens used to reject a wrong browser page."""
+    raw_values = [target.get("window_title"), target.get("name"), target.get("platform_config_id")]
+    tokens = []
+    for raw in raw_values:
+        value = str(raw or "").strip().lower()
+        for suffix in (" - google chrome", " - microsoft edge", " - brave", " - firefox"):
+            value = value.replace(suffix, "")
+        for part in value.replace("：", ":").split("|"):
+            part = part.split(":", 1)[0].strip()
+            if " - " in part:
+                part = part.split(" - ", 1)[0].strip()
+            if len(part) >= 3:
+                tokens.append(part)
+    host = ""
+    try:
+        from urllib.parse import urlparse
+        host = str(urlparse(_target_launch_url(target)).hostname or "").lower()
+    except Exception:
+        pass
+    if host:
+        ignored_host_tokens = {"www", "com", "cn", "google", "microsoft", "chrome", "edge"}
+        tokens.extend(
+            part for part in host.split(".")
+            if len(part) >= 4 and part not in ignored_host_tokens
+        )
+    # These aliases cover pages whose title is localized or generic.
+    aliases = {
+        "flow": ("flow",),
+        "dreamina": ("dreamina",),
+        "jimeng": ("jimeng", "即梦"),
+        "即梦": ("jimeng", "即梦"),
+    }
+    for key, values in aliases.items():
+        if key in " ".join(tokens):
+            tokens.extend(values)
+    return list(dict.fromkeys(tokens))
+
+
+def _target_window_matches_page(target: Dict[str, Any], window_title: str) -> bool:
+    title = str(window_title or "").strip().lower()
+    if not title:
+        return False
+    tokens = _target_page_tokens(target)
+    return any(token in title for token in tokens)
+
+
+def _find_target_focus_window(target: Dict[str, Any], windows) -> Any:
+    """Find only a window that matches the saved target page, never process-only."""
+    target_hwnd = int(target.get("hwnd") or 0)
+    if target_hwnd:
+        for window in windows:
+            if int(getattr(window, "_hWnd", 0) or 0) == target_hwnd:
+                if _target_window_matches_page(target, getattr(window, "title", "")):
+                    return window
+                # 保存的 HWND 可能已经复用或页面已切换；继续按页面标题查找，
+                # 不要因为旧句柄失效就启动第二个浏览器窗口。
+                break
+    for window in windows:
+        title = str(getattr(window, "title", "") or "")
+        if _target_window_matches_page(target, title):
+            return window
+    return None
+
+
+def _wait_for_target_focus_window(target: Dict[str, Any], timeout_sec: float = 5.0) -> Any:
+    """Wait for the saved target window to finish navigation before opening another one."""
+    import pygetwindow as gw
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        window = _find_target_focus_window(target, gw.getAllWindows())
+        if window is not None:
+            return window
+        time.sleep(0.25)
+    return None
+
+
+def _wait_for_target_page(target: Dict[str, Any], hwnd: int, timeout_sec: float = 8.0) -> bool:
+    """Wait for a target page to be addressable/rendered before physical clicks."""
+    launch_url = _target_launch_url(target)
+    focus_strategy = str(target.get("focus_strategy") or "auto").lower()
+    is_360_browser = "360" in str(target.get("process_name") or "").lower()
+    # 物理模式不应等待一个可能失效的历史 CDP 端口；360 auto 也明确走物理
+    # 路径。否则每次测试都会先白等一轮 CDP 超时，再进入窗口标题等待。
+    use_cdp = focus_strategy != "physical" and not (focus_strategy == "auto" and is_360_browser)
+    if use_cdp and target.get("cdp_port") and launch_url:
+        try:
+            from cdp_browser import wait_for_page, urlparse_host
+            if wait_for_page(int(target["cdp_port"]), url_part=urlparse_host(launch_url), timeout=timeout_sec):
+                return True
+        except Exception:
+            pass
+
+    deadline = time.time() + timeout_sec
+    last_title = ""
+    stable_since = time.time()
+    import pygetwindow as gw
+    while time.time() < deadline:
+        current = next((w for w in gw.getAllWindows() if int(getattr(w, "_hWnd", 0) or 0) == int(hwnd)), None)
+        title = str(getattr(current, "title", "") or "") if current else ""
+        if title != last_title:
+            last_title = title
+            stable_since = time.time()
+        if _target_window_matches_page(target, title) and time.time() - stable_since >= 1.0:
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
+    """Open/navigate the saved account page without running a focus action."""
+    url = _target_launch_url(target)
+    if not url:
+        return {"ok": False, "error": "该账号没有可打开的目标页面地址"}
+    try:
+        if target.get("cdp_port"):
+            from cdp_browser import navigate_to_url
+            if navigate_to_url(int(target["cdp_port"]), url):
+                return {"ok": True, "message": "已在对应浏览器账号中打开目标页面", "url": url}
+    except Exception:
+        pass
+
+    hwnd = int(target.get("hwnd") or 0)
+    if hwnd and os.name == "nt":
+        try:
+            import pyautogui
+            import pyperclip
+            user32 = ctypes.windll.user32
+            if user32.IsWindow(hwnd):
+                user32.SetForegroundWindow(hwnd)
+                time.sleep(0.15)
+                old_clipboard = pyperclip.paste()
+                pyautogui.hotkey("ctrl", "l")
+                pyperclip.copy(url)
+                pyautogui.hotkey("ctrl", "v")
+                pyautogui.press("enter")
+                try:
+                    pyperclip.copy(old_clipboard)
+                except Exception:
+                    pass
+                return {"ok": True, "message": "已在当前账号浏览器窗口打开目标页面", "url": url}
+        except Exception:
+            pass
+
+    if _launch_target_browser(target):
+        return {"ok": True, "message": "已打开对应浏览器账号和目标页面，请等待页面加载完成", "url": url}
+    return {"ok": False, "error": "无法打开对应浏览器账号的目标页面"}
 
 
 def _uia_browser_windows(target: Dict[str, Any]) -> Dict[int, Any]:
@@ -625,6 +831,10 @@ def dispatch_via_web_accessibility(
     prompt: str = "",
     image_path: Optional[str] = None,
     action: str = "inject",
+    allow_auto_open: bool = True,
+    verify_focus_text: bool = True,
+    wait_for_page: bool = True,
+    auto_send: bool = False,
 ) -> Dict[str, Any]:
     """Use Windows UI Automation: semantic DOM accessibility, no extension/CDP/coordinates."""
     try:
@@ -637,11 +847,12 @@ def dispatch_via_web_accessibility(
     windows = _uia_browser_windows(target)
     saved_hwnd = int(target.get("hwnd") or 0)
     window = windows.get(saved_hwnd)
+    if window is not None and not _target_window_matches_page(target, str(window.Name or "")):
+        window = None
     if window is None and windows:
-        expected_title = str(target.get("window_title") or "").strip().lower()
         title_matches = [
             item for item in windows.values()
-            if expected_title and expected_title in str(item.Name or "").lower()
+            if _target_window_matches_page(target, str(item.Name or ""))
         ]
         if title_matches:
             foreground = int(ctypes.windll.user32.GetForegroundWindow() or 0)
@@ -650,10 +861,14 @@ def dispatch_via_web_accessibility(
                 title_matches[-1],
             )
     if window is None:
+        if not allow_auto_open:
+            return {"ok": False, "error": "目标账号窗口未打开；请先点击“打开页面”，等待页面加载后再测试聚焦"}
         window, error = _launch_target_uia_window(target)
         if not window:
             return {"ok": False, "error": error}
     hwnd = int(window.NativeWindowHandle or 0)
+    if wait_for_page and (target.get("launch_url") or target.get("window_title")) and not _wait_for_target_page(target, hwnd, timeout_sec=8.0):
+        return {"ok": False, "error": "目标页面尚未加载完成或页面地址不匹配，请等待页面稳定后重试"}
     try:
         user32 = ctypes.windll.user32
         user32.ShowWindow(hwnd, 9)
@@ -675,6 +890,9 @@ def dispatch_via_web_accessibility(
         "class_name": str(control.ClassName or ""),
     }
     if action == "focus":
+        if not verify_focus_text:
+            details["focus_text_skipped"] = True
+            return {"ok": True, "message": "已确认输入框聚焦（未写入测试文字）", "details": details}
         from inject_to_ide import robust_copy, _send_key_combination
         marker = "聚焦成功"
         robust_copy(marker)
@@ -685,8 +903,14 @@ def dispatch_via_web_accessibility(
         actual = _uia_control_value(control).strip().replace("\ufeff", "")
         if actual != marker:
             return {"ok": False, "error": f"已聚焦控件但验证文字未写入（实际：{actual!r}）"}
+        # 聚焦测试不应把验证文本留在业务输入框中；清空后页面显示的
+        # “您希望创作什么内容？”属于 placeholder，不是实际输入内容。
+        _send_key_combination(0x11, 0x41)
+        _send_key_combination(0x08)
+        time.sleep(0.25)
         details["focus_text_confirmed"] = True
-        return {"ok": True, "message": "已写入“聚焦成功”并确认输入框聚焦", "details": details}
+        details["focus_text_cleared"] = True
+        return {"ok": True, "message": "已确认输入框聚焦，测试文字已清除", "details": details}
 
     from inject_to_ide import robust_copy, _send_key_combination
     VK_CONTROL, VK_A, VK_V = 0x11, 0x41, 0x56
@@ -735,8 +959,14 @@ def dispatch_via_web_accessibility(
         actual = _uia_control_value(control)
         if actual != prompt:
             return {"ok": False, "error": f"Prompt 编辑框未保留文本（期望 {len(prompt)} 字符，实际 {len(actual)} 字符）"}
-        details["prompt_confirmed"] = True
-        details["prompt_length"] = len(prompt)
+    details["prompt_confirmed"] = True
+    details["prompt_length"] = len(prompt)
+
+    if auto_send:
+        # 只有在输入框内容回读确认后才提交，避免页面重建时误触生成。
+        _send_key_combination(0x0D)
+        time.sleep(0.35)
+        details["auto_send"] = True
 
     count = _increment_target_daily_count(str(target.get("id") or ""))
     return {
@@ -1006,6 +1236,200 @@ class RECT(ctypes.Structure):
                 ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
 
 
+_COORDINATE_PROFILE_FIELDS = (
+    "coord_mode_x", "coord_mode_y", "pct_x", "pct_y",
+    "offset_x", "offset_y", "margin_edge_x", "margin_edge_y",
+)
+
+
+def _monitor_coordinate_key(hwnd: int) -> str:
+    """Return the stable physical-monitor key used by screenshot calibration."""
+    if os.name != "nt" or not hwnd:
+        return "default"
+    try:
+        user32 = ctypes.windll.user32
+        rect = RECT()
+        if not user32.GetWindowRect(int(hwnd), ctypes.byref(rect)):
+            return "default"
+        center_x = (rect.left + rect.right) // 2
+        center_y = (rect.top + rect.bottom) // 2
+
+        # screenshot_engine already resolves a monitor to a device-identity hash.
+        # Reuse it so screenshot crops and physical input profiles follow the same
+        # monitor when the primary display changes or a monitor moves in the layout.
+        import screenshot_engine
+        for monitor in screenshot_engine.get_all_monitors():
+            if (monitor.get("left", 0) <= center_x < monitor.get("right", 0)
+                    and monitor.get("top", 0) <= center_y < monitor.get("bottom", 0)):
+                return str(monitor.get("config_key") or monitor.get("name") or "default")
+    except Exception as exc:
+        print(f"[WARN] Failed to resolve coordinate monitor: {exc}", flush=True)
+    return "default"
+
+
+def _coordinate_profile_for(target: Dict[str, Any], hwnd: int, *, viewport: bool = False) -> Dict[str, Any]:
+    """Choose the current monitor profile, falling back to legacy target fields."""
+    profiles = target.get("coordinate_profiles")
+    profile = {}
+    current_profile = False
+    if isinstance(profiles, dict):
+        key = _monitor_coordinate_key(hwnd)
+        profile = profiles.get(key) or profiles.get("default") or {}
+        current_profile = bool(profiles.get(key))
+        if not profile and len(profiles) == 1:
+            # A profile captured before monitor identity was available is still
+            # safer than treating its pixel margins as native pixels.
+            profile = next(iter(profiles.values())) or {}
+    if not isinstance(profile, dict):
+        profile = {}
+
+    reference = target.get("coordinate_reference")
+    if not isinstance(reference, dict):
+        reference = {}
+
+    result = dict(profile)
+    for field in _COORDINATE_PROFILE_FIELDS:
+        if field not in result and target.get(field) is not None:
+            result[field] = target.get(field)
+    dimension_prefix = "viewport" if viewport else "client"
+    ref_w = result.get(f"{dimension_prefix}_width")
+    ref_h = result.get(f"{dimension_prefix}_height")
+    if ref_w is None:
+        ref_w = reference.get(f"{dimension_prefix}_width")
+    if ref_h is None:
+        ref_h = reference.get(f"{dimension_prefix}_height")
+    if viewport:
+        ref_w = ref_w or target.get("viewport_width")
+        ref_h = ref_h or target.get("viewport_height")
+    result["reference_width"] = ref_w
+    result["reference_height"] = ref_h
+    result["_profile_current_monitor"] = current_profile
+    # Inputs near either edge are normally edge-anchored in a resizable browser.
+    # Preserve the calibrated top/bottom gap when the window is resized;
+    # percentage-only positioning would otherwise move them into the wrong row.
+    try:
+        pct_y = float(result.get("pct_y"))
+        if (result.get("coord_mode_y") or "percent") != "margin" and ref_h:
+            if pct_y >= 0.65:
+                result["percent_anchor_y"] = "bottom"
+                result["anchor_offset_y"] = float(ref_h) * (1.0 - pct_y)
+            elif pct_y <= 0.35:
+                result["percent_anchor_y"] = "top"
+                result["anchor_offset_y"] = float(ref_h) * pct_y
+    except (TypeError, ValueError):
+        pass
+    return result
+
+
+def _scaled_coordinate_settings(target: Dict[str, Any], hwnd: int, current_w: int, current_h: int,
+                                *, viewport: bool = False) -> Dict[str, Any]:
+    """Resolve a coordinate profile and scale pixel margins to current geometry."""
+    profile = _coordinate_profile_for(target, hwnd, viewport=viewport)
+    try:
+        scale_x = current_w / max(float(profile.get("reference_width") or current_w), 1.0)
+        scale_y = current_h / max(float(profile.get("reference_height") or current_h), 1.0)
+    except (TypeError, ValueError):
+        scale_x = scale_y = 1.0
+
+    offset_x = profile.get("offset_x")
+    offset_y = profile.get("offset_y")
+    try:
+        offset_x = float(offset_x or 0) * scale_x
+    except (TypeError, ValueError):
+        offset_x = 0.0
+    try:
+        offset_y = float(offset_y or 0) * scale_y
+    except (TypeError, ValueError):
+        offset_y = 0.0
+    profile["offset_x_scaled"] = offset_x
+    profile["offset_y_scaled"] = offset_y
+    try:
+        anchor_scale_y = 1.0 if profile.get("_profile_current_monitor") else scale_y
+        profile["anchor_offset_y_scaled"] = float(profile.get("anchor_offset_y") or 0) * anchor_scale_y
+    except (TypeError, ValueError):
+        profile["anchor_offset_y_scaled"] = 0.0
+    return profile
+
+
+def update_coordinate_profiles(target: Dict[str, Any]) -> Dict[str, Any]:
+    """Capture the current window/monitor geometry when a target is saved.
+
+    This is deliberately best-effort: old targets and non-Windows callers keep
+    their existing schema and behavior. Re-saving a target on another monitor
+    adds a profile instead of overwriting the first monitor's calibration.
+    """
+    if os.name != "nt":
+        return target
+    try:
+        hwnd = int(target.get("hwnd") or 0)
+        if not hwnd or not ctypes.windll.user32.IsWindow(hwnd):
+            return target
+        rect = RECT()
+        if not ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            return target
+        client_w = max(rect.right - rect.left, 1)
+        client_h = max(rect.bottom - rect.top, 1)
+        profile = {
+            field: target.get(field)
+            for field in _COORDINATE_PROFILE_FIELDS
+            if target.get(field) is not None
+        }
+        profile.update({"client_width": client_w, "client_height": client_h})
+        viewport_rect = _browser_viewport_rect(hwnd)
+        if viewport_rect is not None:
+            profile["viewport_width"] = max(viewport_rect.right - viewport_rect.left, 1)
+            profile["viewport_height"] = max(viewport_rect.bottom - viewport_rect.top, 1)
+
+        monitor_key = _monitor_coordinate_key(hwnd)
+        profiles = target.get("coordinate_profiles")
+        profiles = dict(profiles) if isinstance(profiles, dict) else {}
+        profiles[monitor_key] = profile
+        target["coordinate_profiles"] = profiles
+        reference = target.get("coordinate_reference")
+        if not isinstance(reference, dict):
+            reference = {
+                "monitor_key": monitor_key,
+                "client_width": client_w,
+                "client_height": client_h,
+            }
+            if profile.get("viewport_width"):
+                reference["viewport_width"] = profile["viewport_width"]
+                reference["viewport_height"] = profile["viewport_height"]
+            target["coordinate_reference"] = reference
+    except Exception as exc:
+        print(f"[WARN] Failed to capture coordinate profile: {exc}", flush=True)
+    return target
+
+
+def _browser_viewport_rect(hwnd: int):
+    """Return the screen rectangle of Chromium's actual web-rendering child window."""
+    if os.name != "nt" or not hwnd:
+        return None
+    user32 = ctypes.windll.user32
+    target_class = "Chrome_RenderWidgetHostHWND"
+    found = []
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def visit(child, _lparam):
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetClassNameW(child, buf, 256)
+        if buf.value == target_class and user32.IsWindowVisible(child):
+            rect = RECT()
+            if user32.GetWindowRect(child, ctypes.byref(rect)):
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    found.append(rect)
+                    return False
+        return True
+
+    try:
+        user32.EnumChildWindows(int(hwnd), enum_proc(visit), 0)
+    except Exception:
+        return None
+    if not found:
+        return None
+    return found[0]
+
+
 def capture_target_at_point(click_pt: POINT) -> Dict[str, Any]:
     """
     根据屏幕物理坐标直接提取目标窗口、进程与相对百分比坐标，完成标定。
@@ -1080,6 +1504,10 @@ def capture_target_at_point(click_pt: POINT) -> Dict[str, Any]:
         "quota_status": "has_quota",
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    # Keep the calibration geometry and monitor identity alongside the legacy
+    # percentage fields. This makes a newly calibrated target immediately
+    # usable by both the old and the adaptive coordinate paths.
+    update_coordinate_profiles(entry)
 
     print(f"[CALIBRATE] Captured entry at ({click_pt.x}, {click_pt.y}): {entry}", flush=True)
     return {"ok": True, "target": entry}
@@ -1125,29 +1553,103 @@ def start_native_calibration(timeout_sec: float = 12.0) -> Dict[str, Any]:
     return capture_target_at_point(click_pt)
 
 
-def inject_to_native_target(target: Dict[str, Any], prompt: str, image_path: Optional[str] = None) -> Dict[str, Any]:
+def _physical_focus_click(target: Dict[str, Any], hwnd: int, *, log_prefix: str = "PHYSICAL") -> Dict[str, Any]:
+    """Click the calibrated input point using the same geometry as focus testing."""
+    if os.name != "nt" or not hwnd:
+        return {"ok": False, "error": "无法执行 Windows 物理坐标聚焦"}
+
+    import pyautogui
+    user32 = ctypes.windll.user32
+
+    client_rect = RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+        return {"ok": False, "error": "无法读取目标窗口客户区大小"}
+
+    win_w = max(client_rect.right - client_rect.left, 1)
+    win_h = max(client_rect.bottom - client_rect.top, 1)
+    coordinate = _scaled_coordinate_settings(target, hwnd, win_w, win_h)
+    mode_x = coordinate.get("coord_mode_x") or "percent"
+    mode_y = coordinate.get("coord_mode_y") or "percent"
+    if mode_x == "margin":
+        margin_x = int(round(coordinate.get("offset_x_scaled", 0)))
+        edge_x = coordinate.get("margin_edge_x") or "left"
+        click_x = margin_x if edge_x == "left" else (win_w - margin_x)
+    else:
+        click_x = int(float(coordinate.get("pct_x", 0.5)) * win_w)
+    if mode_y == "margin":
+        margin_y = int(round(coordinate.get("offset_y_scaled", 0)))
+        edge_y = coordinate.get("margin_edge_y") or "top"
+        click_y = margin_y if edge_y == "top" else (win_h - margin_y)
+    elif target.get("top_y") is not None:
+        click_y = int(target["top_y"])
+    elif coordinate.get("percent_anchor_y") == "bottom":
+        click_y = int(round(win_h - coordinate.get("anchor_offset_y_scaled", 0)))
+    elif coordinate.get("percent_anchor_y") == "top":
+        click_y = int(round(coordinate.get("anchor_offset_y_scaled", 0)))
+    else:
+        click_y = int(float(coordinate.get("pct_y", 0.5)) * win_h)
+
+    screen_pt = POINT(click_x, click_y)
+    user32.ClientToScreen(hwnd, ctypes.byref(screen_pt))
+    print(f"[{log_prefix}] Clicking calibrated input at screen ({screen_pt.x}, {screen_pt.y})", flush=True)
+    pyautogui.click(screen_pt.x, screen_pt.y)
+    time.sleep(0.1)
+    return {
+        "ok": True,
+        "message": f"已在屏幕 ({screen_pt.x}, {screen_pt.y}) 执行物理点击聚焦",
+        "coords": {
+            "screen_x": screen_pt.x,
+            "screen_y": screen_pt.y,
+            "client_x": click_x,
+            "client_y": click_y,
+            "win_w": win_w,
+            "win_h": win_h,
+        },
+    }
+
+
+def inject_to_native_target(
+    target: Dict[str, Any],
+    prompt: str,
+    image_path: Optional[str] = None,
+    auto_send: bool = False,
+) -> Dict[str, Any]:
     """
     向已标定的目标窗口与输入框位置执行图文注入。
     """
     import pyautogui
     from inject_to_ide import activate_window, robust_copy, _send_key_combination, find_window_by_aliases
 
-    # 360 极速浏览器不向 Windows UIA 暴露网页内部控件；AideLink 启动它时
-    # 会自动加载内置扩展，因此直接通过 DOM 指令队列定位真实元素。
-    if target.get("platform_config_id") and "360" in str(target.get("process_name") or "").lower():
-        return dispatch_via_web_extension(
-            target,
-            prompt=prompt,
-            image_path=image_path,
-            action="inject",
-        )
-    if target.get("platform_config_id"):
-        return dispatch_via_web_accessibility(
-            target,
-            prompt=prompt,
-            image_path=image_path,
-            action="inject",
-        )
+    platform_target = bool(target.get("platform_config_id"))
+    focus_strategy = str(target.get("focus_strategy") or "auto").lower()
+    is_360 = "360" in str(target.get("process_name") or "").lower()
+    physical_mode = not platform_target or focus_strategy == "physical" or (focus_strategy == "auto" and is_360)
+
+    # 实际派发必须遵守平台设置里的聚焦策略：语义模式复用测试聚焦的
+    # UIA/扩展路径；物理模式以及 auto 的物理回退则继续走下方统一坐标路径。
+    # 360 页面没有稳定的 UIA 网页控件，测试聚焦的 auto 模式同样以物理坐标为准。
+    if platform_target and not physical_mode:
+        if is_360:
+            result = dispatch_via_web_extension(
+                target,
+                prompt=prompt,
+                image_path=image_path,
+                action="inject_and_send" if auto_send else "inject",
+                allow_auto_open=True,
+            )
+        else:
+            result = dispatch_via_web_accessibility(
+                target,
+                prompt=prompt,
+                image_path=image_path,
+                action="inject",
+                allow_auto_open=True,
+                auto_send=auto_send,
+            )
+        if result.get("ok") or focus_strategy == "semantic":
+            return result
+        # auto 模式语义路径失败后，按测试聚焦的顺序回退到物理坐标。
+        physical_mode = True
 
     win_title = target.get("window_title") or target.get("name") or ""
     proc_name = target.get("process_name") or ""
@@ -1157,18 +1659,24 @@ def inject_to_native_target(target: Dict[str, Any], prompt: str, image_path: Opt
     win = None
     target_hwnd = target.get("hwnd")
     user32 = ctypes.windll.user32
-    if target_hwnd and user32.IsWindow(target_hwnd):
-        for w in gw.getAllWindows():
-            if w._hWnd == target_hwnd:
-                win = w
-                break
-    if win_title:
-        for w in gw.getAllWindows():
-            if w.title and win_title.lower() in w.title.lower():
-                win = w
-                break
-    if not win and proc_name:
-        win = find_window_by_aliases((win_title,), (proc_name,))
+    if platform_target:
+        # 平台目标禁止仅凭进程名认领窗口，避免多个浏览器/错误页面串台。
+        win = _find_target_focus_window(target, gw.getAllWindows())
+        if not win and target.get("hwnd") and user32.IsWindow(int(target.get("hwnd") or 0)):
+            win = _wait_for_target_focus_window(target, timeout_sec=5.0)
+    else:
+        if target_hwnd and user32.IsWindow(target_hwnd):
+            for w in gw.getAllWindows():
+                if w._hWnd == target_hwnd:
+                    win = w
+                    break
+        if win_title:
+            for w in gw.getAllWindows():
+                if w.title and win_title.lower() in w.title.lower():
+                    win = w
+                    break
+        if not win and proc_name:
+            win = find_window_by_aliases((win_title,), (proc_name,))
 
     if not win:
         if not _launch_target_browser(target):
@@ -1176,22 +1684,25 @@ def inject_to_native_target(target: Dict[str, Any], prompt: str, image_path: Opt
         deadline = time.time() + 15
         while time.time() < deadline and not win:
             time.sleep(0.5)
-            for candidate in gw.getAllWindows():
-                if not candidate.title or not candidate.title.strip():
-                    continue
-                # 新窗口标题可能尚未恢复原页面标题；优先精确旧标题，
-                # 其次只接受同一浏览器进程，避免拿其它平台窗口串台。
-                if win_title and win_title.lower() in candidate.title.lower():
-                    win = candidate
-                    break
-                if proc_name:
-                    try:
-                        from inject_to_ide import _window_process_name
-                        if _window_process_name(candidate) == proc_name.lower():
-                            win = candidate
-                            break
-                    except Exception:
-                        pass
+            if platform_target:
+                win = _find_target_focus_window(target, gw.getAllWindows())
+            else:
+                for candidate in gw.getAllWindows():
+                    if not candidate.title or not candidate.title.strip():
+                        continue
+                    # 新窗口标题可能尚未恢复原页面标题；优先精确旧标题，
+                    # 其次只接受同一浏览器进程，避免拿其它平台窗口串台。
+                    if win_title and win_title.lower() in candidate.title.lower():
+                        win = candidate
+                        break
+                    if proc_name:
+                        try:
+                            from inject_to_ide import _window_process_name
+                            if _window_process_name(candidate) == proc_name.lower():
+                                win = candidate
+                                break
+                        except Exception:
+                            pass
         if not win:
             return {"ok": False, "error": "浏览器已启动但页面窗口尚未找到，请稍后重试"}
 
@@ -1201,27 +1712,29 @@ def inject_to_native_target(target: Dict[str, Any], prompt: str, image_path: Opt
     if not activate_window(win):
         return {"ok": False, "error": "激活目标窗口失败"}
 
-    # 浏览器窗口出现后页面仍可能在导航；等待标题稳定，避免在 360
-    # 创建空白窗口/旧页面阶段就点击坐标。
-    previous_title = str(getattr(win, "title", "") or "")
-    stable_since = time.time()
-    deadline = time.time() + 8
-    while time.time() < deadline:
-        time.sleep(0.5)
-        current_title = str(getattr(win, "title", "") or "")
-        if current_title != previous_title:
-            previous_title = current_title
-            stable_since = time.time()
-        if time.time() - stable_since >= 2.0:
-            break
-    time.sleep(1.0)
+    if platform_target and not _wait_for_target_page(target, int(win._hWnd), timeout_sec=8.0):
+        return {"ok": False, "error": "目标页面尚未加载完成或页面地址不匹配，请等待页面稳定后重试"}
+    # 非平台目标保留原有标题稳定等待逻辑。
+    if not platform_target:
+        previous_title = str(getattr(win, "title", "") or "")
+        stable_since = time.time()
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            time.sleep(0.5)
+            current_title = str(getattr(win, "title", "") or "")
+            if current_title != previous_title:
+                previous_title = current_title
+                stable_since = time.time()
+            if time.time() - stable_since >= 2.0:
+                break
+        time.sleep(1.0)
     activate_window(win)
     time.sleep(0.4)
     user32 = ctypes.windll.user32
     hwnd = win._hWnd
 
     dom_focused = False
-    if target.get("platform_config_id"):
+    if platform_target and not physical_mode:
         try:
             from cdp_browser import focus_prompt
             dom_focused = bool(focus_prompt(int(target.get("cdp_port") or 9222), _target_launch_url(target)))
@@ -1229,19 +1742,39 @@ def inject_to_native_target(target: Dict[str, Any], prompt: str, image_path: Opt
             dom_focused = False
         # CDP 不可用时继续使用已保存的账号/平台相对坐标；不要写入新的默认坐标。
 
-    # 2. 点击聚焦标定坐标
+    # 2. 点击聚焦标定坐标；平台目标完全复用测试聚焦的视口/客户区坐标。
+    if physical_mode:
+        focus_result = _physical_focus_click(target, hwnd, log_prefix="INJECT")
+        if not focus_result.get("ok"):
+            return focus_result
+
+    # 兼容非平台目标的旧客户区坐标路径。
     client_rect = RECT()
-    if not dom_focused and user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
+    if not physical_mode and not dom_focused and user32.GetClientRect(hwnd, ctypes.byref(client_rect)):
         win_w = max(client_rect.right - client_rect.left, 1)
         win_h = max(client_rect.bottom - client_rect.top, 1)
-        if target.get("top_y") is not None:
-            click_x = int(float(target.get("pct_x", 0.5)) * win_w)
+        coordinate = _scaled_coordinate_settings(target, hwnd, win_w, win_h)
+        mode_x = coordinate.get("coord_mode_x") or "percent"
+        mode_y = coordinate.get("coord_mode_y") or "percent"
+        if mode_x == "margin":
+            margin_x = int(round(coordinate.get("offset_x_scaled", 0)))
+            edge_x = coordinate.get("margin_edge_x") or "left"
+            click_x = margin_x if edge_x == "left" else (win_w - margin_x)
+        else:
+            click_x = int(float(coordinate.get("pct_x", 0.5)) * win_w)
+
+        if mode_y == "margin":
+            margin_y = int(round(coordinate.get("offset_y_scaled", 0)))
+            edge_y = coordinate.get("margin_edge_y") or "top"
+            click_y = margin_y if edge_y == "top" else (win_h - margin_y)
+        elif target.get("top_y") is not None:
             click_y = int(target["top_y"])
         else:
-            pct_x = target.get("pct_x", 0.5)
-            pct_y = target.get("pct_y", 0.5)
-            click_x = int(pct_x * win_w)
-            click_y = int(pct_y * win_h)
+            pct_y = coordinate.get("pct_y", 0.5)
+            if coordinate.get("percent_anchor_y") == "bottom":
+                click_y = int(round(win_h - coordinate.get("anchor_offset_y_scaled", 0)))
+            else:
+                click_y = int(pct_y * win_h)
 
         screen_pt = POINT(click_x, click_y)
         user32.ClientToScreen(hwnd, ctypes.byref(screen_pt))
@@ -1267,6 +1800,117 @@ def inject_to_native_target(target: Dict[str, Any], prompt: str, image_path: Opt
         time.sleep(0.15)
         _send_key_combination(VK_CONTROL, VK_V)
 
+    if auto_send:
+        _send_key_combination(0x0D)
+        time.sleep(0.35)
+
     # 自动累加当天生成计数
     cur_count = _increment_target_daily_count(target.get("id", ""))
-    return {"ok": True, "message": f"已成功注入图文到目标窗口！(今日已生成 {cur_count} 次)", "daily_count": cur_count}
+    return {
+        "ok": True,
+        "message": f"已成功注入图文{'并发送' if auto_send else ''}到目标窗口！(今日已生成 {cur_count} 次)",
+        "daily_count": cur_count,
+        "details": {"auto_send": bool(auto_send)},
+    }
+
+
+def test_focus_web_target(target: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    测试聚焦目标窗口与输入框位置：激活窗口并执行聚焦（支持语义聚焦与坐标微调点击）。
+    """
+    if os.name != "nt":
+        return {"ok": False, "error": "仅支持在 Windows 系统上运行"}
+
+    import pyautogui
+    from inject_to_ide import activate_window, _send_key_combination, find_window_by_aliases
+    import pygetwindow as gw
+
+    focus_strategy = target.get("focus_strategy") or "auto"
+    allow_auto_open = bool(target.get("focus_test_auto_open", False))
+    verify_focus_text = target.get("focus_test_verify_text", True) is not False
+
+    # 仅在明确选择纯语义聚焦模式时，才走扩展聚焦；auto/physical 模式优先物理激活并直接点击测试微调坐标
+    if focus_strategy == "semantic" and target.get("platform_config_id") and "360" in str(target.get("process_name") or "").lower():
+        existing_window = _find_target_focus_window(target, gw.getAllWindows())
+        if not existing_window and not allow_auto_open:
+            return {"ok": False, "error": "目标账号页面未打开或页面不匹配；请先点击“打开页面”，等待加载后再测试聚焦"}
+        f_res = dispatch_via_web_extension(
+            target,
+            prompt="聚焦成功" if verify_focus_text else "",
+            action="focus",
+            timeout_sec=5.0,
+            allow_auto_open=allow_auto_open,
+            focus_text="聚焦成功" if verify_focus_text else "",
+        )
+        if f_res.get("ok"):
+            return {"ok": True, "message": "已通过 Web 扩展成功聚焦输入框", "details": f_res.get("details")}
+        if focus_strategy == "semantic":
+            return {"ok": False, "error": f_res.get("error") or "Web 扩展未响应"}
+
+    win_title = target.get("window_title") or target.get("name") or ""
+    proc_name = target.get("process_name") or ""
+
+    win = None
+    user32 = ctypes.windll.user32
+    win = _find_target_focus_window(target, gw.getAllWindows())
+    if not win and target.get("hwnd") and user32.IsWindow(int(target.get("hwnd") or 0)):
+        # 已有标定窗口但页面标题正在切换时，先等它完成导航，禁止重复启动窗口。
+        win = _wait_for_target_focus_window(target, timeout_sec=5.0)
+
+    if not win:
+        if not allow_auto_open:
+            return {"ok": False, "error": "目标账号页面未打开或页面不匹配；请先点击“打开页面”，等待加载后再测试聚焦"}
+        if not _launch_target_browser(target):
+            return {"ok": False, "error": f"未找到匹配的目标页面且无法打开浏览器: {win_title}"}
+        deadline = time.time() + 10
+        while time.time() < deadline and not win:
+            time.sleep(0.5)
+            win = _find_target_focus_window(target, gw.getAllWindows())
+        if not win:
+            return {"ok": False, "error": "已打开浏览器，但没有捕获到匹配的目标页面；请先确认页面地址"}
+
+    # 页面标题回退找到新 HWND 后，把本次调用中的目标句柄同步为当前窗口，
+    # 由路由在测试成功后持久化，避免下次继续使用已失效的旧句柄。
+    target["hwnd"] = int(win._hWnd)
+    activate_window(win)
+    time.sleep(0.3)
+    hwnd = win._hWnd
+
+    if not _wait_for_target_page(target, hwnd):
+        return {"ok": False, "error": "目标页面尚未加载完成或页面地址不匹配，请等待页面稳定后重试"}
+
+    dom_focused = False
+    # 360 浏览器的 auto 模式与实际派发保持一致：不尝试 CDP/UIA，
+    # 直接使用已测试过的物理坐标。否则 UIA 会扫描一个并不暴露网页控件
+    # 的 360 窗口，长时间阻塞后才回退，表现为窗口反复调整并最终超时。
+    is_360_browser = "360" in str(target.get("process_name") or "").lower()
+    if focus_strategy in {"auto", "semantic"} and target.get("platform_config_id") and not (focus_strategy == "auto" and is_360_browser):
+        try:
+            from cdp_browser import focus_prompt
+            dom_focused = bool(focus_prompt(int(target.get("cdp_port") or 9222), _target_launch_url(target)))
+            if dom_focused:
+                return {"ok": True, "message": "已通过 CDP DOM 语义成功聚焦输入框"}
+        except Exception:
+            pass
+
+        # 没有 CDP 时，使用 Windows UIA 读取浏览器暴露的网页控件，
+        # 仍然是语义聚焦，不应直接退回物理坐标。
+        try:
+            uia_result = dispatch_via_web_accessibility(
+                target,
+                action="focus",
+                allow_auto_open=False,
+                verify_focus_text=verify_focus_text,
+                # 上面已经完成了目标窗口和页面稳定等待，避免同一次测试重复等待 8 秒。
+                wait_for_page=False,
+            )
+            if uia_result.get("ok"):
+                return {"ok": True, "message": uia_result.get("message") or "已通过网页语义成功聚焦输入框", "details": uia_result.get("details") or {}}
+        except Exception:
+            pass
+
+    if focus_strategy == "semantic" and not dom_focused:
+        return {"ok": False, "error": "语义聚焦失败，未找到匹配的输入框元素"}
+
+    # 物理坐标点击聚焦：实际派发与测试聚焦共用同一实现。
+    return _physical_focus_click(target, hwnd, log_prefix="TEST-FOCUS")

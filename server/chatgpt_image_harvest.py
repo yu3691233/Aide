@@ -58,7 +58,7 @@ def dispatch_i2i_to_chatgpt(
     image_path=None,
     image_paths=None,
     upload_wait_sec=4.0,
-    force_new_chat=False,
+    force_new_chat=True,
     auto_switch_back=False,
 ):
     """极速派发生图任务（优化等待时延）"""
@@ -124,7 +124,7 @@ def get_candidate_images_since(since_ts: float):
     return cands
 
 def harvest_image(output_path: str, since_ts: float, timeout_sec: int = 60, poll_interval: float = 0.8) -> bool:
-    """高频毫秒级轮询落盘，一落盘瞬间完成抓取，零多余等待"""
+    """高频轮询缓存，仅在 PNG 的 IEND 已完整落盘后提取。"""
     out_file = Path(output_path).resolve()
     out_file.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.time() + timeout_sec
@@ -135,8 +135,9 @@ def harvest_image(output_path: str, since_ts: float, timeout_sec: int = 60, poll
         if candidates:
             _, size, path_str = candidates[-1]
             try:
-                shutil.copy2(path_str, str(out_file))
-                if out_file.exists() and out_file.stat().st_size > 50000:
+                png_payload = find_image_in_binary(Path(path_str).read_bytes())
+                if len(png_payload) > 50000:
+                    out_file.write_bytes(png_payload)
                     print(f'[HARVEST] 瞬间捕获原图: {path_str} ({size} bytes) -> {out_file}')
                     return True
             except Exception: pass
@@ -154,14 +155,22 @@ def harvest_batch_images(output_dir: str, file_prefix: str = "shot_", expected_c
     print(f'[HARVEST_BATCH] 实时批量监听 (期望 {expected_count} 张, 轮询 {poll_interval}s)...')
     while time.time() < deadline:
         candidates = get_candidate_images_since(since_ts)
-        if len(candidates) >= expected_count:
-            print(f'[HARVEST_BATCH] 检测到全部 {len(candidates)} 张新图就绪，立即提取落盘...')
+        complete_candidates = []
+        for candidate in candidates:
+            try:
+                png_payload = find_image_in_binary(Path(candidate[2]).read_bytes())
+                if len(png_payload) > 50000:
+                    complete_candidates.append((candidate, png_payload))
+            except Exception:
+                continue
+        if len(complete_candidates) >= expected_count:
+            print(f'[HARVEST_BATCH] 检测到全部 {len(complete_candidates)} 张完整新图，立即提取落盘...')
             saved_paths = []
-            for idx, (_, size, path_str) in enumerate(candidates[:expected_count]):
+            for idx, ((_, size, path_str), png_payload) in enumerate(complete_candidates[:expected_count]):
                 shot_num = f'{idx+1:02d}'
                 target_file = out_dir_path / f'{file_prefix}{shot_num}.png'
                 try:
-                    shutil.copy2(path_str, str(target_file))
+                    target_file.write_bytes(png_payload)
                     saved_paths.append(str(target_file))
                 except Exception as e:
                     print(f'  [Error] 复制失败: {e}')
@@ -172,9 +181,16 @@ def harvest_batch_images(output_dir: str, file_prefix: str = "shot_", expected_c
     candidates = get_candidate_images_since(since_ts)
     saved_paths = []
     if candidates:
-        for idx, (_, size, path_str) in enumerate(candidates):
+        for _, size, path_str in candidates:
+            try:
+                png_payload = find_image_in_binary(Path(path_str).read_bytes())
+            except Exception:
+                continue
+            if len(png_payload) <= 50000:
+                continue
+            idx = len(saved_paths)
             shot_num = f'{idx+1:02d}'
             target_file = out_dir_path / f'{file_prefix}{shot_num}.png'
-            shutil.copy2(path_str, str(target_file))
+            target_file.write_bytes(png_payload)
             saved_paths.append(str(target_file))
     return saved_paths

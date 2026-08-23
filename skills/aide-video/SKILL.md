@@ -26,26 +26,52 @@ description: 全自动 AI 视频与漫剧创作流水线。当用户提到“制
 
 ## 四步标准执行流程
 
-### 阶段一：剧本规划与分镜拆解 (Story & Shot Planning)
-将用户提供的主题或剧情拆解为 3~6 个连贯的分镜卡片。每个分镜必须包含：
-- **镜头序号与标题**：如 `Shot 1: 书店偶遇`
-- **台词/解说词**：精炼的一句话（约 3~5 秒）。
-- **画面描述（绘图 Prompt）**：详细画面描述（9:16 竖屏或 16:9 横屏）。
-- **运镜英文 Prompt**：供视频生成模型（Flow/Veo/即梦）使用的英文运镜指令（如 `gentle camera pan right, cinematic golden particles floating`）。
+### 阶段一：剧本规划、世界观设定与分镜拆解 (Story, Bible & Shot Planning)
+将用户提供的主题或剧情拆解为 3~6 个连贯的分镜卡片，并定义关键角色、场景与道具：
+- **世界观设定 (World Bible)**：
+  - 角色 (Characters)：姓名、身份标签、定妆 Prompt（独立文生图、高优先级）
+  - 场景 (Locations)：名称、环境标签、空镜 Prompt（独立文生图）
+  - 道具 (Props)：关键特征、特写 Prompt
+- **分镜卡片 (Shots)**：
+  - 镜头序号与标题、台词、画面中文/英文描述、运镜提示词
+  - **提示词标记 (Prompt Meta)**：
+    - `type`: `character_design` / `location_establishing` / `storyboard_frame`
+    - `dependency`: `independent`（独立新会话并发）/ `needs_reference`（同会话+注入定妆参考图）
+    - `references`: `["@沈清", "#现代后厨"]`
+    - `session_group`: `"shenqing_line"` 等同一角色连续镜头标识
 
-### 阶段二：分镜插画生成 (使用 $gpt-img 技能)
-1. 引用并执行 `$gpt-img` 技能。
-2. 将每个分镜的画面描述格式化为独立的生图指令（严禁拼图）：
-   ```text
-   Please generate {N} separate, independent full-size images (do NOT combine or stitch them into a single image):
-   Image 1: ...
-   Image 2: ...
-   ```
-3. 提取生成的高清分镜图到 MoneyPrinterTurbo 的 `storage/local_story/` 工作目录。
+### 阶段二：一键导入控制台 (Import to Console via MCP)
+Agent 生成剧本后，调用 MCP 工具 `import_storyboard_to_console` 将完整结构导入控制台：
+```json
+{
+  "project_name": "沈清神厨传",
+  "aspect_ratio": "16:9",
+  "world_bible": {
+    "characters": [{ "name": "沈清", "role": "女主角", "prompt_zh": "...", "prompt_meta": { "type": "character_design", "dependency": "independent" } }]
+  },
+  "shots": [
+    {
+      "sequence_index": 1,
+      "title": "爆炸穿越",
+      "dialogue": "这是什么地方？！",
+      "image_prompt": {
+        "zh": "沈清在现代后厨猛火翻炒...",
+        "meta": { "type": "storyboard_frame", "dependency": "needs_reference", "references": ["@沈清"], "session_group": "shenqing_line" }
+      },
+      "video_prompt": { "zh": "慢速推镜，火光闪烁...", "meta": { "type": "video_motion", "platform_hint": "flow" } }
+    }
+  ]
+}
+```
+控制台将自动在「提示词调度中心」进行智能分组，用户可在控制台进行审校、标注修改或一键批量派发生图。
 
-### 阶段三：推入 AideLink 任务队列与网页端生成
+### 阶段三：分镜插画生成与 ChatGPT 调度
+- **独立资产**：使用新会话并发生成；
+- **分镜画面**：调度中心自动生成复合脚本（Step 1 贴沈清定妆图 ➔ Step 2 批量生成分镜 1~N），保持角色一致性。
+
+### 阶段四：推入 AideLink 任务队列与网页端生成
 1. **推入分镜任务卡片**：
-   - 调用 AideLink MCP 工具 `push_media_shot_tasks`：
+   - 导入后自动同步推入 AideLink 悬浮窗任务队列。
      ```json
      {
        "shots": [

@@ -152,6 +152,12 @@ def _run_harvest_job(
                 job["status"] = "failed"
             elif ok:
                 job["status"] = "collected"
+                try:
+                    sync_fn = getattr(media_watcher, "sync_completed_media_shot_tasks", None)
+                    if callable(sync_fn):
+                        sync_fn()
+                except Exception:
+                    pass
             elif cancelled:
                 job["status"] = "cancelled"
             elif "cancel" in str(result.get("error") or "").lower():
@@ -185,8 +191,16 @@ def api_media_harvest_start():
 
     # 先做类型校验，再 strip —— 否则 JSON 数字会因没有 .strip() 抛 500。
     target_path_raw = payload.get("target_path")
+    # 视频助手可以只提交分镜序号，服务端统一解析到 MoneyPrinterTurbo 的镜头输出路径。
+    if target_path_raw is None and payload.get("shot_index") is not None:
+        try:
+            shot_index = int(payload.get("shot_index"))
+            if shot_index > 0:
+                target_path_raw = str(media_watcher.media_shot_video_path(shot_index))
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "shot_index must be a positive integer"}), 400
     if target_path_raw is None:
-        return jsonify({"ok": False, "error": "target_path is required"}), 400
+        return jsonify({"ok": False, "error": "target_path or shot_index is required"}), 400
     if not isinstance(target_path_raw, str):
         return jsonify({"ok": False, "error": "target_path must be a string"}), 400
     target_path = target_path_raw.strip()

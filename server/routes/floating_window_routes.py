@@ -183,6 +183,13 @@ def api_floating_window_bootstrap():
 
     strict = request.args.get("strict_project", "1") != "0"
     all_tasks = runtime.read_tasks()
+    try:
+        import media_watcher
+        sync_fn = getattr(media_watcher, "sync_completed_media_shot_tasks", None)
+        if callable(sync_fn):
+            sync_fn(runtime=runtime, tasks=all_tasks)
+    except Exception:
+        pass
     summary = summarize_tasks_for_project(
         all_tasks,
         project_path=project_path,

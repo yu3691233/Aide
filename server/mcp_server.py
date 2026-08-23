@@ -709,7 +709,11 @@ def handle_generate_image_via_chatgpt(arguments):
     
     since_ts = time.time() - 2.0
     success, detail = chatgpt_image_harvest.dispatch_i2i_to_chatgpt(
-        prompt, image_paths=image_paths, upload_wait_sec=12.0 if image_paths else 1.0, auto_switch_back=True
+        prompt,
+        image_paths=image_paths,
+        upload_wait_sec=12.0 if image_paths else 1.0,
+        force_new_chat=True,
+        auto_switch_back=True,
     )
     if not success:
         return {"isError": True, "content": [{"type": "text", "text": f"派发到 ChatGPT 桌面端失败: {detail}"}]}
@@ -1341,6 +1345,7 @@ def process_message(line):
             "push_media_shot_tasks",
             "harvest_media_download",
             "assemble_video_via_mpt",
+            "import_storyboard_to_console",
         }:
             result = _handle_video_workflow_tool(tool_name, arguments)
         else:

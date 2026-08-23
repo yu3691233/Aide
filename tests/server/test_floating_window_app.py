@@ -755,6 +755,81 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         # changed=True but is_resizing=True -> _render must NOT be called
         app._render.assert_not_called()
 
+    def test_apply_monitor_layout_keeps_compact_height_after_configure(self):
+        """Configure 回调不能把缩小窗口按普通窗口的保存高度撑开。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.root.winfo_x.return_value = 0
+        app.root.winfo_y.return_value = 0
+        app.root.winfo_width.return_value = 510
+        app.root.winfo_height.return_value = 110
+        app.is_dragging = False
+        app.is_resizing = False
+        app.compact_mode = True
+        app.ui_scale = 1.0
+        app.window_width = 510
+        app.min_window_height = 560
+        app.max_window_height = 1032
+        app.target_window_height = 675
+        app.current_model = {"tasks": []}
+        app._monitor_work_area_at = lambda *a, **kw: (0, 0, 1920, 1032)
+        app._set_monitor_profile = lambda *a, **kw: setattr(app, "target_window_height", 675)
+        app._minimum_window_height = lambda: 110
+        app._compact_window_height = lambda pending=None: 110
+        app._current_compact_pending_task = lambda: None
+        app._render = Mock()
+
+        app._apply_monitor_layout()
+
+        app.root.geometry.assert_called_once_with("510x110")
+        self.assertEqual(110, app.target_window_height)
+
+    @patch.object(fwa, "_toplevel_window_handle", return_value=None)
+    def test_compact_geometry_is_reapplied_after_content_render(self, _window_handle):
+        """内容重建完成后仍须把紧凑窗口收敛回输入框高度。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.root = Mock()
+        app.shell = Mock()
+        app.compact_mode = True
+        app.ui_scale = 1.0
+        app.window_width = 510
+        app.target_window_height = 675
+        app.current_model = {"tasks": []}
+        app._compact_window_height = lambda pending=None: 110
+        app._current_compact_pending_task = lambda: None
+
+        app._enforce_compact_window_geometry()
+
+        app.root.geometry.assert_called_once_with("510x110")
+        app.root.minsize.assert_called_once_with(350, 110)
+        app.shell.pack_propagate.assert_called_once_with(False)
+        app.shell.configure.assert_called_once_with(height=110)
+        self.assertEqual(110, app.target_window_height)
+
+    def test_compact_height_ignores_web_media_shot_tasks(self):
+        """Web 分镜任务被隐藏时，不能再参与紧凑窗口高度计算。"""
+        app = object.__new__(fwa.FloatingWindowApp)
+        app.current_model = {
+            "tasks": [
+                {
+                    "task_id": "shot-1",
+                    "status": "pending",
+                    "task_type": "media_shot",
+                    "text": "很长的分镜提示词" * 100,
+                },
+                {
+                    "task_id": "normal-1",
+                    "status": "pending",
+                    "task_type": "general",
+                    "text": "普通任务",
+                },
+            ]
+        }
+
+        pending = app._current_compact_pending_task()
+
+        self.assertEqual("normal-1", pending["task_id"])
+
     def test_drag_skip_set_window_pos_when_handle_invalid(self):
         """跨 DPI 拖动时 IsWindow 返回 0 时，_drag 必须静默跳过 SetWindowPos。"""
         app = object.__new__(fwa.FloatingWindowApp)
@@ -1872,6 +1947,32 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         self.assertEqual(
             "Windows端-创建任务",
             fwa.FloatingWindowApp._component_phrase(target),
+        )
+
+
+class WebTargetDisplayNameTests(unittest.TestCase):
+    def test_hides_full_email_and_keeps_account_prefix(self):
+        self.assertEqual(
+            "Google Flow（1297290）",
+            fwa._web_target_display_name(
+                {
+                    "platform_id": "flow",
+                    "account_email": "1297290@gmail.com",
+                    "process_name": "chrome.exe",
+                }
+            ),
+        )
+
+    def test_360_target_uses_browser_label_only(self):
+        self.assertEqual(
+            "即梦AI（360）",
+            fwa._web_target_display_name(
+                {
+                    "platform_id": "jimeng",
+                    "process_name": "360chromex.exe",
+                    "window_title": "即梦AI - 一站式AI创作平台",
+                }
+            ),
         )
 
 

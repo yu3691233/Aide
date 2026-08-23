@@ -84,6 +84,43 @@ MCP_TOOL_DEFINITIONS = [
             "required": ["video_script", "video_materials"],
         },
     },
+    {
+        "name": "import_storyboard_to_console",
+        "description": "IDE Agent 全量或增量导入剧本分镜、世界观资产设定与带标记的提示词到控制台，支持自动依赖标记与会话策略",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_id": {"type": "string", "description": "可选项目ID，不传则自动创建"},
+                "project_name": {"type": "string", "description": "项目/故事名称"},
+                "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1"], "default": "16:9"},
+                "world_bible": {
+                    "type": "object",
+                    "properties": {
+                        "characters": {"type": "array", "items": {"type": "object"}},
+                        "locations": {"type": "array", "items": {"type": "object"}},
+                        "props": {"type": "array", "items": {"type": "object"}}
+                    }
+                },
+                "shots": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "sequence_index": {"type": "integer"},
+                            "title": {"type": "string"},
+                            "narrative_text": {"type": "string"},
+                            "dialogue": {"type": "string"},
+                            "requested_duration_sec": {"type": "integer", "default": 5},
+                            "image_prompt": {"type": "object"},
+                            "video_prompt": {"type": "object"}
+                        },
+                        "required": ["title"]
+                    }
+                }
+            },
+            "required": ["shots"]
+        }
+    }
 ]
 
 
@@ -193,6 +230,15 @@ class VideoWorkflowPlugin:
             except Exception:
                 shot_tasks = []
 
+        try:
+            import media_watcher
+            sync_fn = getattr(media_watcher, "sync_completed_media_shot_tasks", None)
+            if callable(sync_fn):
+                from shared_runtime import runtime
+                sync_fn(runtime=runtime, tasks=shot_tasks)
+        except Exception:
+            pass
+
         completed_statuses = {"done", "completed", "已完成"}
         active_shots = [
             task
@@ -208,13 +254,10 @@ class VideoWorkflowPlugin:
         if not active_shots and not ready_shots:
             tk.Label(
                 parent,
-                text=(
-                    "暂无排队中的 Web 分镜任务\n\n"
-                    "在 Codex 中输入 $aide-video 即可全自动规划分镜并推送到这里！"
-                ),
+                text="暂无排队中的 Web 分镜任务",
                 bg="#ffffff",
                 fg="#777f8f",
-                font=("Microsoft YaHei UI", host._navigation_font_size()),
+                font=("Microsoft YaHei UI", 8),
                 justify="center",
                 pady=16,
             ).pack(fill="x")
@@ -238,7 +281,7 @@ class VideoWorkflowPlugin:
             toggle = tk.Label(
                 archive_bar,
                 text=f"{arrow} 已就绪/已归档分镜 ({len(ready_shots)}个)",
-                font=("Microsoft YaHei UI", 7.5, "bold"),
+                font=("Microsoft YaHei UI", 8, "bold"),
                 bg="#f1faf4",
                 fg="#166534",
                 cursor="hand2",
@@ -303,40 +346,52 @@ class VideoWorkflowPlugin:
             ),
             None,
         )
-        bound_label = (
-            f" ➔ [{bound_target.get('name', '')[:12]}]" if bound_target else ""
-        )
+        if bound_target:
+            formatter = getattr(host, "_format_web_target_label", None)
+            target_label = (
+                formatter(bound_target)
+                if callable(formatter)
+                else str(bound_target.get("name") or "Web")
+            )
+            bound_label = f" ➔ [{target_label}]"
+        else:
+            bound_label = ""
 
         card = tk.Frame(
             parent,
             bg="#ffffff",
             bd=1,
             relief="solid",
-            padx=8,
-            pady=8,
+            padx=6,
+            pady=6,
         )
         card.pack(fill="x", pady=(0, 6), padx=1)
+
+        # 1. 标题栏
         header = tk.Frame(card, bg="#ffffff")
-        header.pack(fill="x", pady=(0, 3))
+        header.pack(fill="x", pady=(0, 4))
+        status_str = str(task.get("status") or "").lower()
+        is_running = not is_done and status_str in {"running", "dispatched", "进行中"}
         tk.Label(
             header,
-            text=f"{'✅ [已就绪] ' if is_done else '🎬 '}{title}{bound_label}",
+            text=f"{'✅ [已就绪] ' if is_done else ('🎧 [等待下载] ' if is_running else '🎬 ')}{title}{bound_label}",
             font=("Microsoft YaHei UI", 8, "bold"),
             bg="#ffffff",
-            fg="#059669" if is_done else ("#7c3aed" if bound_target else "#0f172a"),
+            fg="#059669" if is_done else ("#2563eb" if is_running else ("#7c3aed" if bound_target else "#0f172a")),
         ).pack(side="left")
 
+        # 2. 中间内容区：左图右文
         body = tk.Frame(card, bg="#ffffff")
         body.pack(fill="x", pady=(0, 4))
+
         if image_path and os.path.exists(image_path):
-            cache_key = f"{image_path}::video-plugin-full-height-v1"
+            cache_key = f"{image_path}::thumb-side-68"
             if cache_key not in host.thumbnail_cache:
                 try:
                     from PIL import Image, ImageTk
-
                     with Image.open(image_path) as image:
                         thumbnail = image.copy()
-                        thumbnail.thumbnail((180, 300))
+                        thumbnail.thumbnail((68, 120))
                         host.thumbnail_cache[cache_key] = ImageTk.PhotoImage(thumbnail)
                 except Exception:
                     pass
@@ -351,33 +406,35 @@ class VideoWorkflowPlugin:
                     cursor="hand2",
                 )
                 image_label._thumb = thumbnail
-                image_label.pack(side="left", padx=(0, 8))
+                image_label.pack(side="left", padx=(0, 6), anchor="n")
                 image_label.bind(
                     "<Button-1>",
                     lambda _event, path=image_path: host._copy_single_image(path),
                 )
 
         text_frame = tk.Frame(body, bg="#ffffff")
-        text_frame.pack(side="left", fill="both", expand=True)
+        text_frame.pack(side="left", fill="both", expand=True, anchor="n")
 
-        def fit_text(_event=None):
-            wrap = max(260, text_frame.winfo_width() - 8)
+        def fit_text_to_available_width(_event=None):
+            wrap = max(260, text_frame.winfo_width() - 10)
             for widget in text_frame.winfo_children():
                 if isinstance(widget, tk.Label):
                     widget.configure(wraplength=wrap)
 
-        text_frame.bind("<Configure>", fit_text)
+        text_frame.bind("<Configure>", fit_text_to_available_width)
+
         if dialogue:
             tk.Label(
                 text_frame,
                 text=f"💬 {dialogue}",
-                font=("Microsoft YaHei UI", 7.5),
+                font=("Microsoft YaHei UI", 8),
                 bg="#ffffff",
                 fg="#334155",
-                wraplength=260,
+                wraplength=720,
                 justify="left",
                 anchor="w",
             ).pack(fill="x", pady=(0, 2))
+
         if prompt:
             prompt_box = tk.Label(
                 text_frame,
@@ -385,7 +442,7 @@ class VideoWorkflowPlugin:
                 font=("Microsoft YaHei UI", 7),
                 bg="#f0fdf4",
                 fg="#15803d",
-                wraplength=260,
+                wraplength=720,
                 justify="left",
                 anchor="w",
                 padx=4,
@@ -403,8 +460,10 @@ class VideoWorkflowPlugin:
                 ),
             )
 
+        # 3. 底部操作按钮栏
         button_row = tk.Frame(card, bg="#ffffff")
         button_row.pack(fill="x", pady=(3, 0))
+
         active_target = bound_target or next(
             (
                 target
@@ -413,22 +472,26 @@ class VideoWorkflowPlugin:
             ),
             None,
         )
+
+        dispatch_fn = getattr(host, "dispatch_to_calibrated_target_with_task", None)
+        if callable(dispatch_fn):
+            dispatch_cmd = lambda: dispatch_fn(prompt, image_path, active_target, task=task)
+        else:
+            dispatch_cmd = lambda: host._dispatch_to_calibrated_target(prompt, image_path, active_target)
+
         tk.Button(
             button_row,
-            text="🚀 派发到输入框",
-            command=lambda: host._dispatch_to_calibrated_target(
-                prompt,
-                image_path,
-                active_target,
-            ),
+            text="🔄 重新派发" if is_running else "🚀 派发到输入框",
+            command=dispatch_cmd,
             relief="flat",
-            bg="#0867f2",
+            bg="#2563eb" if is_running else "#0867f2",
             fg="#ffffff",
             font=("Microsoft YaHei UI", 7, "bold"),
             cursor="hand2",
             padx=4,
             pady=1,
         ).pack(side="left", padx=(0, 3))
+
         if image_path:
             tk.Button(
                 button_row,
@@ -442,6 +505,7 @@ class VideoWorkflowPlugin:
                 padx=3,
                 pady=1,
             ).pack(side="left", padx=(0, 3))
+
         if prompt:
             tk.Button(
                 button_row,
@@ -455,6 +519,7 @@ class VideoWorkflowPlugin:
                 padx=3,
                 pady=1,
             ).pack(side="left", padx=(0, 3))
+
         tk.Button(
             button_row,
             text="✅ 已完成" if is_done else "标记完成",
@@ -476,11 +541,175 @@ class VideoWorkflowPlugin:
             "push_media_shot_tasks": self.handle_push_media_shot_tasks,
             "harvest_media_download": self.handle_harvest_media_download,
             "assemble_video_via_mpt": self.handle_assemble_video_via_mpt,
+            "import_storyboard_to_console": self.handle_import_storyboard_to_console,
         }
         handler = handlers.get(tool_name)
         if handler is None:
             return _error_result(f"视频工作流插件不支持工具: {tool_name}")
         return handler(arguments or {})
+
+    def handle_import_storyboard_to_console(self, arguments):
+        """将剧本、分镜、世界观资产与提示词标记直接写入控制台 SQLite 数据库，并同步推入悬浮窗任务流。"""
+        shots = arguments.get("shots") or []
+        if not shots or not isinstance(shots, list):
+            return _error_result("缺少必填参数 shots（列表）")
+
+        import sqlite3
+        import time
+
+        db_path = Path(os.environ.get("USERPROFILE", "C:/Users/mi")) / ".aide-video" / "aide-video.db"
+        if not db_path.parent.exists():
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+        project_id = arguments.get("project_id") or f"proj_{int(time.time() * 1000)}"
+        project_name = arguments.get("project_name") or "从 Agent 导入的漫剧项目"
+        aspect_ratio = arguments.get("aspect_ratio") or "16:9"
+
+        try:
+            conn = sqlite3.connect(str(db_path))
+            cursor = conn.cursor()
+
+            # 1. 确保 project 存在
+            cursor.execute("SELECT id FROM projects WHERE id = ?", (project_id,))
+            if not cursor.fetchone():
+                cursor.execute(
+                    """
+                    INSERT INTO projects (id, name, description, aspect_ratio, fps, voice_name, voice_rate, workspace_path, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, 30, 'zh-CN-XiaoxiaoNeural-Female', 1.0, '', ?, ?)
+                    """,
+                    (project_id, project_name, "由 IDE Agent 导入", aspect_ratio, now, now),
+                )
+
+            # 2. 插入世界观资产 (World Bible)
+            world_bible = arguments.get("world_bible") or {}
+            world_assets_count = 0
+            
+            for char in world_bible.get("characters", []):
+                asset_id = char.get("id") or f"char_{int(time.time() * 1000)}_{char.get('name', 'char')}"
+                tags_json = json.dumps(char.get("tags") or [], ensure_ascii=False)
+                meta_json = json.dumps(char.get("prompt_meta") or {"type": "character_design", "dependency": "independent", "session_strategy": "new_session"}, ensure_ascii=False)
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO world_assets (id, project_id, asset_type, name, role, sub_type, tags, cover_url, prompt_zh, prompt_en, prompt_meta, created_at, updated_at)
+                    VALUES (?, ?, 'character', ?, ?, '', ?, '', ?, ?, ?, ?, ?)
+                    """,
+                    (asset_id, project_id, char.get("name", "未命名角色"), char.get("role", ""), tags_json, char.get("prompt_zh", ""), char.get("prompt_en", ""), meta_json, now, now),
+                )
+                world_assets_count += 1
+
+            for loc in world_bible.get("locations", []):
+                asset_id = loc.get("id") or f"loc_{int(time.time() * 1000)}_{loc.get('name', 'loc')}"
+                tags_json = json.dumps(loc.get("tags") or [], ensure_ascii=False)
+                meta_json = json.dumps(loc.get("prompt_meta") or {"type": "location_establishing", "dependency": "independent", "session_strategy": "new_session"}, ensure_ascii=False)
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO world_assets (id, project_id, asset_type, name, role, sub_type, tags, cover_url, prompt_zh, prompt_en, prompt_meta, created_at, updated_at)
+                    VALUES (?, ?, 'location', ?, '', ?, ?, '', ?, ?, ?, ?, ?)
+                    """,
+                    (asset_id, project_id, loc.get("name", "未命名场景"), loc.get("type", ""), tags_json, loc.get("prompt_zh", ""), loc.get("prompt_en", ""), meta_json, now, now),
+                )
+                world_assets_count += 1
+
+            for prop in world_bible.get("props", []):
+                asset_id = prop.get("id") or f"prop_{int(time.time() * 1000)}_{prop.get('name', 'prop')}"
+                tags_json = json.dumps(prop.get("tags") or [], ensure_ascii=False)
+                meta_json = json.dumps(prop.get("prompt_meta") or {"type": "prop_closeup", "dependency": "independent", "session_strategy": "new_session"}, ensure_ascii=False)
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO world_assets (id, project_id, asset_type, name, role, sub_type, tags, cover_url, prompt_zh, prompt_en, prompt_meta, created_at, updated_at)
+                    VALUES (?, ?, 'prop', ?, '', ?, ?, '', ?, ?, ?, ?, ?)
+                    """,
+                    (asset_id, project_id, prop.get("name", "未命名道具"), prop.get("type", ""), tags_json, prop.get("prompt_zh", ""), prop.get("prompt_en", ""), meta_json, now, now),
+                )
+                world_assets_count += 1
+
+            # 3. 插入分镜与提示词
+            shots_count = 0
+            for idx, shot in enumerate(shots):
+                seq_idx = shot.get("sequence_index") or (idx + 1)
+                shot_id = f"shot_{int(time.time() * 1000)}_{seq_idx}"
+                title = shot.get("title") or f"分镜 {seq_idx}"
+                narrative = shot.get("narrative_text") or ""
+                dialogue = shot.get("dialogue") or ""
+                dur = shot.get("requested_duration_sec") or 5
+
+                cursor.execute(
+                    """
+                    INSERT INTO storyboard_shots (id, project_id, sequence_index, title, narrative_text, dialogue, requested_duration_sec, status, target_profile_id, metadata, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', 'general', '{}', ?, ?)
+                    """,
+                    (shot_id, project_id, seq_idx, title, narrative, dialogue, dur, now, now),
+                )
+
+                # 图片 Prompt
+                img_p = shot.get("image_prompt")
+                if img_p:
+                    zh = img_p.get("zh", "") if isinstance(img_p, dict) else str(img_p)
+                    en = img_p.get("en", "") if isinstance(img_p, dict) else ""
+                    meta = img_p.get("meta") if isinstance(img_p, dict) else {}
+                    meta_json = json.dumps(meta or {"type": "storyboard_frame", "dependency": "needs_reference", "session_strategy": "continue_session"}, ensure_ascii=False)
+                    cursor.execute(
+                        """
+                        INSERT INTO prompt_revisions (id, project_id, shot_id, prompt_type, version, content, prompt_zh, negative_prompt, prompt_meta, source, created_at)
+                        VALUES (?, ?, ?, 'image', 1, ?, ?, '', ?, 'agent_import', ?)
+                        """,
+                        (f"pr_img_{shot_id}", project_id, shot_id, en or zh, zh, meta_json, now),
+                    )
+
+                # 视频 Prompt
+                vid_p = shot.get("video_prompt")
+                if vid_p:
+                    zh = vid_p.get("zh", "") if isinstance(vid_p, dict) else str(vid_p)
+                    en = vid_p.get("en", "") if isinstance(vid_p, dict) else ""
+                    meta = vid_p.get("meta") if isinstance(vid_p, dict) else {}
+                    meta_json = json.dumps(meta or {"type": "video_motion", "platform_hint": "flow"}, ensure_ascii=False)
+                    cursor.execute(
+                        """
+                        INSERT INTO prompt_revisions (id, project_id, shot_id, prompt_type, version, content, prompt_zh, negative_prompt, prompt_meta, source, created_at)
+                        VALUES (?, ?, ?, 'video', 1, ?, ?, '', ?, 'agent_import', ?)
+                        """,
+                        (f"pr_vid_{shot_id}", project_id, shot_id, en or zh, zh, meta_json, now),
+                    )
+
+                shots_count += 1
+
+            conn.commit()
+            conn.close()
+
+            # 4. 同时同步推入悬浮窗任务流以便无缝派发
+            try:
+                runtime = _get_runtime()
+                for idx, shot in enumerate(shots):
+                    title = shot.get("title") or f"分镜 {idx + 1}"
+                    img_p = shot.get("image_prompt") or {}
+                    prompt_txt = img_p.get("zh") if isinstance(img_p, dict) else str(img_p)
+                    runtime.create_task(
+                        text=f"【{project_name}】{title} | {prompt_txt}",
+                        title=title,
+                        source="agent_import",
+                        priority="medium",
+                        metadata={"project_id": project_id, "shot_index": idx + 1, "task_type": "media_shot"},
+                    )
+            except Exception:
+                pass
+
+            return _text_result(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "project_id": project_id,
+                        "project_name": project_name,
+                        "shots_count": shots_count,
+                        "world_assets_count": world_assets_count,
+                        "message": f"成功将 {shots_count} 个分镜及 {world_assets_count} 个世界观资产导入控制台！",
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        except Exception as exc:
+            return _error_result(f"导入控制台数据库失败: {exc}")
 
     def handle_push_media_shot_tasks(self, arguments):
         shots = arguments.get("shots") or []
@@ -547,6 +776,14 @@ class VideoWorkflowPlugin:
             )
             if not result.get("ok"):
                 return _error_result(f"归集失败: {result.get('error')}")
+            try:
+                import media_watcher
+                sync_fn = getattr(media_watcher, "sync_completed_media_shot_tasks", None)
+                if callable(sync_fn):
+                    runtime = _get_runtime()
+                    sync_fn(runtime=runtime)
+            except Exception:
+                pass
             return _text_result(json.dumps(result, ensure_ascii=False, indent=2))
         except Exception as exc:
             return _error_result(f"归集异常: {exc}")

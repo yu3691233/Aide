@@ -64,6 +64,26 @@ def evaluate(page: Dict[str, Any], expression: str, timeout: float = 5.0) -> Any
         ws.close()
 
 
+def navigate_to_url(port: int, url: str, timeout: float = 5.0) -> bool:
+    """Navigate a page in the exact browser profile exposed by this CDP port."""
+    page = wait_for_page(port, timeout=1.5)
+    if not page:
+        return False
+    try:
+        import websocket
+        ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=timeout)
+        try:
+            ws.send(json.dumps({"id": 1, "method": "Page.navigate", "params": {"url": url}}))
+            while True:
+                result = json.loads(ws.recv())
+                if result.get("id") == 1:
+                    return not bool(result.get("error"))
+        finally:
+            ws.close()
+    except Exception:
+        return False
+
+
 def focus_prompt(port: int, url: str) -> bool:
     page = wait_for_page(port, url_part=(urlparse_host(url) or ""), timeout=1.0)
     profile = profile_for_url(url)

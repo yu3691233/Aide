@@ -8,6 +8,8 @@ from flask import Blueprint, request, jsonify, Response
 import json
 import socket
 import time
+import re
+from urllib.parse import urlparse, unquote
 from paths import CONFIG_FILE
 from json_utils import safe_read_json, safe_write_json
 
@@ -30,6 +32,18 @@ def _get_event_bus():
 def _get_watcher():
     from notification_watcher import get_watcher
     return get_watcher()
+
+
+def _platform_key_for_url(url):
+    """Return a stable key for an unknown web platform instead of collapsing it into custom."""
+    try:
+        host = (urlparse(str(url or '')).hostname or '').lower().removeprefix('www.')
+        if not host or host in {'localhost', '127.0.0.1'}:
+            return ''
+        slug = re.sub(r'[^a-z0-9]+', '_', host).strip('_')
+        return f'auto_{slug}' if slug else ''
+    except Exception:
+        return ''
 
 
 def _parse_event_types(raw):
@@ -353,6 +367,11 @@ def api_copy_image():
     image_path = (payload.get('image_path') or '').strip()
     if not image_path:
         return jsonify({'ok': False, 'error': 'image_path required'}), 400
+    if image_path.lower().startswith('file://'):
+        parsed = urlparse(image_path)
+        image_path = unquote(parsed.path or '')
+        if re.match(r'^/[A-Za-z]:/', image_path):
+            image_path = image_path[1:]
     try:
         from media_watcher import set_image_to_clipboard
         ok = set_image_to_clipboard(image_path)
@@ -379,21 +398,121 @@ def _write_web_targets(data):
 
 @misc_bp.route('/api/web-targets', methods=['GET'])
 def api_get_web_targets():
-    return jsonify({"ok": True, "targets": _read_web_targets()})
+    targets = _read_web_targets()
+    # 历史账号可能是在 CDP 方式下录入的，没有保存 HWND；每次读取时尝试
+    # 从当前浏览器窗口重新补回，供设置页和物理坐标测试使用。
+    try:
+        from media_watcher import _uia_browser_windows
+        changed = False
+        for target in targets:
+            if target.get("hwnd"):
+                continue
+            windows = _uia_browser_windows(target)
+            if not windows:
+                continue
+            expected_title = str(target.get("window_title") or "").strip().lower()
+            matched = [
+                (hwnd, window) for hwnd, window in windows.items()
+                if expected_title and expected_title in str(getattr(window, "Name", "") or "").lower()
+            ]
+            hwnd = (matched[-1][0] if matched else next(iter(windows)))
+            target["hwnd"] = int(hwnd)
+            changed = True
+        if changed:
+            _write_web_targets(targets)
+    except Exception:
+        pass
+    return jsonify({"ok": True, "targets": targets})
+
+
+@misc_bp.route('/api/web-targets/open', methods=['POST'])
+def api_open_web_target():
+    """在指定账号实例的浏览器配置中打开扩展管理页。"""
+    payload = request.get_json(silent=True) or {}
+    target = dict(payload.get("target") or payload)
+    from media_watcher import _launch_target_browser, _navigate_browser_url, _navigate_foreground_browser_url
+    ok = False
+    if target.get("cdp_port"):
+        try:
+            from cdp_browser import navigate_to_url
+            ok = navigate_to_url(int(target["cdp_port"]), "chrome://extensions/")
+        except Exception:
+            ok = False
+    if not ok:
+        ok = _navigate_browser_url(int(target.get("hwnd") or 0), "chrome://extensions/")
+    if not ok:
+        target["launch_url"] = "chrome://extensions/"
+        ok = _launch_target_browser(target)
+        if ok:
+            time.sleep(0.8)
+            ok = _navigate_foreground_browser_url("chrome://extensions/")
+    return jsonify({"ok": bool(ok), "error": "" if ok else "无法使用该账号的浏览器配置打开扩展页"})
+
+
+@misc_bp.route('/api/web-targets/open-page', methods=['POST'])
+def api_open_web_target_page():
+    """打开目标平台页面，不执行聚焦或输入测试文字。"""
+    payload = request.get_json(silent=True) or {}
+    target = dict(payload.get("target") or payload)
+    try:
+        from media_watcher import open_target_page
+        return jsonify(open_target_page(target))
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@misc_bp.route('/api/web-targets/open-devtools', methods=['POST'])
+def api_open_web_target_devtools():
+    payload = request.get_json(silent=True) or {}
+    target = dict(payload.get("target") or payload)
+    from media_watcher import _open_browser_devtools
+    ok = _open_browser_devtools(int(target.get("hwnd") or 0))
+    return jsonify({"ok": bool(ok), "error": "当前账号没有可用的窗口句柄，请先激活并重新标定账号" if not ok else ""})
 
 
 @misc_bp.route('/api/web-targets/register', methods=['POST'])
 def api_register_web_target():
     payload = request.get_json(silent=True) or {}
-    target_id = str(payload.get("id") or "").strip() or f"target_{int(time.time()*1000)%100000}"
-    name = str(payload.get("name") or payload.get("window_title") or "Web 输入框").strip()
+    all_existing = _read_web_targets()
+    target_id = str(payload.get("id") or "").strip()
+    existing = next((item for item in all_existing if item.get("id") == target_id), {}) if target_id else {}
+    if not target_id:
+        # 浏览器扩展拾取时通常拿不到原目标 ID；优先按账号身份复用，
+        # 再按同平台窗口标题复用，避免每次拾取都新增一个账号。
+        launch_url = str(payload.get("launch_url") or payload.get("url") or "")
+        platform_key = ""
+        try:
+            from web_platform_profiles import profile_for_url
+            platform_key = str((profile_for_url(launch_url) or {}).get("id") or "") or _platform_key_for_url(launch_url)
+        except Exception:
+            platform_key = _platform_key_for_url(launch_url)
+        account_key = str(payload.get("account_key") or "").strip().lower()
+        user_data = str(payload.get("browser_user_data_dir") or "").strip().lower()
+        profile_dir = str(payload.get("browser_profile_directory") or "").strip().lower()
+        window_title = str(payload.get("window_title") or "").strip().lower()
+        candidate = next((item for item in all_existing if (
+            account_key and str(item.get("account_key") or "").strip().lower() == account_key
+        ) or (
+            user_data and profile_dir and
+            str(item.get("browser_user_data_dir") or "").strip().lower() == user_data and
+            str(item.get("browser_profile_directory") or "").strip().lower() == profile_dir and
+            (not platform_key or item.get("platform_id") == platform_key or item.get("platform_config_id") == platform_key)
+        ) or (
+            platform_key and window_title and
+            str(item.get("window_title") or "").strip().lower() == window_title and
+            (item.get("platform_id") == platform_key or item.get("platform_config_id") == platform_key)
+        )), None)
+        if candidate:
+            target_id = str(candidate.get("id") or "")
+            existing = candidate
+    target_id = target_id or f"target_{int(time.time()*1000)%100000}"
+    name = str(payload.get("name") or existing.get("name") or payload.get("window_title") or "Web 输入框").strip()
     try:
         from media_watcher import _disambiguate_target_name
         name = _disambiguate_target_name(name, payload.get("hwnd", 0), payload.get("process_name", ""), payload.get("window_title", ""), _read_web_targets())
     except Exception:
         pass
 
-    existing = next((item for item in _read_web_targets() if item.get("id") == target_id), {})
     target = {
         **existing,
         "id": target_id,
@@ -405,32 +524,88 @@ def api_register_web_target():
         "browser_user_data_dir": payload.get("browser_user_data_dir") or existing.get("browser_user_data_dir") or "",
         "browser_profile_directory": payload.get("browser_profile_directory") or existing.get("browser_profile_directory") or "",
         # launch_url 保留完整路径及 query string；兼容扩展旧字段 url。
-        "launch_url": payload.get("launch_url") or payload.get("url") or "",
+        "launch_url": (payload.get("launch_url") if payload.get("launch_url") is not None else (existing.get("launch_url") or payload.get("url") or existing.get("url") or "")) or existing.get("launch_url") or existing.get("url") or "",
         "download_dir": payload.get("download_dir") or str(Path.home() / "Downloads"),
-        "pct_x": float(payload.get("pct_x") or 0.5),
-        "pct_y": float(payload.get("pct_y") or 0.5),
+        "pct_x": (float(payload.get("pct_x")) if payload.get("pct_x") not in (None, "") else existing.get("pct_x")),
+        "pct_y": (float(payload.get("pct_y")) if payload.get("pct_y") not in (None, "") else existing.get("pct_y")),
+        "coord_mode_x": payload.get("coord_mode_x") or existing.get("coord_mode_x"),
+        "coord_mode_y": payload.get("coord_mode_y") or existing.get("coord_mode_y"),
+        "offset_x": (int(payload.get("offset_x")) if payload.get("offset_x") not in (None, "") else existing.get("offset_x")),
+        "offset_y": (int(payload.get("offset_y")) if payload.get("offset_y") not in (None, "") else existing.get("offset_y")),
+        "margin_edge_x": payload.get("margin_edge_x") or existing.get("margin_edge_x") or "left",
+        "margin_edge_y": payload.get("margin_edge_y") or existing.get("margin_edge_y") or "top",
+        "focus_strategy": payload.get("focus_strategy") or existing.get("focus_strategy") or "auto",
+        "focus_test_verify_text": (bool(payload.get("focus_test_verify_text")) if "focus_test_verify_text" in payload else existing.get("focus_test_verify_text", True)),
+        "focus_test_auto_open": (bool(payload.get("focus_test_auto_open")) if "focus_test_auto_open" in payload else existing.get("focus_test_auto_open", False)),
         "selector": payload.get("selector") or "",
         "prompt_selectors": payload.get("prompt_selectors") or existing.get("prompt_selectors") or [],
         "prompt_element_tag": payload.get("prompt_element_tag") or "",
         "prompt_placeholder": payload.get("prompt_placeholder") or "",
         "prompt_classes": payload.get("prompt_classes") or [],
+        "prompt_rect": payload.get("prompt_rect") or existing.get("prompt_rect") or {},
+        "viewport_width": payload.get("viewport_width") or existing.get("viewport_width"),
+        "viewport_height": payload.get("viewport_height") or existing.get("viewport_height"),
+        "coordinate_reference": payload.get("coordinate_reference") or existing.get("coordinate_reference"),
+        "coordinate_profiles": payload.get("coordinate_profiles") or existing.get("coordinate_profiles") or {},
         "uia_prompt_terms": payload.get("uia_prompt_terms") or [],
         "focus_verified": bool(payload.get("focus_verified")),
         "calibration_status": payload.get("calibration_status") or ("verified" if payload.get("focus_verified") else existing.get("calibration_status") or ""),
         "url": payload.get("url") or "",
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")
     }
+    # Saving a target is also a safe opportunity to snapshot the current
+    # monitor/window geometry. Re-saving it after moving to another display
+    # adds that display's profile without invalidating the earlier one.
+    try:
+        from media_watcher import update_coordinate_profiles
+        update_coordinate_profiles(target)
+    except Exception:
+        pass
     try:
         from web_platform_profiles import profile_for_url
         profile = profile_for_url(target["launch_url"]) or {}
-        target["platform_id"] = profile.get("id") or existing.get("platform_id") or "custom"
-        target["platform_config_id"] = profile.get("id") or existing.get("platform_config_id") or "custom"
+        explicit_platform = str(payload.get("platform_config_id") or payload.get("platform_id") or '').strip()
+        inferred_platform = _platform_key_for_url(target["launch_url"])
+        # 用户在平台设置中明确选择的平台优先。否则自定义平台（即使其
+        # URL 恰好是 Gemini/Flow 等已知域名）会被 URL 规则强制改归内置平台，
+        # 导致插件拾取的选择器出现在另一个平台账号下。
+        platform_id = explicit_platform or existing.get("platform_id") or existing.get("platform_config_id") or profile.get("id") or inferred_platform or "custom"
+        target["platform_id"] = platform_id
+        target["platform_config_id"] = platform_id
+        # 修复历史记录：旧版曾把 360 浏览器中的 Gemini 页面命名成即梦。
+        # 仅在 URL 明确是 Gemini 且名称明显是旧误判时改名，不覆盖用户自定义名称。
+        if profile.get("id") == "gemini" and "即梦" in str(target.get("name") or ""):
+            browser_hint = str(target.get("process_name") or "").lower()
+            browser_name = "360" if "360" in browser_hint else ""
+            target["name"] = f"Google Gemini{f' ({browser_name})' if browser_name else ''}"
     except Exception:
         pass
 
     targets = _read_web_targets()
     targets = [t for t in targets if t.get("id") != target_id]
     targets.insert(0, target)
+    # 如果更新了平台坐标配置，且该目标属于特定平台类型，则同步更新给该平台下的所有同类账号目标
+    platform_key = target.get("platform_config_id") or target.get("platform_id")
+    if platform_key and platform_key != "custom":
+        for t in targets:
+            if t.get("id") != target_id and (t.get("platform_config_id") == platform_key or t.get("platform_id") == platform_key):
+                t["coord_mode_x"] = target["coord_mode_x"]
+                t["coord_mode_y"] = target["coord_mode_y"]
+                t["offset_x"] = target["offset_x"]
+                t["offset_y"] = target["offset_y"]
+                t["margin_edge_x"] = target["margin_edge_x"]
+                t["margin_edge_y"] = target["margin_edge_y"]
+                t["pct_x"] = target["pct_x"]
+                t["pct_y"] = target["pct_y"]
+                t["focus_strategy"] = target["focus_strategy"]
+                t["focus_test_verify_text"] = target["focus_test_verify_text"]
+                t["focus_test_auto_open"] = target["focus_test_auto_open"]
+                if target.get("coordinate_profiles"):
+                    t["coordinate_profiles"] = target["coordinate_profiles"]
+                if target.get("coordinate_reference"):
+                    t["coordinate_reference"] = target["coordinate_reference"]
+                if target.get("prompt_selectors"):
+                    t["prompt_selectors"] = target["prompt_selectors"]
     targets = targets[:20]
     _write_web_targets(targets)
     try:
@@ -469,6 +644,36 @@ def api_delete_web_target():
     _write_web_targets(targets)
     return jsonify({"ok": True, "targets": targets})
 
+@misc_bp.route('/api/web-targets/test-focus', methods=['POST'])
+def api_test_focus_target():
+    payload = request.get_json(silent=True) or {}
+    target_id = payload.get("target_id")
+    target = payload.get("target")
+    if target_id:
+        targets = _read_web_targets()
+        stored_target = next((t for t in targets if t.get("id") == target_id), None)
+        if stored_target:
+            # The desktop UI may send a legacy/minimal target for a test. Keep
+            # persisted monitor profiles in that case while honoring fresh UI
+            # coordinate edits from the request.
+            target = {**stored_target, **(target or {})}
+    if not target:
+        return jsonify({"ok": False, "error": "未指定目标或目标不存在"}), 400
+    try:
+        from media_watcher import test_focus_web_target
+        res = test_focus_web_target(target)
+        if res.get("ok") and target_id and target.get("hwnd"):
+            # 测试过程中允许通过页面标题修复已失效的窗口句柄，避免后续
+            # 再次测试/派发误启动第二个浏览器实例。
+            targets = _read_web_targets()
+            stored_target = next((item for item in targets if item.get("id") == target_id), None)
+            if stored_target is not None:
+                stored_target["hwnd"] = int(target["hwnd"])
+                _write_web_targets(targets)
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500
+
 @misc_bp.route('/api/web-targets/inject', methods=['POST'])
 def api_inject_to_target():
     payload = request.get_json(silent=True) or {}
@@ -476,6 +681,7 @@ def api_inject_to_target():
     target = payload.get("target")
     prompt = payload.get("prompt") or ""
     image_path = payload.get("image_path")
+    auto_send = bool(payload.get("auto_send", False))
 
     if not target and target_id:
         targets = _read_web_targets()
@@ -486,7 +692,7 @@ def api_inject_to_target():
 
     try:
         from media_watcher import inject_to_native_target
-        res = inject_to_native_target(target, prompt=prompt, image_path=image_path)
+        res = inject_to_native_target(target, prompt=prompt, image_path=image_path, auto_send=auto_send)
         return jsonify(res)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500

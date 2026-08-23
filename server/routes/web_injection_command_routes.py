@@ -15,7 +15,7 @@ web_injection_command_bp = Blueprint("web_injection_command", __name__)
 QUEUE_FILE = STATE_DIR / "web_injection_commands.json"
 _LOCK = threading.Lock()
 _CLAIM_TIMEOUT_SEC = 45.0
-_ALLOWED_ACTIONS = {"focus", "inject", "inspect"}
+_ALLOWED_ACTIONS = {"focus", "inject", "inject_and_send", "inspect"}
 
 
 def _read():
