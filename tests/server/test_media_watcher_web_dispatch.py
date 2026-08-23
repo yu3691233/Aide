@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,6 +49,28 @@ class EditControl:
 
 
 class MediaWatcherWebDispatchTests(unittest.TestCase):
+    def test_launcher_uses_saved_cdp_port_and_portable_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            chrome_dir = Path(tmp) / "Chrome"
+            executable = chrome_dir / "Application" / "360chromex.exe"
+            executable.parent.mkdir(parents=True)
+            executable.touch()
+            (chrome_dir / "User Data").mkdir()
+            target = {
+                "browser_executable": str(executable),
+                "browser_profile_directory": "Default",
+                "cdp_port": 9275,
+                "launch_url": "https://jimeng.jianying.com/ai-tool/home?type=video",
+            }
+
+            with patch.object(media_watcher.subprocess, "Popen") as popen:
+                self.assertTrue(media_watcher._launch_target_browser(target))
+
+        args = popen.call_args.args[0]
+        self.assertIn("--remote-debugging-port=9275", args)
+        self.assertIn(f"--user-data-dir={chrome_dir / 'User Data'}", args)
+        self.assertIn("--profile-directory=Default", args)
+
     def test_flow_launcher_requires_exact_profile_and_skips_extension(self):
         target = {
             "id": "flow-1",

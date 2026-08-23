@@ -520,12 +520,22 @@ def api_register_web_target():
         "window_title": payload.get("window_title") or existing.get("window_title") or name,
         "process_name": payload.get("process_name") or existing.get("process_name") or "",
         "hwnd": payload.get("hwnd") or existing.get("hwnd") or 0,
+        "cdp_port": payload.get("cdp_port") or existing.get("cdp_port"),
         "browser_executable": payload.get("browser_executable") or existing.get("browser_executable") or "",
         "browser_user_data_dir": payload.get("browser_user_data_dir") or existing.get("browser_user_data_dir") or "",
         "browser_profile_directory": payload.get("browser_profile_directory") or existing.get("browser_profile_directory") or "",
         # launch_url 保留完整路径及 query string；兼容扩展旧字段 url。
         "launch_url": (payload.get("launch_url") if payload.get("launch_url") is not None else (existing.get("launch_url") or payload.get("url") or existing.get("url") or "")) or existing.get("launch_url") or existing.get("url") or "",
         "download_dir": payload.get("download_dir") or str(Path.home() / "Downloads"),
+        # CLI 绑定是账号实例级配置；仅保存命令、模型和本地 Cookie 文件路径，
+        # 不把 Cookie 或 Token 内容写入平台目标注册表。
+        "driver": payload.get("driver") or existing.get("driver") or "browser_injection",
+        "cliCommand": payload.get("cliCommand") or existing.get("cliCommand") or "",
+        "cookieFile": (payload.get("cookieFile") if "cookieFile" in payload else existing.get("cookieFile")) or "",
+        "model": payload.get("model") or existing.get("model") or "",
+        "customModelKey": (payload.get("customModelKey") if "customModelKey" in payload else existing.get("customModelKey")) or "",
+        "remaining_credits": (payload.get("remaining_credits") if "remaining_credits" in payload else existing.get("remaining_credits")),
+        "last_credit_checked_at": (payload.get("last_credit_checked_at") if "last_credit_checked_at" in payload else existing.get("last_credit_checked_at")) or "",
         "pct_x": (float(payload.get("pct_x")) if payload.get("pct_x") not in (None, "") else existing.get("pct_x")),
         "pct_y": (float(payload.get("pct_y")) if payload.get("pct_y") not in (None, "") else existing.get("pct_y")),
         "coord_mode_x": payload.get("coord_mode_x") or existing.get("coord_mode_x"),
