@@ -536,6 +536,10 @@ def api_register_web_target():
         "customModelKey": (payload.get("customModelKey") if "customModelKey" in payload else existing.get("customModelKey")) or "",
         "remaining_credits": (payload.get("remaining_credits") if "remaining_credits" in payload else existing.get("remaining_credits")),
         "last_credit_checked_at": (payload.get("last_credit_checked_at") if "last_credit_checked_at" in payload else existing.get("last_credit_checked_at")) or "",
+        "account_tier": payload.get("account_tier") or existing.get("account_tier") or "",
+        "daily_credit_limit": (payload.get("daily_credit_limit") if "daily_credit_limit" in payload else existing.get("daily_credit_limit")),
+        "model_profile_id": payload.get("model_profile_id") or existing.get("model_profile_id") or "",
+        "estimated_cost_credits": (payload.get("estimated_cost_credits") if "estimated_cost_credits" in payload else existing.get("estimated_cost_credits")),
         "pct_x": (float(payload.get("pct_x")) if payload.get("pct_x") not in (None, "") else existing.get("pct_x")),
         "pct_y": (float(payload.get("pct_y")) if payload.get("pct_y") not in (None, "") else existing.get("pct_y")),
         "coord_mode_x": payload.get("coord_mode_x") or existing.get("coord_mode_x"),
@@ -691,6 +695,16 @@ def api_inject_to_target():
     target = payload.get("target")
     prompt = payload.get("prompt") or ""
     image_path = payload.get("image_path")
+    chunks = payload.get("chunks") if isinstance(payload.get("chunks"), list) else []
+    image_paths = []
+    for chunk in chunks:
+        if not isinstance(chunk, dict) or str(chunk.get("type") or "").lower() != "image":
+            continue
+        candidate = str(chunk.get("path") or chunk.get("image_path") or "").strip()
+        if candidate and candidate not in image_paths:
+            image_paths.append(candidate)
+    if image_path and str(image_path) not in image_paths:
+        image_paths.insert(0, str(image_path))
     auto_send = bool(payload.get("auto_send", False))
 
     if not target and target_id:
@@ -702,7 +716,13 @@ def api_inject_to_target():
 
     try:
         from media_watcher import inject_to_native_target
-        res = inject_to_native_target(target, prompt=prompt, image_path=image_path, auto_send=auto_send)
+        res = inject_to_native_target(
+            target,
+            prompt=prompt,
+            image_path=image_path,
+            image_paths=image_paths,
+            auto_send=auto_send,
+        )
         return jsonify(res)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500

@@ -49,7 +49,10 @@ def evaluate(page: Dict[str, Any], expression: str, timeout: float = 5.0) -> Any
         import websocket
     except ImportError as exc:
         raise RuntimeError("CDP 需要 websocket-client 依赖") from exc
-    ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=timeout)
+    # Chromium 132+ rejects arbitrary WebSocket Origin headers unless the
+    # browser was launched with a broad remote-allow-origins flag. CDP clients
+    # do not need an Origin, so omit it instead of weakening browser startup.
+    ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=timeout, suppress_origin=True)
     try:
         ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate", "params": {
             "expression": expression, "returnByValue": True, "awaitPromise": True,
@@ -71,7 +74,7 @@ def navigate_to_url(port: int, url: str, timeout: float = 5.0) -> bool:
         return False
     try:
         import websocket
-        ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=timeout)
+        ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=timeout, suppress_origin=True)
         try:
             ws.send(json.dumps({"id": 1, "method": "Page.navigate", "params": {"url": url}}))
             while True:
@@ -122,6 +125,87 @@ def inject_prompt(port: int, url: str, text: str) -> bool:
       return true;
     }})()"""
     return evaluate(page, expression) is True
+
+
+def prepare_jimeng_video_dispatch(
+    port: int,
+    url: str,
+    model_label: str,
+    reference_mode: str = "text",
+) -> Dict[str, Any]:
+    """Select the verified Jimeng web model/mode before browser injection.
+
+    This intentionally uses current user-facing labels supplied by Aide Video.
+    It does not guess from the community CLI's stale internal aliases.
+    """
+    page = wait_for_page(port, urlparse_host(url), timeout=3.0)
+    if not page:
+        return {"ok": False, "error": "未找到即梦页面的 CDP 会话"}
+    model_value = json.dumps(str(model_label or ""), ensure_ascii=False)
+    mode_label = "全能参考" if reference_mode == "omni" else ("首尾帧" if reference_mode == "frame" else "")
+    mode_value = json.dumps(mode_label, ensure_ascii=False)
+    expression = f"""(async () => {{
+      const modelLabel = {model_value};
+      const modeLabel = {mode_value};
+      const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+      const visible = (node) => {{
+        if (!(node instanceof HTMLElement)) return false;
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+      }};
+      const exactNodes = (text) => [...document.querySelectorAll('button,[role="button"],[role="option"],div,span')]
+        .filter(node => visible(node) && (node.textContent || '').trim() === text);
+      const clickable = (node) => node.closest('[role="option"],button,[role="button"]') || node;
+      const optionFor = (label) => exactNodes(label)
+        .find(node => node.closest('[role="option"]'))?.closest('[role="option"]');
+      const modelCombobox = () => [...document.querySelectorAll('[role="combobox"]')]
+        .find(node => visible(node) && (node.textContent || '').includes('Seedance'));
+      const modeCombobox = () => [...document.querySelectorAll('[role="combobox"]')]
+        .find(node => visible(node) && ['全能参考','首尾帧','首帧','尾帧'].includes((node.textContent || '').trim()));
+      const selectModel = async () => {{
+        const combo = modelCombobox();
+        if (!combo) return '未找到即梦模型选择器';
+        if ((combo.textContent || '').trim() === modelLabel) return '';
+        const open = combo.getAttribute('aria-expanded') === 'true' || String(combo.className).includes('select-open');
+        if (!open) {{ combo.click(); await wait(350); }}
+        const option = optionFor(modelLabel);
+        if (!option) return '当前账号不可见模型: ' + modelLabel;
+        option.click();
+        await wait(500);
+        return (modelCombobox()?.textContent || '').trim() === modelLabel ? '' : '网页未确认模型切换: ' + modelLabel;
+      }};
+      const selectMode = async () => {{
+        if (!modeLabel) return '';
+        const openModel = modelCombobox();
+        if (openModel && String(openModel.className).includes('select-open')) {{ openModel.click(); await wait(200); }}
+        const combo = modeCombobox();
+        if (!combo) return '未找到即梦参考模式选择器';
+        if ((combo.textContent || '').trim() === modeLabel) return '';
+        const open = combo.getAttribute('aria-expanded') === 'true' || String(combo.className).includes('select-open');
+        if (!open) {{ combo.click(); await wait(300); }}
+        const option = optionFor(modeLabel);
+        if (!option) return '当前模型不支持模式: ' + modeLabel;
+        option.click();
+        await wait(450);
+        return (modeCombobox()?.textContent || '').trim() === modeLabel ? '' : '网页未确认参考模式: ' + modeLabel;
+      }};
+      let error = '';
+      if (modeLabel === '首尾帧') {{
+        error = await selectMode();
+        if (!error) error = await selectModel();
+      }} else {{
+        error = await selectModel();
+        if (!error) error = await selectMode();
+      }}
+      if (error) return {{ok:false,error}};
+      return {{ok:true,model:modelLabel,reference_mode:modeLabel || '文本'}};
+    }})()"""
+    try:
+        result = evaluate(page, expression, timeout=12.0)
+        return result if isinstance(result, dict) else {"ok": False, "error": "即梦模型选择未返回确认结果"}
+    except Exception as exc:
+        return {"ok": False, "error": f"即梦模型选择失败: {exc}"}
 
 
 def ensure_cdp_focus(target: Dict[str, Any], url: str) -> bool:

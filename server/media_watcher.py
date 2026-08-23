@@ -1627,6 +1627,7 @@ def inject_to_native_target(
     target: Dict[str, Any],
     prompt: str,
     image_path: Optional[str] = None,
+    image_paths: Optional[List[str]] = None,
     auto_send: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -1635,10 +1636,36 @@ def inject_to_native_target(
     import pyautogui
     from inject_to_ide import activate_window, robust_copy, _send_key_combination, find_window_by_aliases
 
+    platform_id = str(target.get("platform_id") or target.get("platform_config_id") or "").lower()
+    model_label = str(target.get("model_web_label") or "").strip()
+    if "jimeng" in platform_id and model_label:
+        try:
+            from cdp_browser import prepare_jimeng_video_dispatch
+            prepared = prepare_jimeng_video_dispatch(
+                int(target.get("cdp_port") or 9222),
+                _target_launch_url(target),
+                model_label,
+                str(target.get("reference_mode") or "text"),
+            )
+        except Exception as exc:
+            prepared = {"ok": False, "error": str(exc)}
+        if not prepared.get("ok"):
+            return {"ok": False, "error": prepared.get("error") or "无法确认即梦模型与参考模式"}
+
     platform_target = bool(target.get("platform_config_id"))
     focus_strategy = str(target.get("focus_strategy") or "auto").lower()
     is_360 = "360" in str(target.get("process_name") or "").lower()
     physical_mode = not platform_target or focus_strategy == "physical" or (focus_strategy == "auto" and is_360)
+    ordered_image_paths = []
+    for candidate in list(image_paths or []) + ([image_path] if image_path else []):
+        value = str(candidate or "").strip()
+        if value and value not in ordered_image_paths:
+            ordered_image_paths.append(value)
+    # The current extension/UIA protocol carries one image path. Preserve that
+    # path for single-image tasks; multi-reference tasks use the same calibrated
+    # physical paste path so every ordered reference reaches Jimeng.
+    if len(ordered_image_paths) > 1:
+        physical_mode = True
 
     # 实际派发必须遵守平台设置里的聚焦策略：语义模式复用测试聚焦的
     # UIA/扩展路径；物理模式以及 auto 的物理回退则继续走下方统一坐标路径。
@@ -1648,7 +1675,7 @@ def inject_to_native_target(
             result = dispatch_via_web_extension(
                 target,
                 prompt=prompt,
-                image_path=image_path,
+                image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
                 action="inject_and_send" if auto_send else "inject",
                 allow_auto_open=True,
             )
@@ -1656,7 +1683,7 @@ def inject_to_native_target(
             result = dispatch_via_web_accessibility(
                 target,
                 prompt=prompt,
-                image_path=image_path,
+                image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
                 action="inject",
                 allow_auto_open=True,
                 auto_send=auto_send,
@@ -1801,9 +1828,11 @@ def inject_to_native_target(
     VK_CONTROL, VK_V = 0x11, 0x56
 
     # 3. 贴图
-    if image_path and os.path.exists(image_path):
-        print(f"[INJECT] Pasting image: {image_path}", flush=True)
-        set_image_to_clipboard(image_path)
+    for index, current_image_path in enumerate(ordered_image_paths):
+        if not os.path.exists(current_image_path):
+            return {"ok": False, "error": f"第 {index + 1} 张参考图不存在: {current_image_path}"}
+        print(f"[INJECT] Pasting reference image {index + 1}/{len(ordered_image_paths)}: {current_image_path}", flush=True)
+        set_image_to_clipboard(current_image_path)
         time.sleep(0.15)
         _send_key_combination(VK_CONTROL, VK_V)
         time.sleep(1.2)
@@ -1825,7 +1854,7 @@ def inject_to_native_target(
         "ok": True,
         "message": f"已成功注入图文{'并发送' if auto_send else ''}到目标窗口！(今日已生成 {cur_count} 次)",
         "daily_count": cur_count,
-        "details": {"auto_send": bool(auto_send)},
+        "details": {"auto_send": bool(auto_send), "reference_image_count": len(ordered_image_paths)},
     }
 
 
