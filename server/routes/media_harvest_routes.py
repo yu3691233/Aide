@@ -136,6 +136,7 @@ def _run_harvest_job(
             min_mtime=min_mtime,
             custom_dir=custom_dir,
             cancel_event=cancel_event,
+            extensions=(".mp4", ".mov", ".webm"),
         )
     except Exception as exc:  # 只捕获 Exception，KeyboardInterrupt/SystemExit 仍会向上传播
         crashed = exc

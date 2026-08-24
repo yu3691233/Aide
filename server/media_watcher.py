@@ -1780,6 +1780,8 @@ def inject_to_native_target(
         try:
             from cdp_browser import focus_prompt
             dom_focused = bool(focus_prompt(int(target.get("cdp_port") or 9222), _target_launch_url(target)))
+        except (OSError, ValueError, TypeError):
+            dom_focused = False
         except Exception:
             dom_focused = False
         # CDP 不可用时继续使用已保存的账号/平台相对坐标；不要写入新的默认坐标。

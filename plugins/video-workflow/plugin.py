@@ -93,6 +93,7 @@ MCP_TOOL_DEFINITIONS = [
                 "project_id": {"type": "string", "description": "可选项目ID，不传则自动创建"},
                 "project_name": {"type": "string", "description": "项目/故事名称"},
                 "aspect_ratio": {"type": "string", "enum": ["16:9", "9:16", "1:1"], "default": "16:9"},
+                "visual_profile": {"type": "object", "description": "Codex 从剧本解析出的全剧视觉规范；prompt_terms 为默认继承到角色和分镜的自然语言词条"},
                 "world_bible": {
                     "type": "object",
                     "properties": {
@@ -565,6 +566,7 @@ class VideoWorkflowPlugin:
         project_id = arguments.get("project_id") or f"proj_{int(time.time() * 1000)}"
         project_name = arguments.get("project_name") or "从 Agent 导入的漫剧项目"
         aspect_ratio = arguments.get("aspect_ratio") or "16:9"
+        visual_profile = arguments.get("visual_profile") or {}
 
         try:
             conn = sqlite3.connect(str(db_path))
@@ -575,10 +577,10 @@ class VideoWorkflowPlugin:
             if not cursor.fetchone():
                 cursor.execute(
                     """
-                    INSERT INTO projects (id, name, description, aspect_ratio, fps, voice_name, voice_rate, workspace_path, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, 30, 'zh-CN-XiaoxiaoNeural-Female', 1.0, '', ?, ?)
+                    INSERT INTO projects (id, name, description, visual_profile, aspect_ratio, fps, voice_name, voice_rate, workspace_path, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, 30, 'zh-CN-XiaoxiaoNeural-Female', 1.0, '', ?, ?)
                     """,
-                    (project_id, project_name, "由 IDE Agent 导入", aspect_ratio, now, now),
+                    (project_id, project_name, "由 IDE Agent 导入", json.dumps(visual_profile, ensure_ascii=False), aspect_ratio, now, now),
                 )
 
             # 2. 插入世界观资产 (World Bible)
