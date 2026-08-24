@@ -9,6 +9,11 @@
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
+  const manifest = chrome.runtime.getManifest ? chrome.runtime.getManifest() : null;
+  if ($("extensionVersion") && manifest) {
+    $("extensionVersion").textContent = `AideLink · v${manifest.version}`;
+  }
+
   function itemName(item) { return item.componentName || item.ariaLabel || item.text || item.id || item.componentType || "界面组件"; }
   function itemLocation(item) { return ["Web", item.pageTitle, item.location, itemName(item)].filter(Boolean).join(" · "); }
 
