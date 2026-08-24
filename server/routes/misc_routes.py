@@ -399,29 +399,6 @@ def _write_web_targets(data):
 @misc_bp.route('/api/web-targets', methods=['GET'])
 def api_get_web_targets():
     targets = _read_web_targets()
-    # 历史账号可能是在 CDP 方式下录入的，没有保存 HWND；每次读取时尝试
-    # 从当前浏览器窗口重新补回，供设置页和物理坐标测试使用。
-    try:
-        from media_watcher import _uia_browser_windows
-        changed = False
-        for target in targets:
-            if target.get("hwnd"):
-                continue
-            windows = _uia_browser_windows(target)
-            if not windows:
-                continue
-            expected_title = str(target.get("window_title") or "").strip().lower()
-            matched = [
-                (hwnd, window) for hwnd, window in windows.items()
-                if expected_title and expected_title in str(getattr(window, "Name", "") or "").lower()
-            ]
-            hwnd = (matched[-1][0] if matched else next(iter(windows)))
-            target["hwnd"] = int(hwnd)
-            changed = True
-        if changed:
-            _write_web_targets(targets)
-    except Exception:
-        pass
     return jsonify({"ok": True, "targets": targets})
 
 

@@ -477,10 +477,41 @@ def _target_window_matches_page(target: Dict[str, Any], window_title: str) -> bo
     return any(token in title for token in tokens)
 
 
+def _target_window_matches_profile(target: Dict[str, Any], hwnd: int) -> bool:
+    """Check if the window at hwnd belongs to this target's specific browser profile/CDP port."""
+    if not hwnd or os.name != "nt":
+        return True
+    target_profile = str(target.get("browser_profile_directory") or "").strip().lower()
+    target_cdp = target.get("cdp_port")
+    if not target_profile and not target_cdp:
+        return True
+    try:
+        user32 = ctypes.windll.user32
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        if not pid.value:
+            return False
+        proc = psutil.Process(pid.value)
+        cmdline = " ".join(proc.cmdline() or []).lower()
+        if target_profile:
+            profile_token = f"--profile-directory={target_profile}"
+            if profile_token in cmdline:
+                return True
+        if target_cdp:
+            cdp_token = f"--remote-debugging-port={int(target_cdp)}"
+            if cdp_token in cmdline:
+                return True
+        # If the window process has neither the profile nor the CDP port of this target,
+        # but the target explicitly configured them, it belongs to a different account instance.
+        return False
+    except Exception:
+        return True
+
+
 def _find_target_focus_window(target: Dict[str, Any], windows) -> Any:
-    """Find only a window that matches the saved target page, never process-only."""
+    """Find only a window that matches the saved target page and profile, never process-only."""
     target_hwnd = int(target.get("hwnd") or 0)
-    if target_hwnd:
+    if target_hwnd and _target_window_matches_profile(target, target_hwnd):
         for window in windows:
             if int(getattr(window, "_hWnd", 0) or 0) == target_hwnd:
                 if _target_window_matches_page(target, getattr(window, "title", "")):
@@ -489,8 +520,9 @@ def _find_target_focus_window(target: Dict[str, Any], windows) -> Any:
                 # 不要因为旧句柄失效就启动第二个浏览器窗口。
                 break
     for window in windows:
+        hwnd = int(getattr(window, "_hWnd", 0) or 0)
         title = str(getattr(window, "title", "") or "")
-        if _target_window_matches_page(target, title):
+        if _target_window_matches_page(target, title) and _target_window_matches_profile(target, hwnd):
             return window
     return None
 
@@ -553,7 +585,7 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
         pass
 
     hwnd = int(target.get("hwnd") or 0)
-    if hwnd and os.name == "nt":
+    if hwnd and os.name == "nt" and _target_window_matches_profile(target, hwnd):
         try:
             import pyautogui
             import pyperclip
