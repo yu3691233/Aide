@@ -1221,6 +1221,26 @@
     if (prompt && actual !== prompt) {
       throw new Error(`网页受控输入框未保留提示词（期望 ${prompt.length} 字符，实际 ${actual.length} 字符）`);
     }
+    if (command.action === "inject_and_send") {
+      currentInput.focus();
+      const enterAccepted = currentInput.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "Enter", code: "Enter", keyCode: 13, which: 13,
+        bubbles: true, cancelable: true, composed: true, isComposing: false
+      }));
+      let sendMethod = enterAccepted ? "enter" : "";
+      if (!sendMethod) {
+        const buttons = Array.from(document.querySelectorAll("button, [role='button']"));
+        const button = buttons.find(el => {
+          const text = `${el.getAttribute("aria-label") || ""} ${el.innerText || ""}`.toLowerCase();
+          return /发送|生成|generate|create|submit|send/.test(text) && !el.disabled;
+        });
+        if (button) {
+          button.click();
+          sendMethod = "click";
+        }
+      }
+      if (!sendMethod) throw new Error("已写入提示词，但未找到可用的生成/发送按钮");
+    }
     return {
       focused: true,
       promptInjected: !prompt || actual === prompt,

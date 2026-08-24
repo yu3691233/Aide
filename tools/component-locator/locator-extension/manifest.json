@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "AideLink",
-  "version": "2.3.2",
+  "version": "2.3.3",
   "description": "Ctrl+Click 定位网页组件并生成 AI 修改指令；在 ChatGPT 网页自动捕获助手任务包，创建 AideLink 草稿",
   "permissions": [
     "activeTab",
