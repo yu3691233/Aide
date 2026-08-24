@@ -620,7 +620,7 @@ def _launch_target_uia_window(target: Dict[str, Any], timeout_sec: float = 18.0)
     return None, "浏览器已启动，但没有识别到该账号的新窗口"
 
 
-def _uia_prompt_control(window_control, target: Dict[str, Any], timeout_sec: float = 30.0):
+def _uia_prompt_control(window_control, target: Dict[str, Any], timeout_sec: float = 6.0):
     """Find the real page editor through Chromium's accessibility tree."""
     import re
     from collections import deque
@@ -850,6 +850,7 @@ def dispatch_via_web_accessibility(
     verify_focus_text: bool = True,
     wait_for_page: bool = True,
     auto_send: bool = False,
+    timeout_sec: float = 6.0,
 ) -> Dict[str, Any]:
     """Use Windows UI Automation: semantic DOM accessibility, no extension/CDP/coordinates."""
     try:
@@ -890,7 +891,7 @@ def dispatch_via_web_accessibility(
         user32.SetForegroundWindow(hwnd)
     except Exception:
         pass
-    control = _uia_prompt_control(window, target)
+    control = _uia_prompt_control(window, target, timeout_sec=timeout_sec)
     if control is None:
         return {"ok": False, "error": "页面加载完成后仍未找到语义 Prompt 编辑框"}
     try:
@@ -1949,6 +1950,7 @@ def test_focus_web_target(target: Dict[str, Any]) -> Dict[str, Any]:
                 verify_focus_text=verify_focus_text,
                 # 上面已经完成了目标窗口和页面稳定等待，避免同一次测试重复等待 8 秒。
                 wait_for_page=False,
+                timeout_sec=4.0 if focus_strategy == "auto" else 8.0,
             )
             if uia_result.get("ok"):
                 return {"ok": True, "message": uia_result.get("message") or "已通过网页语义成功聚焦输入框", "details": uia_result.get("details") or {}}
