@@ -132,6 +132,10 @@
     setTimeout(() => el.classList.remove("aidelink-collected"), 400);
   }
 
+  // 侧边栏按钮启动的一次性拾取模式；保留原有快捷键作为兼容入口。
+  let pendingPickerMode = "";
+  let pendingPickerConfig = {};
+
 
   // ------------------------------------------------------------
   // Shift + Alt + Click: 专属 Web 派发输入框快速捕获
@@ -156,8 +160,11 @@
   }
 
   document.addEventListener("click", async function (e) {
+    const pickerMode = pendingPickerMode;
+    if (pickerMode) pendingPickerMode = "";
+
     // 快捷键 1: Shift + Alt + Click 专门捕获 Web 派发输入框
-    if (e.shiftKey && e.altKey) {
+    if ((e.shiftKey && e.altKey) || pickerMode === "web") {
       e.preventDefault();
       e.stopPropagation();
       const input = e.target.closest("input, textarea, [contenteditable='true'], [role='textbox']");
@@ -206,6 +213,10 @@
         uia_prompt_terms: info.placeholder ? [info.placeholder] : [],
         focus_verified: true,
         calibration_status: "verified",
+        coord_mode_x: pendingPickerConfig.coordModeX || "percent",
+        margin_edge_x: pendingPickerConfig.marginEdgeX || "left",
+        coord_mode_y: pendingPickerConfig.coordModeY || "percent",
+        margin_edge_y: pendingPickerConfig.marginEdgeY || "top",
         updated_at: new Date().toLocaleTimeString()
       };
 
@@ -237,7 +248,7 @@
     }
 
     // 快捷键 2: Ctrl + Alt + Click 原有组件定位
-    if (e.ctrlKey && e.altKey) {
+    if ((e.ctrlKey && e.altKey) || pickerMode === "component") {
       e.preventDefault();
       e.stopPropagation();
       const info = collectInfo(e.target);
@@ -877,6 +888,17 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type === "START_COMPONENT_PICKER") {
+      pendingPickerMode = "component";
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.type === "START_WEB_PICKER") {
+      pendingPickerMode = "web";
+      pendingPickerConfig = msg.coordConfig || {};
+      sendResponse({ ok: true });
+      return true;
+    }
     if (msg.type === "DETECT_PROMPT_INPUT") {
       const input = detectBestPromptInput();
       if (!input) { sendResponse({ ok: false, error: "未找到输入框" }); return true; }

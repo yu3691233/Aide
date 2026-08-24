@@ -181,50 +181,109 @@
   });
   chrome.storage.local.get("collected", (data) => { collected = data.collected || []; selectedIndex = collected.length - 1; renderList(); });
   renderTaskPackageStatus();
-  $("clearBtn").addEventListener("click", () => { collected = []; selectedIndex = -1; response = null; $("result").style.display = "none"; chrome.storage.local.set({ collected: [] }); renderList(); });
-  $("generateBtn").addEventListener("click", generate);
-  $("detectPromptBtn").addEventListener("click", detectPrompt);
-  $("regenerateBtn").addEventListener("click", generate);
-  $("copyBtn").addEventListener("click", copyPrompt);
-  $("autoDispatch").addEventListener("change", saveSettings);
-  $("autoSendReceipt").addEventListener("change", () => {
+  if ($("clearBtn")) $("clearBtn").addEventListener("click", () => { collected = []; selectedIndex = -1; response = null; if ($("result")) $("result").style.display = "none"; chrome.storage.local.set({ collected: [] }); renderList(); });
+  if ($("generateBtn")) $("generateBtn").addEventListener("click", generate);
+  if ($("detectPromptBtn")) $("detectPromptBtn").addEventListener("click", detectPrompt);
+  if ($("regenerateBtn")) $("regenerateBtn").addEventListener("click", generate);
+  if ($("copyBtn")) $("copyBtn").addEventListener("click", copyPrompt);
+  if ($("autoDispatch")) $("autoDispatch").addEventListener("change", saveSettings);
+  if ($("autoSendReceipt")) $("autoSendReceipt").addEventListener("change", () => {
     updateAutoSubState();
     saveSettings();
   });
-  $("autoSendOnSuccess").addEventListener("change", saveSettings);
-  $("autoSendOnFailure").addEventListener("change", saveSettings);
+  if ($("autoSendOnSuccess")) $("autoSendOnSuccess").addEventListener("change", saveSettings);
+  if ($("autoSendOnFailure")) $("autoSendOnFailure").addEventListener("change", saveSettings);
   loadSettings();
 
   // ------------------------------------------------------------
-  // 选项卡切换与 Web 分镜助手逻辑
+  // 三模式侧边栏：组件助手、网页助手、视频助手
   // ------------------------------------------------------------
   const tabLocatorBtn = $("tabLocatorBtn");
-  const tabMediaBtn = $("tabMediaBtn");
+  const tabWebBtn = $("tabWebBtn");
+  const tabVideoBtn = $("tabVideoBtn");
   const paneLocator = $("paneLocator");
-  const paneMedia = $("paneMedia");
+  const paneWeb = $("paneWeb");
+  const paneVideo = $("paneVideo");
   const refreshMediaBtn = $("refreshMediaBtn");
   const mediaList = $("mediaList");
   const mediaStatus = $("mediaStatus");
+  const webAssistantToggle = $("webAssistantToggle");
+  const webAssistantStatus = $("webAssistantStatus");
+  const startComponentPickerBtn = $("startComponentPickerBtn");
+  const startWebPickerBtn = $("startWebPickerBtn");
+  const coordFields = ["coordModeX", "marginEdgeX", "coordModeY", "marginEdgeY"];
 
-  if (tabLocatorBtn && tabMediaBtn) {
-    tabLocatorBtn.addEventListener("click", () => {
-      tabLocatorBtn.classList.add("active");
-      tabMediaBtn.classList.remove("active");
-      paneLocator.classList.add("active");
-      paneMedia.classList.remove("active");
+  function activatePane(button, pane) {
+    [tabLocatorBtn, tabWebBtn, tabVideoBtn].forEach((item) => item && item.classList.remove("active"));
+    [paneLocator, paneWeb, paneVideo].forEach((item) => item && item.classList.remove("active"));
+    if (button) button.classList.add("active");
+    if (pane) pane.classList.add("active");
+  }
+
+  chrome.storage.local.get("aidelinkCoordinateConfig", (data) => {
+    const config = data.aidelinkCoordinateConfig || {};
+    coordFields.forEach((id) => { if ($(id) && config[id]) $(id).value = config[id]; });
+  });
+  coordFields.forEach((id) => {
+    if ($(id)) $(id).addEventListener("change", () => {
+      const config = {};
+      coordFields.forEach((field) => { if ($(field)) config[field] = $(field).value; });
+      chrome.storage.local.set({ aidelinkCoordinateConfig: config });
     });
-    tabMediaBtn.addEventListener("click", () => {
-      tabMediaBtn.classList.add("active");
-      tabLocatorBtn.classList.remove("active");
-      paneMedia.classList.add("active");
-      paneLocator.classList.remove("active");
-      loadMediaTasks();
+  });
+
+  function readCoordinateConfig() {
+    const config = {};
+    coordFields.forEach((id) => { if ($(id)) config[id] = $(id).value; });
+    return config;
+  }
+
+  async function startPicker(messageType, statusText) {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || !tab.id) return;
+    chrome.tabs.sendMessage(tab.id, {
+      type: messageType,
+      coordConfig: messageType === "START_WEB_PICKER" ? readCoordinateConfig() : undefined,
+    }, (response) => {
+      if (chrome.runtime.lastError) {
+        if (webAssistantStatus) webAssistantStatus.textContent = "当前页面未加载插件，请刷新页面后重试";
+        return;
+      }
+      if (response && response.ok && webAssistantStatus) webAssistantStatus.textContent = statusText;
     });
   }
+
+  if (startComponentPickerBtn) startComponentPickerBtn.addEventListener("click", () => startPicker("START_COMPONENT_PICKER", "请点击网页组件"));
+  if (startWebPickerBtn) startWebPickerBtn.addEventListener("click", () => {
+    if (!webAssistantToggle || !webAssistantToggle.checked) {
+      if (webAssistantStatus) webAssistantStatus.textContent = "请先打开网页助手通信开关";
+      return;
+    }
+    startPicker("START_WEB_PICKER", "请点击网页输入框");
+  });
+
+  if (webAssistantToggle) {
+    chrome.storage.local.get("aidelinkWebAssistantEnabled", (data) => {
+      webAssistantToggle.checked = data.aidelinkWebAssistantEnabled === true;
+      if (webAssistantStatus) webAssistantStatus.textContent = webAssistantToggle.checked ? "网页助手已启用：Shift + Alt + 点击输入框" : "网页助手默认关闭";
+    });
+    webAssistantToggle.addEventListener("change", () => {
+      const enabled = webAssistantToggle.checked;
+      chrome.storage.local.set({ aidelinkWebAssistantEnabled: enabled });
+      if (webAssistantStatus) webAssistantStatus.textContent = enabled ? "网页助手已启用：Shift + Alt + 点击输入框" : "网页助手已关闭，不会后台轮询网页指令";
+    });
+  }
+
+  if (tabLocatorBtn) tabLocatorBtn.addEventListener("click", () => activatePane(tabLocatorBtn, paneLocator));
+  if (tabWebBtn) tabWebBtn.addEventListener("click", () => activatePane(tabWebBtn, paneWeb));
+  if (tabVideoBtn) tabVideoBtn.addEventListener("click", () => { activatePane(tabVideoBtn, paneVideo); loadMediaTasks(); });
 
   if (refreshMediaBtn) {
     refreshMediaBtn.addEventListener("click", () => loadMediaTasks());
   }
+
+  // 视频助手是当前主流程，打开侧边栏后直接加载排队中的分镜任务。
+  loadMediaTasks();
 
   async function loadMediaTasks() {
     mediaStatus.textContent = "正在拉取分镜任务...";
