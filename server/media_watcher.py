@@ -483,8 +483,38 @@ def _target_window_matches_profile(target: Dict[str, Any], hwnd: int) -> bool:
         return True
     target_profile = str(target.get("browser_profile_directory") or "").strip().lower()
     target_cdp = target.get("cdp_port")
-    if not target_profile and not target_cdp:
+    account_email = str(target.get("account_email") or "").strip().lower()
+    account_name = str(target.get("account_name") or "").strip().lower()
+    if not target_profile and not target_cdp and not account_email and not account_name:
         return True
+
+    # 1. 优先从 Chrome/Edge 的原生窗口子节点读取完整标题（包含账号配置名后缀，例如 ' - to (aide6.com)'）
+    full_title = ""
+    try:
+        import uiautomation as auto
+        ctrl = auto.ControlFromHandle(hwnd)
+        for child in ctrl.GetChildren()[:8]:
+            c_name = str(child.Name or "").strip()
+            if " - " in c_name and any(k in c_name for k in ("Chrome", "Edge", "360", "Brave", "Firefox")):
+                full_title = c_name.lower()
+                break
+    except Exception:
+        pass
+
+    if full_title:
+        if account_name and account_name in full_title:
+            return True
+        if account_email:
+            if account_email in full_title:
+                return True
+            if "@" in account_email:
+                user_part, domain_part = account_email.split("@", 1)
+                if domain_part and domain_part in full_title:
+                    return True
+                if len(user_part) >= 3 and user_part in full_title:
+                    return True
+
+    # 2. 检查进程启动参数中的 --profile-directory 或 --remote-debugging-port
     try:
         user32 = ctypes.windll.user32
         pid = ctypes.c_ulong()
@@ -501,11 +531,12 @@ def _target_window_matches_profile(target: Dict[str, Any], hwnd: int) -> bool:
             cdp_token = f"--remote-debugging-port={int(target_cdp)}"
             if cdp_token in cmdline:
                 return True
-        # If the window process has neither the profile nor the CDP port of this target,
-        # but the target explicitly configured them, it belongs to a different account instance.
-        return False
-    except Exception:
+        # 如果窗口已明确属于特定配置，且上面未匹配到当前账号，则不属于本账号
+        if full_title and " - " in full_title and ("(" in full_title or "profile" in full_title):
+            return False
         return True
+    except Exception:
+        return False
 
 
 def _find_target_focus_window(target: Dict[str, Any], windows) -> Any:
@@ -541,6 +572,13 @@ def _wait_for_target_focus_window(target: Dict[str, Any], timeout_sec: float = 5
 
 def _wait_for_target_page(target: Dict[str, Any], hwnd: int, timeout_sec: float = 8.0) -> bool:
     """Wait for a target page to be addressable/rendered before physical clicks."""
+    import pygetwindow as gw
+    if hwnd:
+        current = next((w for w in gw.getAllWindows() if int(getattr(w, "_hWnd", 0) or 0) == int(hwnd)), None)
+        title = str(getattr(current, "title", "") or "") if current else ""
+        if title and _target_window_matches_page(target, title):
+            return True
+
     launch_url = _target_launch_url(target)
     focus_strategy = str(target.get("focus_strategy") or "auto").lower()
     is_360_browser = "360" in str(target.get("process_name") or "").lower()
@@ -550,7 +588,7 @@ def _wait_for_target_page(target: Dict[str, Any], hwnd: int, timeout_sec: float 
     if use_cdp and target.get("cdp_port") and launch_url:
         try:
             from cdp_browser import wait_for_page, urlparse_host
-            if wait_for_page(int(target["cdp_port"]), url_part=urlparse_host(launch_url), timeout=timeout_sec):
+            if wait_for_page(int(target["cdp_port"]), url_part=urlparse_host(launch_url), timeout=2.0):
                 return True
         except Exception:
             pass
@@ -558,7 +596,6 @@ def _wait_for_target_page(target: Dict[str, Any], hwnd: int, timeout_sec: float 
     deadline = time.time() + timeout_sec
     last_title = ""
     stable_since = time.time()
-    import pygetwindow as gw
     while time.time() < deadline:
         current = next((w for w in gw.getAllWindows() if int(getattr(w, "_hWnd", 0) or 0) == int(hwnd)), None)
         title = str(getattr(current, "title", "") or "") if current else ""
