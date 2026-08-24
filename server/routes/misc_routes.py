@@ -707,9 +707,11 @@ def api_inject_to_target():
         image_paths.insert(0, str(image_path))
     auto_send = bool(payload.get("auto_send", False))
 
-    if not target and target_id:
+    if target_id:
         targets = _read_web_targets()
-        target = next((t for t in targets if t.get("id") == target_id), None)
+        stored_target = next((t for t in targets if t.get("id") == target_id), None)
+        if stored_target:
+            target = {**stored_target, **(target or {})}
 
     if not target:
         return jsonify({"ok": False, "error": "未指定目标或目标不存在"}), 400
