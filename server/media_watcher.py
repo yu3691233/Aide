@@ -1719,12 +1719,14 @@ def _physical_focus_click(target: Dict[str, Any], hwnd: int, *, log_prefix: str 
         margin_y = int(round(coordinate.get("offset_y_scaled", 0)))
         edge_y = coordinate.get("margin_edge_y") or "top"
         click_y = margin_y if edge_y == "top" else (win_h - margin_y)
-    elif target.get("top_y") is not None:
-        click_y = int(target["top_y"])
     elif coordinate.get("percent_anchor_y") == "bottom":
         click_y = int(round(win_h - coordinate.get("anchor_offset_y_scaled", 0)))
     elif coordinate.get("percent_anchor_y") == "top":
         click_y = int(round(coordinate.get("anchor_offset_y_scaled", 0)))
+    elif coordinate.get("pct_y") is not None:
+        click_y = int(float(coordinate.get("pct_y", 0.5)) * win_h)
+    elif target.get("top_y") is not None:
+        click_y = int(target["top_y"])
     else:
         click_y = int(float(coordinate.get("pct_y", 0.5)) * win_h)
 
@@ -1993,12 +1995,12 @@ def inject_to_native_target(
             margin_y = int(round(coordinate.get("offset_y_scaled", 0)))
             edge_y = coordinate.get("margin_edge_y") or "top"
             click_y = margin_y if edge_y == "top" else (win_h - margin_y)
-        elif target.get("top_y") is not None:
-            click_y = int(target["top_y"])
         else:
             pct_y = coordinate.get("pct_y", 0.5)
             if coordinate.get("percent_anchor_y") == "bottom":
                 click_y = int(round(win_h - coordinate.get("anchor_offset_y_scaled", 0)))
+            elif coordinate.get("percent_anchor_y") == "top":
+                click_y = int(round(coordinate.get("anchor_offset_y_scaled", 0)))
             else:
                 click_y = int(pct_y * win_h)
 
