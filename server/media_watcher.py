@@ -156,7 +156,7 @@ import shutil
 import subprocess
 import psutil
 from pathlib import Path
-from typing import List, Optional, Dict, Any
+from typing import List, Optional, Dict, Any, Tuple
 
 
 def resolve_moneyprinter_turbo_dir(configured: str = "") -> Path:
@@ -502,7 +502,9 @@ def _target_window_matches_profile(target: Dict[str, Any], hwnd: int) -> bool:
         pass
 
     if full_title:
-        if account_name and account_name in full_title:
+        # Short aliases such as "to" occur inside ordinary page titles and
+        # cannot prove account identity. Only accept a meaningful account label.
+        if len(account_name) >= 3 and account_name in full_title:
             return True
         if account_email:
             if account_email in full_title:
@@ -531,8 +533,11 @@ def _target_window_matches_profile(target: Dict[str, Any], hwnd: int) -> bool:
             cdp_token = f"--remote-debugging-port={int(target_cdp)}"
             if cdp_token in cmdline:
                 return True
-        # 如果窗口已明确属于特定配置，且上面未匹配到当前账号，则不属于本账号
-        if full_title and " - " in full_title and ("(" in full_title or "profile" in full_title):
+        # A configured profile/CDP/account is an identity constraint, not a
+        # hint. If none of those identifiers matched, fail closed. The former
+        # unconditional True caused every Dreamina account to resolve to the
+        # only open Chrome window and then overwrite its saved HWND.
+        if target_profile or target_cdp or account_email or account_name:
             return False
         return True
     except Exception:
@@ -1716,6 +1721,47 @@ def _physical_focus_click(target: Dict[str, Any], hwnd: int, *, log_prefix: str 
     }
 
 
+def _resolve_platform_target_window(
+    target: Dict[str, Any],
+    *,
+    allow_auto_open: bool,
+    launch_timeout_sec: float = 15.0,
+) -> Tuple[Any, str]:
+    """Resolve and remember the exact browser window for a configured target.
+
+    Platform settings and storyboard dispatch must use one HWND/title lookup;
+    otherwise the same account can be tested in one browser window and
+    dispatched to another when multiple Dreamina windows exist.
+    """
+    import pygetwindow as gw
+
+    user32 = ctypes.windll.user32
+    win = _find_target_focus_window(target, gw.getAllWindows())
+    if not win and target.get("hwnd") and user32.IsWindow(int(target.get("hwnd") or 0)):
+        # A valid HWND may be in the middle of navigation. Wait before opening
+        # a duplicate browser window.
+        win = _wait_for_target_focus_window(target, timeout_sec=5.0)
+
+    if not win:
+        if not allow_auto_open:
+            return None, "目标账号页面未打开或页面不匹配；请先点击“打开页面”，等待加载后再测试聚焦"
+        target_id = str(target.get("id") or "").strip() or None
+        if not _launch_target_browser(target, target_id):
+            title = target.get("window_title") or target.get("name") or ""
+            return None, f"未找到匹配的目标页面且无法打开浏览器: {title}"
+        deadline = time.time() + launch_timeout_sec
+        while time.time() < deadline and not win:
+            time.sleep(0.5)
+            win = _find_target_focus_window(target, gw.getAllWindows())
+        if not win:
+            return None, "已打开浏览器，但没有捕获到匹配的目标页面；请先确认页面地址"
+
+    # Browser refresh/open may create a new top-level window. Persist this exact
+    # handle so settings focus and storyboard dispatch converge on it.
+    target["hwnd"] = int(getattr(win, "_hWnd", 0) or 0)
+    return win, ""
+
+
 def inject_to_native_target(
     target: Dict[str, Any],
     prompt: str,
@@ -1805,10 +1851,15 @@ def inject_to_native_target(
     target_hwnd = target.get("hwnd")
     user32 = ctypes.windll.user32
     if platform_target:
-        # 平台目标禁止仅凭进程名认领窗口，避免多个浏览器/错误页面串台。
-        win = _find_target_focus_window(target, gw.getAllWindows())
-        if not win and target.get("hwnd") and user32.IsWindow(int(target.get("hwnd") or 0)):
-            win = _wait_for_target_focus_window(target, timeout_sec=5.0)
+        # 平台目标与“测试聚焦”共用唯一的窗口解析路径，禁止仅凭进程名
+        # 或模糊标题认领窗口，避免多账号/多窗口串台。
+        win, resolve_error = _resolve_platform_target_window(
+            target,
+            allow_auto_open=True,
+            launch_timeout_sec=15.0,
+        )
+        if not win:
+            return {"ok": False, "error": resolve_error}
     else:
         if target_hwnd and user32.IsWindow(target_hwnd):
             for w in gw.getAllWindows():
@@ -1823,31 +1874,28 @@ def inject_to_native_target(
         if not win and proc_name:
             win = find_window_by_aliases((win_title,), (proc_name,))
 
-    if not win:
+    if not platform_target and not win:
         if not _launch_target_browser(target):
             return {"ok": False, "error": f"未找到目标窗口且无法打开浏览器: {win_title}"}
         deadline = time.time() + 15
         while time.time() < deadline and not win:
             time.sleep(0.5)
-            if platform_target:
-                win = _find_target_focus_window(target, gw.getAllWindows())
-            else:
-                for candidate in gw.getAllWindows():
-                    if not candidate.title or not candidate.title.strip():
-                        continue
-                    # 新窗口标题可能尚未恢复原页面标题；优先精确旧标题，
-                    # 其次只接受同一浏览器进程，避免拿其它平台窗口串台。
-                    if win_title and win_title.lower() in candidate.title.lower():
-                        win = candidate
-                        break
-                    if proc_name:
-                        try:
-                            from inject_to_ide import _window_process_name
-                            if _window_process_name(candidate) == proc_name.lower():
-                                win = candidate
-                                break
-                        except Exception:
-                            pass
+            for candidate in gw.getAllWindows():
+                if not candidate.title or not candidate.title.strip():
+                    continue
+                # 新窗口标题可能尚未恢复原页面标题；优先精确旧标题，
+                # 其次只接受同一浏览器进程，避免拿其它平台窗口串台。
+                if win_title and win_title.lower() in candidate.title.lower():
+                    win = candidate
+                    break
+                if proc_name:
+                    try:
+                        from inject_to_ide import _window_process_name
+                        if _window_process_name(candidate) == proc_name.lower():
+                            win = candidate
+                            break
+                    except Exception:
+                        pass
         if not win:
             return {"ok": False, "error": "浏览器已启动但页面窗口尚未找到，请稍后重试"}
 
@@ -2094,28 +2142,16 @@ def test_focus_web_target(target: Dict[str, Any]) -> Dict[str, Any]:
     win_title = target.get("window_title") or target.get("name") or ""
     proc_name = target.get("process_name") or ""
 
-    win = None
-    user32 = ctypes.windll.user32
-    win = _find_target_focus_window(target, gw.getAllWindows())
-    if not win and target.get("hwnd") and user32.IsWindow(int(target.get("hwnd") or 0)):
-        # 已有标定窗口但页面标题正在切换时，先等它完成导航，禁止重复启动窗口。
-        win = _wait_for_target_focus_window(target, timeout_sec=5.0)
-
+    # 与真实图文派发共用同一目标窗口解析；测试只在此基础上执行聚焦
+    # 点击，避免“平台设置测试一个窗口、工作台派发另一个窗口”。
+    win, resolve_error = _resolve_platform_target_window(
+        target,
+        allow_auto_open=allow_auto_open,
+        launch_timeout_sec=10.0,
+    )
     if not win:
-        if not allow_auto_open:
-            return {"ok": False, "error": "目标账号页面未打开或页面不匹配；请先点击“打开页面”，等待加载后再测试聚焦"}
-        if not _launch_target_browser(target):
-            return {"ok": False, "error": f"未找到匹配的目标页面且无法打开浏览器: {win_title}"}
-        deadline = time.time() + 10
-        while time.time() < deadline and not win:
-            time.sleep(0.5)
-            win = _find_target_focus_window(target, gw.getAllWindows())
-        if not win:
-            return {"ok": False, "error": "已打开浏览器，但没有捕获到匹配的目标页面；请先确认页面地址"}
+        return {"ok": False, "error": resolve_error}
 
-    # 页面标题回退找到新 HWND 后，把本次调用中的目标句柄同步为当前窗口，
-    # 由路由在测试成功后持久化，避免下次继续使用已失效的旧句柄。
-    target["hwnd"] = int(win._hWnd)
     activate_window(win)
     time.sleep(0.3)
     hwnd = win._hWnd

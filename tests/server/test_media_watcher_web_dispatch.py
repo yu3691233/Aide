@@ -49,6 +49,35 @@ class EditControl:
 
 
 class MediaWatcherWebDispatchTests(unittest.TestCase):
+    def test_profile_match_fails_closed_for_another_dreamina_profile(self):
+        def set_pid(_hwnd, pid_ptr):
+            pid_ptr._obj.value = 23172
+
+        fake_user32 = SimpleNamespace(GetWindowThreadProcessId=set_pid)
+        fake_process = SimpleNamespace(cmdline=lambda: [
+            "chrome.exe",
+            "--remote-debugging-port=9225",
+            "--profile-directory=Profile 11",
+        ])
+        fake_auto = SimpleNamespace(ControlFromHandle=Mock(side_effect=RuntimeError("no UIA title")))
+        target = {
+            "browser_profile_directory": "Profile 9",
+            "cdp_port": 9231,
+            "account_email": "9920118@gmail.com",
+        }
+
+        with patch.dict(sys.modules, {"uiautomation": fake_auto}), patch.object(
+            media_watcher.ctypes,
+            "windll",
+            SimpleNamespace(user32=fake_user32),
+        ), patch.object(media_watcher.psutil, "Process", return_value=fake_process):
+            self.assertFalse(media_watcher._target_window_matches_profile(target, 460440))
+            self.assertTrue(media_watcher._target_window_matches_profile({
+                **target,
+                "browser_profile_directory": "Profile 11",
+                "cdp_port": 9225,
+            }, 460440))
+
     def test_launcher_uses_saved_cdp_port_and_portable_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             chrome_dir = Path(tmp) / "Chrome"
