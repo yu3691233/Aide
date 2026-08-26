@@ -399,6 +399,15 @@ def _write_web_targets(data):
 @misc_bp.route('/api/web-targets', methods=['GET'])
 def api_get_web_targets():
     targets = _read_web_targets()
+    try:
+        from web_target_quota import apply_daily_generation_quota
+        changed = False
+        for target in targets:
+            changed = apply_daily_generation_quota(target) or changed
+        if changed:
+            _write_web_targets(targets)
+    except Exception:
+        pass
     return jsonify({"ok": True, "targets": targets})
 
 
@@ -569,6 +578,12 @@ def api_register_web_target():
             browser_hint = str(target.get("process_name") or "").lower()
             browser_name = "360" if "360" in browser_hint else ""
             target["name"] = f"Google Gemini{f' ({browser_name})' if browser_name else ''}"
+    except Exception:
+        pass
+
+    try:
+        from web_target_quota import apply_daily_generation_quota
+        apply_daily_generation_quota(target)
     except Exception:
         pass
 

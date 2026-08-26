@@ -74,6 +74,11 @@ def _increment_target_daily_count(target_id: str) -> int:
                 t["daily_count"] = new_count
                 t["count_date"] = today_str
                 t["last_injected_at"] = time.strftime("%H:%M:%S")
+                try:
+                    from web_target_quota import apply_daily_generation_quota
+                    apply_daily_generation_quota(t, today=today_str)
+                except Exception:
+                    pass
                 break
         _write_web_targets(targets)
         return new_count
