@@ -1798,6 +1798,7 @@ def inject_to_native_target(
 
     platform_id = str(target.get("platform_id") or target.get("platform_config_id") or "").lower()
     model_label = str(target.get("model_web_label") or "").strip()
+    is_360 = "360" in str(target.get("process_name") or "").lower()
     if "jimeng" in platform_id and model_label:
         try:
             from cdp_browser import prepare_jimeng_video_dispatch
@@ -1809,12 +1810,11 @@ def inject_to_native_target(
             )
         except Exception as exc:
             prepared = {"ok": False, "error": str(exc)}
-        if not prepared.get("ok"):
+        if not prepared.get("ok") and not is_360:
             return {"ok": False, "error": prepared.get("error") or "无法确认即梦模型与参考模式"}
 
     platform_target = bool(target.get("platform_config_id"))
     focus_strategy = str(target.get("focus_strategy") or "auto").lower()
-    is_360 = "360" in str(target.get("process_name") or "").lower()
     physical_mode = not platform_target or focus_strategy == "physical" or (focus_strategy == "auto" and is_360)
     ordered_image_paths = []
     for candidate in list(image_paths or []) + ([image_path] if image_path else []):
