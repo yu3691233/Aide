@@ -450,6 +450,11 @@ def api_open_web_target_page():
     """打开目标平台页面，不执行聚焦或输入测试文字。"""
     payload = request.get_json(silent=True) or {}
     target = dict(payload.get("target") or payload)
+    target_id = str(payload.get("target_id") or payload.get("id") or target.get("id") or "").strip()
+    if target_id:
+        stored = next((t for t in _read_web_targets() if t.get("id") == target_id), None)
+        if stored:
+            target = {**stored, **target}
     try:
         from media_watcher import open_target_page
         return jsonify(open_target_page(target))
