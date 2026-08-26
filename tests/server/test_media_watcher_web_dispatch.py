@@ -309,6 +309,90 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
         )
         robust_copy.assert_called_once_with("shot prompt")
 
+    def test_jimeng_physical_dispatch_requires_prompt_readback_and_clicks_submit(self):
+        send_key = Mock()
+        robust_copy = Mock()
+        fake_inject = SimpleNamespace(
+            robust_copy=robust_copy,
+            _send_key_combination=send_key,
+            activate_window=lambda _window: True,
+            find_window_by_aliases=lambda *_args: None,
+        )
+        fake_window = SimpleNamespace(_hWnd=123, title="即梦 - 360极速浏览器X")
+        fake_user32 = SimpleNamespace()
+        focus_click = Mock(return_value={"ok": True})
+        target = {
+            "id": "jimeng-1",
+            "hwnd": 123,
+            "platform_config_id": "jimeng",
+            "platform_id": "jimeng",
+            "focus_strategy": "auto",
+            "window_title": "即梦",
+            "process_name": "360chromex.exe",
+            "cdp_port": 9275,
+            "launch_url": "https://jimeng.jianying.com/ai-tool/home?type=video",
+            "model_web_label": "Seedance 1.0 Pro Fast",
+        }
+        with patch.dict(
+            sys.modules,
+            {
+                "pyautogui": SimpleNamespace(),
+                "pygetwindow": SimpleNamespace(getAllWindows=lambda: [fake_window]),
+                "inject_to_ide": fake_inject,
+                "cdp_browser": SimpleNamespace(
+                    prepare_jimeng_video_dispatch=lambda *_args: {"ok": True},
+                    upload_jimeng_references=lambda *_args: {"ok": True},
+                    read_prompt_value=lambda *_args: "shot prompt",
+                    click_jimeng_submit=lambda *_args: {"ok": True},
+                ),
+            },
+        ), patch.object(
+            media_watcher,
+            "_find_target_focus_window",
+            return_value=fake_window,
+        ), patch.object(
+            media_watcher,
+            "_wait_for_target_page",
+            return_value=True,
+        ), patch.object(
+            media_watcher,
+            "_physical_focus_click",
+            new=focus_click,
+        ), patch.object(
+            media_watcher,
+            "set_image_to_clipboard",
+            return_value=True,
+        ), patch.object(
+            media_watcher,
+            "_increment_target_daily_count",
+            return_value=1,
+        ), patch.object(
+            media_watcher.os.path,
+            "exists",
+            return_value=True,
+        ), patch.object(
+            media_watcher.time,
+            "sleep",
+        ), patch.object(
+            media_watcher.ctypes,
+            "windll",
+            SimpleNamespace(user32=fake_user32),
+        ):
+            result = media_watcher.inject_to_native_target(
+                target,
+                prompt="shot prompt",
+                image_path="C:/shot.png",
+                auto_send=True,
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["details"]["prompt_readback_verified"])
+        self.assertEqual("cdp_file_input", result["details"]["reference_upload_method"])
+        self.assertEqual(
+            ["INJECT", "INJECT-PROMPT"],
+            [call.kwargs["log_prefix"] for call in focus_click.call_args_list],
+        )
+
     def test_dreamina_auto_focus_test_uses_dispatch_coordinate_path(self):
         fake_window = SimpleNamespace(_hWnd=123, title="Dreamina - Google Chrome")
         fake_inject = SimpleNamespace(

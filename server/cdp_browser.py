@@ -319,6 +319,120 @@ def inject_prompt(port: int, url: str, text: str) -> bool:
     return evaluate(page, expression) is True
 
 
+def read_prompt_value(port: int, url: str) -> str:
+    """Read the visible prompt editor value from the configured platform page."""
+    page = wait_for_page(port, urlparse_host(url), timeout=3.0)
+    profile = profile_for_url(url)
+    if not page or not profile:
+        return ""
+    selectors = json.dumps(list(profile.get("prompt_selectors") or []), ensure_ascii=False)
+    expression = f"""(() => {{
+      const selectors = {selectors};
+      const visible = (node) => {{
+        if (!(node instanceof HTMLElement)) return false;
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+      }};
+      let best = '';
+      for (const selector of selectors) {{
+        let nodes = [];
+        try {{ nodes = [...document.querySelectorAll(selector)]; }} catch (_) {{ continue; }}
+        for (const node of nodes) {{
+          if (!visible(node)) continue;
+          const value = String(node.value ?? node.textContent ?? '');
+          if (value.length > best.length) best = value;
+        }}
+      }}
+      return best;
+    }})()"""
+    try:
+        result = evaluate(page, expression, timeout=3.0)
+        return result if isinstance(result, str) else ""
+    except Exception:
+        return ""
+
+
+def click_jimeng_submit(port: int, url: str) -> Dict[str, Any]:
+    """Click the visible, enabled Jimeng video submit button."""
+    page = wait_for_page(port, urlparse_host(url), timeout=3.0)
+    if not page:
+        return {"ok": False, "error": "未找到即梦页面的 CDP 会话"}
+    expression = """(() => {
+      const visible = (node) => {
+        if (!(node instanceof HTMLElement)) return false;
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      const candidates = [...document.querySelectorAll(
+        "button[class*='submit-button'], button[type='submit'], button"
+      )].filter((node) => visible(node) && !node.disabled && !node.getAttribute('aria-disabled')
+        && !String(node.className).includes('collapsed'));
+      const submit = candidates.find((node) => String(node.className).includes('submit-button')) || candidates.find((node) => {
+        const label = (node.getAttribute('aria-label') || node.textContent || '').trim().toLowerCase();
+        return /生成|提交|generate|submit|create/.test(label);
+      });
+      if (!submit) return {ok:false, error:'未找到可用的即梦生成按钮'};
+      submit.click();
+      return {ok:true, button_class:String(submit.className || ''), button_label:(submit.getAttribute('aria-label') || submit.textContent || '').trim()};
+    })()"""
+    try:
+        result = evaluate(page, expression, timeout=3.0)
+        return result if isinstance(result, dict) else {"ok": False, "error": "即梦生成按钮点击未返回结果"}
+    except Exception as exc:
+        return {"ok": False, "error": f"点击即梦生成按钮失败: {exc}"}
+
+
+def upload_jimeng_references(port: int, url: str, image_paths: list[str]) -> Dict[str, Any]:
+    """Upload Jimeng references through the main form's file inputs via CDP."""
+    page = wait_for_page(port, urlparse_host(url), timeout=3.0)
+    paths = [str(item) for item in image_paths if str(item).strip()]
+    if not page or not paths:
+        return {"ok": False, "error": "即梦页面或参考图路径不可用"}
+    if not all(os.path.isfile(item) for item in paths):
+        return {"ok": False, "error": "即梦参考图文件不存在"}
+    try:
+        import websocket
+        ws = websocket.create_connection(page["webSocketDebuggerUrl"], timeout=5.0, suppress_origin=True)
+        next_id = 0
+
+        def command(method: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+            nonlocal next_id
+            next_id += 1
+            ws.send(json.dumps({"id": next_id, "method": method, "params": params or {}}))
+            while True:
+                result = json.loads(ws.recv())
+                if result.get("id") != next_id:
+                    continue
+                if result.get("error"):
+                    raise RuntimeError(str(result["error"]))
+                return result.get("result") or {}
+
+        root = command("DOM.getDocument", {"depth": 1}).get("root") or {}
+        node_ids = command("DOM.querySelectorAll", {
+            "nodeId": int(root.get("nodeId") or 0),
+            "selector": "input[type=file]",
+        }).get("nodeIds") or []
+        if len(node_ids) < len(paths):
+            return {"ok": False, "error": "即梦主表单未找到足够的参考图控件"}
+        # DOM order is stable here: the first two inputs are the expanded
+        # 首帧/尾帧 group, followed by the collapsed responsive duplicate.
+        for node_id, path in zip(node_ids[:len(paths)], paths):
+            command("DOM.setFileInputFiles", {
+                "nodeId": int(node_id),
+                "files": [str(Path(path).resolve())],
+            })
+        return {"ok": True, "uploaded_count": len(paths)}
+    except Exception as exc:
+        return {"ok": False, "error": f"即梦参考图上传失败: {exc}"}
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+
 def prepare_jimeng_video_dispatch(
     port: int,
     url: str,

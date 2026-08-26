@@ -1354,23 +1354,46 @@ def _monitor_coordinate_key(hwnd: int) -> str:
 
 def _coordinate_profile_for(target: Dict[str, Any], hwnd: int, *, viewport: bool = False) -> Dict[str, Any]:
     """Choose the current monitor profile, falling back to legacy target fields."""
+    reference = target.get("coordinate_reference")
+    if not isinstance(reference, dict):
+        reference = {}
     profiles = target.get("coordinate_profiles")
     profile = {}
     current_profile = False
     if isinstance(profiles, dict):
         key = _monitor_coordinate_key(hwnd)
-        profile = profiles.get(key) or profiles.get("default") or {}
+        profile = profiles.get(key) or {}
         current_profile = bool(profiles.get(key))
+        # A target calibrated before monitor identity was available may carry
+        # a tiny legacy `default` profile alongside the real monitor profile.
+        # Falling back to that record can scale a normal 500px margin from a
+        # 39px client height into tens of thousands of pixels. Prefer the
+        # calibration's recorded monitor, then the largest plausible profile,
+        # and only then use the legacy default.
+        if not profile:
+            reference_key = str(reference.get("monitor_key") or "").strip()
+            profile = profiles.get(reference_key) or {}
+        if not profile:
+            plausible = [
+                value for value in profiles.values()
+                if isinstance(value, dict)
+                and float(value.get("client_width") or 0) >= 500
+                and float(value.get("client_height") or 0) >= 300
+            ]
+            if plausible:
+                profile = max(
+                    plausible,
+                    key=lambda value: float(value.get("client_width") or 0)
+                    * float(value.get("client_height") or 0),
+                )
+        if not profile:
+            profile = profiles.get("default") or {}
         if not profile and len(profiles) == 1:
             # A profile captured before monitor identity was available is still
             # safer than treating its pixel margins as native pixels.
             profile = next(iter(profiles.values())) or {}
     if not isinstance(profile, dict):
         profile = {}
-
-    reference = target.get("coordinate_reference")
-    if not isinstance(reference, dict):
-        reference = {}
 
     result = dict(profile)
     for field in _COORDINATE_PROFILE_FIELDS:
@@ -1737,6 +1760,8 @@ def inject_to_native_target(
     if len(ordered_image_paths) > 1:
         physical_mode = True
 
+    jimeng_cdp_upload = False
+
     # Dreamina 当前页面的参考图上传控件并不稳定地暴露给 UIA；带图派发
     # 最终仍会回退到剪贴板 + 物理坐标。因此 auto 模式必须从一开始就
     # 复用标定坐标，保证平台设置里的测试聚焦与实际带图派发完全同路。
@@ -1907,17 +1932,35 @@ def inject_to_native_target(
 
     VK_CONTROL, VK_V = 0x11, 0x56
 
-    # 3. 贴图
-    for index, current_image_path in enumerate(ordered_image_paths):
-        if not os.path.exists(current_image_path):
-            return {"ok": False, "error": f"第 {index + 1} 张参考图不存在: {current_image_path}"}
-        print(f"[INJECT] Pasting reference image {index + 1}/{len(ordered_image_paths)}: {current_image_path}", flush=True)
-        set_image_to_clipboard(current_image_path)
-        time.sleep(0.15)
-        _send_key_combination(VK_CONTROL, VK_V)
-        time.sleep(1.2)
+    # 3. 贴图。即梦主表单提供了稳定的文件控件；优先用 CDP 语义上传，
+    # 避免图片粘贴后页面异步重绘导致焦点回到错误编辑器。其它平台保留
+    # 原有剪贴板协议。
+    if "jimeng" in platform_id and target.get("cdp_port") and ordered_image_paths:
+        try:
+            from cdp_browser import upload_jimeng_references
+            upload_result = upload_jimeng_references(
+                int(target.get("cdp_port") or 0),
+                _target_launch_url(target),
+                ordered_image_paths,
+            )
+        except Exception as exc:
+            upload_result = {"ok": False, "error": str(exc)}
+        if not upload_result.get("ok"):
+            return {"ok": False, "error": upload_result.get("error") or "即梦参考图上传失败"}
+        jimeng_cdp_upload = True
+        time.sleep(1.0)
+    else:
+        for index, current_image_path in enumerate(ordered_image_paths):
+            if not os.path.exists(current_image_path):
+                return {"ok": False, "error": f"第 {index + 1} 张参考图不存在: {current_image_path}"}
+            print(f"[INJECT] Pasting reference image {index + 1}/{len(ordered_image_paths)}: {current_image_path}", flush=True)
+            set_image_to_clipboard(current_image_path)
+            time.sleep(0.15)
+            _send_key_combination(VK_CONTROL, VK_V)
+            time.sleep(1.2)
 
     # 4. 填词
+    prompt_readback_verified = False
     if prompt:
         # 即梦在接收图片后会异步重绘提示词编辑器；这一步会让原来的
         # 物理焦点失效。若直接 Ctrl+V，提示词可能被粘到浏览器页面，
@@ -1945,9 +1988,54 @@ def inject_to_native_target(
         _send_key_combination(VK_CONTROL, VK_V)
         time.sleep(0.35)
 
+        # 360 即梦的物理坐标路径无法从键盘 API 得知焦点是否仍在
+        # 编辑器。图片上传会异步重绘页面，若坐标落在页面其它区域，
+        # 旧实现仍会返回成功并累加 daily_count。使用同一 CDP 页面回读
+        # 可见编辑器，只有全文一致才允许后续提交。
+        if physical_mode and "jimeng" in platform_id and target.get("cdp_port"):
+            try:
+                from cdp_browser import read_prompt_value
+                expected = str(prompt)
+                actual = ""
+                deadline = time.time() + 4.0
+                while time.time() < deadline:
+                    actual = read_prompt_value(
+                        int(target.get("cdp_port") or 0),
+                        _target_launch_url(target),
+                    )
+                    if actual == expected:
+                        prompt_readback_verified = True
+                        break
+                    time.sleep(0.25)
+                if not prompt_readback_verified:
+                    return {
+                        "ok": False,
+                        "error": "参考图已上传，但即梦提示词未回读确认，已停止提交",
+                        "details": {"prompt_readback": actual[:120], "prompt_length": len(expected)},
+                    }
+            except Exception as exc:
+                return {"ok": False, "error": f"即梦提示词回读失败，已停止提交: {exc}"}
+
     if auto_send:
-        _send_key_combination(0x0D)
-        time.sleep(0.35)
+        if "jimeng" in platform_id and target.get("cdp_port"):
+            try:
+                from cdp_browser import click_jimeng_submit
+                submitted = click_jimeng_submit(
+                    int(target.get("cdp_port") or 0),
+                    _target_launch_url(target),
+                )
+            except Exception as exc:
+                submitted = {"ok": False, "error": str(exc)}
+            if not submitted.get("ok"):
+                return {
+                    "ok": False,
+                    "error": submitted.get("error") or "即梦生成按钮不可用，已停止提交",
+                    "details": {"prompt_readback_verified": prompt_readback_verified},
+                }
+            time.sleep(0.5)
+        else:
+            _send_key_combination(0x0D)
+            time.sleep(0.35)
 
     # 自动累加当天生成计数
     cur_count = _increment_target_daily_count(target.get("id", ""))
@@ -1955,7 +2043,12 @@ def inject_to_native_target(
         "ok": True,
         "message": f"已成功注入图文{'并发送' if auto_send else ''}到目标窗口！(今日已生成 {cur_count} 次)",
         "daily_count": cur_count,
-        "details": {"auto_send": bool(auto_send), "reference_image_count": len(ordered_image_paths)},
+        "details": {
+            "auto_send": bool(auto_send),
+            "reference_image_count": len(ordered_image_paths),
+            "reference_upload_method": "cdp_file_input" if jimeng_cdp_upload else "clipboard",
+            "prompt_readback_verified": prompt_readback_verified,
+        },
     }
 
 
