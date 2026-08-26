@@ -211,22 +211,33 @@ def _run_harvest_job(
                 # CDP only when the port is actually reachable; otherwise the
                 # account-bound extension observes the same DOM without a
                 # global browser restart.
-                if _page_for_target(bound_target, timeout=0.4):
-                    result = capture_video_from_page(
-                        bound_target,
-                        {**rule, "mode": mode},
-                        target_path,
-                        timeout=timeout_sec,
-                        cancel_event=cancel_event,
-                    )
-                else:
-                    result = _capture_video_via_bound_extension(
-                        bound_target,
-                        {**rule, "mode": mode},
-                        target_path,
-                        timeout_sec,
-                        cancel_event,
-                    )
+               if _page_for_target(bound_target, timeout=0.4):
+                   result = capture_video_from_page(
+                       bound_target,
+                       {**rule, "mode": mode},
+                       target_path,
+                       timeout=timeout_sec,
+                       cancel_event=cancel_event,
+                   )
+               else:
+                   result = _capture_video_via_bound_extension(
+                       bound_target,
+                       {**rule, "mode": mode},
+                       target_path,
+                       timeout_sec,
+                       cancel_event,
+                   )
+               if not result.get("ok"):
+                   fallback_mode = str(rule.get("fallback_mode") or "")
+                   if fallback_mode == "download_directory":
+                       result = media_watcher.watch_and_harvest_download(
+                           target_path=target_path,
+                           timeout_sec=timeout_sec,
+                           min_mtime=min_mtime,
+                           custom_dir=custom_dir,
+                           cancel_event=cancel_event,
+                           extensions=(".mp4", ".mov", ".webm"),
+                       )
         elif mode == "download_button":
             from cdp_browser import click_download_buttons
             click_result = click_download_buttons(target or {}, list(rule.get("download_selectors") or []), timeout=min(timeout_sec, 8))
