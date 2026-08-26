@@ -1472,22 +1472,12 @@ def _scaled_coordinate_settings(target: Dict[str, Any], hwnd: int, current_w: in
 
     offset_x = profile.get("offset_x")
     offset_y = profile.get("offset_y")
-    mode_x = profile.get("coord_mode_x") or "percent"
-    mode_y = profile.get("coord_mode_y") or "percent"
     try:
-        # 边距模式 (margin) 表示距离窗口边缘的固定像素距离（如顶部导航栏高度+输入框固定上边距），
-        # 在同显示器窗口缩放或全屏/窗口模式切换时不应随窗口高度被等比压缩，否则窗口变小时点击会向上漂移。
-        if mode_x == "margin":
-            offset_x = float(offset_x or 0) * (scale_x if not profile.get("_profile_current_monitor") else 1.0)
-        else:
-            offset_x = float(offset_x or 0) * scale_x
+        offset_x = float(offset_x or 0) * scale_x
     except (TypeError, ValueError):
         offset_x = 0.0
     try:
-        if mode_y == "margin":
-            offset_y = float(offset_y or 0) * (scale_y if not profile.get("_profile_current_monitor") else 1.0)
-        else:
-            offset_y = float(offset_y or 0) * scale_y
+        offset_y = float(offset_y or 0) * scale_y
     except (TypeError, ValueError):
         offset_y = 0.0
     profile["offset_x_scaled"] = offset_x
