@@ -636,8 +636,12 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
             import pyperclip
             user32 = ctypes.windll.user32
             if user32.IsWindow(hwnd):
-                user32.ShowWindow(hwnd, 9)
-                user32.SetForegroundWindow(hwnd)
+                from inject_to_ide import _bring_window_to_foreground
+                if user32.IsIconic(hwnd):
+                    user32.ShowWindow(hwnd, 9)
+                else:
+                    user32.ShowWindow(hwnd, 5)
+                _bring_window_to_foreground(hwnd, user32=user32)
                 deadline = time.time() + 1.0
                 while time.time() < deadline and int(user32.GetForegroundWindow() or 0) != hwnd:
                     time.sleep(0.05)
