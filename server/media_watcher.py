@@ -1836,27 +1836,20 @@ def inject_to_native_target(
 
     jimeng_cdp_upload = False
 
-    # Dreamina 当前页面的参考图上传控件并不稳定地暴露给 UIA；带图派发
-    # 最终仍会回退到剪贴板 + 物理坐标。因此 auto 模式必须从一开始就
-    # 复用标定坐标，保证平台设置里的测试聚焦与实际带图派发完全同路。
-    is_dreamina = platform_id == "dreamina"
-    if is_dreamina and ordered_image_paths and focus_strategy == "auto":
-        physical_mode = True
-        print("[INJECT] Dreamina 带参考图派发使用已标定的物理坐标路径", flush=True)
-
     # 实际派发必须遵守平台设置里的聚焦策略：语义模式复用测试聚焦的
-    # UIA/扩展路径；物理模式以及 auto 的物理回退则继续走下方统一坐标路径。
-    # 360 页面没有稳定的 UIA 网页控件，测试聚焦的 auto 模式同样以物理坐标为准。
+    # 扩展/UIA 语义路径；物理模式以及 auto 的物理回退则继续走下方统一坐标路径。
     if platform_target and not physical_mode:
-        if is_360:
-            result = dispatch_via_web_extension(
-                target,
-                prompt=prompt,
-                image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
-                action="inject_and_send" if auto_send else "inject",
-                allow_auto_open=True,
-            )
-        else:
+        # 优先尝试通过浏览器扩展执行 DOM 级免坐标注入（免疫所有分辨率、缩放比与重启漂移）
+        result = dispatch_via_web_extension(
+            target,
+            prompt=prompt,
+            image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
+            action="inject_and_send" if auto_send else "inject",
+            allow_auto_open=True,
+            timeout_sec=4.0,
+        )
+        if not result.get("ok") and not is_360:
+            # 扩展未连接时回退 Windows UIA 无障碍语义聚焦
             result = dispatch_via_web_accessibility(
                 target,
                 prompt=prompt,
