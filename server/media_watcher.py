@@ -306,31 +306,24 @@ def _launch_target_browser(target: Dict[str, Any], target_id: Optional[str] = No
     if not url:
         return False
     executable = target.get("browser_executable") or target.get("process_name") or "chrome.exe"
+    is_360 = "360" in str(executable).lower() or "360" in str(target.get("process_name") or "").lower()
     args = [str(executable), "--new-window"]
-    cdp_port = target.get("cdp_port")
-    if cdp_port:
-        try:
-            args.append(f"--remote-debugging-port={int(cdp_port)}")
-        except (TypeError, ValueError):
-            pass
-    extension_dir = Path(__file__).resolve().parent.parent / "tools" / "component-locator" / "locator-extension"
-    if extension_dir.is_dir():
-        args.append(f"--load-extension={extension_dir}")
-    user_data = str(target.get("browser_user_data_dir") or "").strip()
-    # 便携版 360 浏览器常把 User Data 放在 Chrome 目录下，标定时却拿不到
-    # --user-data-dir。只在目录真实存在时补全，确保重新打开的仍是原账号实例。
-    if not user_data:
-        try:
-            portable_user_data = Path(str(executable)).resolve().parent.parent / "User Data"
-            if portable_user_data.is_dir():
-                user_data = str(portable_user_data)
-        except Exception:
-            pass
-    profile = str(target.get("browser_profile_directory") or "").strip()
-    if user_data:
-        args.append(f"--user-data-dir={user_data}")
-    if profile:
-        args.append(f"--profile-directory={profile}")
+    if not is_360:
+        cdp_port = target.get("cdp_port")
+        if cdp_port:
+            try:
+                args.append(f"--remote-debugging-port={int(cdp_port)}")
+            except (TypeError, ValueError):
+                pass
+        extension_dir = Path(__file__).resolve().parent.parent / "tools" / "component-locator" / "locator-extension"
+        if extension_dir.is_dir():
+            args.append(f"--load-extension={extension_dir}")
+        user_data = str(target.get("browser_user_data_dir") or "").strip()
+        profile = str(target.get("browser_profile_directory") or "").strip()
+        if user_data:
+            args.append(f"--user-data-dir={user_data}")
+        if profile:
+            args.append(f"--profile-directory={profile}")
     args.append(url)
     try:
         subprocess.Popen(args)
