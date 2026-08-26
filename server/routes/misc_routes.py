@@ -702,6 +702,16 @@ def api_inject_to_target():
             image_paths=image_paths,
             auto_send=auto_send,
         )
+        # 与测试聚焦保持一致：若派发期间按账号配置找到并使用了新窗口，
+        # 立即持久化 HWND，避免下一次按同标题在多个 Dreamina 窗口间串台。
+        if res.get("ok") and target_id:
+            resolved_hwnd = int((res.get("details") or {}).get("resolved_hwnd") or target.get("hwnd") or 0)
+            if resolved_hwnd:
+                targets = _read_web_targets()
+                stored_target = next((item for item in targets if item.get("id") == target_id), None)
+                if stored_target is not None and int(stored_target.get("hwnd") or 0) != resolved_hwnd:
+                    stored_target["hwnd"] = resolved_hwnd
+                    _write_web_targets(targets)
         return jsonify(res)
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500

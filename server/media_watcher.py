@@ -1877,6 +1877,11 @@ def inject_to_native_target(
     time.sleep(0.4)
     user32 = ctypes.windll.user32
     hwnd = win._hWnd
+    # 页面打开后浏览器可能创建了新的顶层窗口；测试聚焦路径会回写
+    # 新 HWND，视频派发也必须保持相同语义，否则平台设置与分镜工作台
+    # 会分别命中旧句柄和同标题的另一个账号窗口。
+    if platform_target:
+        target["hwnd"] = int(hwnd)
 
     dom_focused = False
     if platform_target and not physical_mode:
@@ -2048,6 +2053,7 @@ def inject_to_native_target(
             "reference_image_count": len(ordered_image_paths),
             "reference_upload_method": "cdp_file_input" if jimeng_cdp_upload else "clipboard",
             "prompt_readback_verified": prompt_readback_verified,
+            "resolved_hwnd": int(hwnd) if hwnd else 0,
         },
     }
 
