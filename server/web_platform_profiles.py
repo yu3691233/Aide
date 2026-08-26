@@ -32,6 +32,16 @@ PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
         "duration_min_sec": 0,
         "duration_max_sec": 0,
         "duration_control": "unsupported",
+        "harvest_defaults": {
+            "mode": "download_directory",
+            "video_selectors": ("video",),
+            "video_url_attribute": "currentSrc",
+            "fetch_mode": "server",
+            "download_selectors": (),
+            "resource_url_patterns": (),
+            "wait_timeout_sec": 120,
+            "settle_ms": 1500,
+        },
     },
     "jimeng": {
         "domains": ("jimeng.jianying.com", "jimeng.com"),
@@ -58,6 +68,16 @@ PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
         "duration_min_sec": 5,
         "duration_max_sec": 10,
         "duration_control": "manual",
+        "harvest_defaults": {
+            "mode": "video_src",
+            "video_selectors": ("video",),
+            "video_url_attribute": "currentSrc",
+            "fetch_mode": "server",
+            "download_selectors": (),
+            "resource_url_patterns": ("mime_type=video_mp4", "vlabvod.com", "/video/"),
+            "wait_timeout_sec": 180,
+            "settle_ms": 1200,
+        },
     },
     "flow": {
         "domains": ("labs.google", "labs.google.com"),
@@ -77,6 +97,16 @@ PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
         "duration_min_sec": 4,
         "duration_max_sec": 10,
         "duration_control": "prompt",
+        "harvest_defaults": {
+            "mode": "video_src",
+            "video_selectors": ("video",),
+            "video_url_attribute": "currentSrc",
+            "fetch_mode": "browser_download",
+            "download_selectors": (),
+            "resource_url_patterns": ("/fx/api/trpc/media.getMediaUrlRedirect",),
+            "wait_timeout_sec": 180,
+            "settle_ms": 1500,
+        },
     },
     "dreamina": {
         "domains": ("dreamina.capcut.com", "dreamina.com"),
@@ -92,6 +122,16 @@ PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
         "duration_min_sec": 5,
         "duration_max_sec": 5,
         "duration_control": "fixed",
+        "harvest_defaults": {
+            "mode": "video_src",
+            "video_selectors": ("video",),
+            "video_url_attribute": "currentSrc",
+            "fetch_mode": "server",
+            "download_selectors": (),
+            "resource_url_patterns": ("mime_type=video_mp4", "/video/"),
+            "wait_timeout_sec": 180,
+            "settle_ms": 1200,
+        },
     },
 }
 

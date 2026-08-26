@@ -1737,6 +1737,14 @@ def inject_to_native_target(
     if len(ordered_image_paths) > 1:
         physical_mode = True
 
+    # Dreamina 当前页面的参考图上传控件并不稳定地暴露给 UIA；带图派发
+    # 最终仍会回退到剪贴板 + 物理坐标。因此 auto 模式必须从一开始就
+    # 复用标定坐标，保证平台设置里的测试聚焦与实际带图派发完全同路。
+    is_dreamina = platform_id == "dreamina"
+    if is_dreamina and ordered_image_paths and focus_strategy == "auto":
+        physical_mode = True
+        print("[INJECT] Dreamina 带参考图派发使用已标定的物理坐标路径", flush=True)
+
     # 实际派发必须遵守平台设置里的聚焦策略：语义模式复用测试聚焦的
     # UIA/扩展路径；物理模式以及 auto 的物理回退则继续走下方统一坐标路径。
     # 360 页面没有稳定的 UIA 网页控件，测试聚焦的 auto 模式同样以物理坐标为准。
@@ -1911,10 +1919,31 @@ def inject_to_native_target(
 
     # 4. 填词
     if prompt:
+        # 即梦在接收图片后会异步重绘提示词编辑器；这一步会让原来的
+        # 物理焦点失效。若直接 Ctrl+V，提示词可能被粘到浏览器页面，
+        # 但派发仍会被误报为成功。上传完图片后必须重新点击标定的
+        # 提示词位置，再执行全选粘贴，确保替换的是编辑器内容。
+        if physical_mode and ordered_image_paths:
+            time.sleep(0.35)
+            prompt_focus_result = _physical_focus_click(
+                target,
+                hwnd,
+                log_prefix="INJECT-PROMPT",
+            )
+            if not prompt_focus_result.get("ok"):
+                return {
+                    "ok": False,
+                    "error": "参考图已上传，但提示词编辑器重新聚焦失败: "
+                    + str(prompt_focus_result.get("error") or "未知错误"),
+                }
+            time.sleep(0.2)
         print(f"[INJECT] Pasting prompt: {prompt[:30]}...", flush=True)
         robust_copy(prompt)
         time.sleep(0.15)
+        _send_key_combination(VK_CONTROL, 0x41)  # Ctrl+A，替换编辑器中可能残留的文本
+        time.sleep(0.1)
         _send_key_combination(VK_CONTROL, VK_V)
+        time.sleep(0.35)
 
     if auto_send:
         _send_key_combination(0x0D)
@@ -1999,6 +2028,13 @@ def test_focus_web_target(target: Dict[str, Any]) -> Dict[str, Any]:
     # 360 浏览器的 auto 模式与实际派发保持一致：不尝试 CDP/UIA，
     # 直接使用已测试过的物理坐标。否则 UIA 会扫描一个并不暴露网页控件
     # 的 360 窗口，长时间阻塞后才回退，表现为窗口反复调整并最终超时。
+    is_dreamina_browser = str(target.get("platform_config_id") or target.get("platform_id") or "").lower() == "dreamina"
+    if focus_strategy == "auto" and is_dreamina_browser:
+        # Dreamina 的带图实际派发使用物理坐标；测试聚焦也必须点击同一
+        # 坐标，否则“测试成功”只证明 UIA 找到了输入框，不能证明派发
+        # 时参考图上传后的真实点击位置正确。
+        return _physical_focus_click(target, hwnd, log_prefix="TEST-FOCUS")
+
     is_360_browser = "360" in str(target.get("process_name") or "").lower()
     if focus_strategy in {"auto", "semantic"} and target.get("platform_config_id") and not (focus_strategy == "auto" and is_360_browser):
         try:

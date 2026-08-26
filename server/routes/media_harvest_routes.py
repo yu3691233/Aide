@@ -112,6 +112,8 @@ def _run_harvest_job(
     min_mtime: Optional[float],
     custom_dir: Optional[str],
     cancel_event: threading.Event,
+    target: Optional[Dict[str, Any]],
+    harvest_rule: Optional[Dict[str, Any]],
 ) -> None:
     """后台线程入口：调用 ``watch_and_harvest_download`` 并把结果写回注册表。
 
@@ -130,14 +132,54 @@ def _run_harvest_job(
         if done_event is None:
             # 注册表里已经没有这个作业（容量压力下被回收），直接退出。
             return
-        result = media_watcher.watch_and_harvest_download(
-            target_path=target_path,
-            timeout_sec=timeout_sec,
-            min_mtime=min_mtime,
-            custom_dir=custom_dir,
-            cancel_event=cancel_event,
-            extensions=(".mp4", ".mov", ".webm"),
-        )
+        rule = dict(harvest_rule or {})
+        mode = str(rule.get("mode") or "download_directory")
+        if mode == "manual":
+            result = {"ok": False, "error": "当前平台配置为手动导入，不启动自动抓取"}
+        elif mode in {"video_src", "network_resource"}:
+            if str(rule.get("fetch_mode") or "server") == "browser_download":
+                from cdp_browser import browser_download_video_from_page
+                from pathlib import Path
+                browser_result = browser_download_video_from_page(
+                    target or {}, {**rule, "mode": mode}, filename=Path(target_path).name, timeout=timeout_sec
+                )
+                if not browser_result.get("ok"):
+                    result = browser_result
+                else:
+                    result = media_watcher.watch_and_harvest_download(
+                        target_path=target_path,
+                        timeout_sec=timeout_sec,
+                        min_mtime=min_mtime,
+                        custom_dir=custom_dir,
+                        cancel_event=cancel_event,
+                        extensions=(".mp4", ".mov", ".webm"),
+                    )
+            else:
+                from cdp_browser import capture_video_from_page
+                result = capture_video_from_page(target or {}, {**rule, "mode": mode}, target_path, timeout=timeout_sec, cancel_event=cancel_event)
+        elif mode == "download_button":
+            from cdp_browser import click_download_buttons
+            click_result = click_download_buttons(target or {}, list(rule.get("download_selectors") or []), timeout=min(timeout_sec, 8))
+            if not click_result.get("ok"):
+                result = click_result
+            else:
+                result = media_watcher.watch_and_harvest_download(
+                    target_path=target_path,
+                    timeout_sec=timeout_sec,
+                    min_mtime=min_mtime,
+                    custom_dir=custom_dir,
+                    cancel_event=cancel_event,
+                    extensions=(".mp4", ".mov", ".webm"),
+                )
+        else:
+            result = media_watcher.watch_and_harvest_download(
+                target_path=target_path,
+                timeout_sec=timeout_sec,
+                min_mtime=min_mtime,
+                custom_dir=custom_dir,
+                cancel_event=cancel_event,
+                extensions=(".mp4", ".mov", ".webm"),
+            )
     except Exception as exc:  # 只捕获 Exception，KeyboardInterrupt/SystemExit 仍会向上传播
         crashed = exc
         result = {"ok": False, "error": f"harvest crashed: {exc!r}"}
@@ -230,6 +272,9 @@ def api_media_harvest_start():
     if isinstance(custom_dir, str):
         custom_dir = custom_dir.strip() or None
 
+    target = payload.get("target") if isinstance(payload.get("target"), dict) else None
+    harvest_rule = payload.get("harvest_rule") if isinstance(payload.get("harvest_rule"), dict) else None
+
     job_id = uuid.uuid4().hex[:16]
     cancel_event = threading.Event()
     done_event = threading.Event()
@@ -255,7 +300,7 @@ def api_media_harvest_start():
 
     thread = threading.Thread(
         target=_run_harvest_job,
-        args=(job_id, target_path, timeout_sec, min_mtime, custom_dir, cancel_event),
+        args=(job_id, target_path, timeout_sec, min_mtime, custom_dir, cancel_event, target, harvest_rule),
         name=f"media-harvest-{job_id}",
         daemon=True,
     )

@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 import requests
@@ -65,6 +67,196 @@ def evaluate(page: Dict[str, Any], expression: str, timeout: float = 5.0) -> Any
                 return result.get("result", {}).get("result", {}).get("value")
     finally:
         ws.close()
+
+
+def _page_for_target(target: Dict[str, Any], timeout: float = 3.0) -> Optional[Dict[str, Any]]:
+    port = int(target.get("cdp_port") or 0)
+    if not port:
+        return None
+    launch_url = str(target.get("launch_url") or "")
+    return wait_for_page(port, url_part=urlparse_host(launch_url), timeout=timeout)
+
+
+def click_download_buttons(target: Dict[str, Any], selectors: list[str], timeout: float = 5.0) -> Dict[str, Any]:
+    """Click a configured platform download button in the target page."""
+    page = _page_for_target(target, timeout=timeout)
+    if not page:
+        return {"ok": False, "error": "未找到目标浏览器的 CDP 页面"}
+    selector_json = json.dumps([str(item) for item in selectors if str(item).strip()], ensure_ascii=False)
+    expression = f"""(() => {{
+      const selectors = {selector_json};
+      for (const selector of selectors) {{
+        const node = document.querySelector(selector);
+        if (node) {{ node.click(); return {{ok:true, selector}}; }}
+      }}
+      return {{ok:false, error:'未找到配置的下载按钮'}};
+    }})()"""
+    try:
+        result = evaluate(page, expression, timeout=timeout)
+        return result if isinstance(result, dict) else {"ok": False, "error": "下载按钮点击未返回结果"}
+    except Exception as exc:
+        return {"ok": False, "error": f"点击下载按钮失败: {exc}"}
+
+
+def capture_video_from_page(
+    target: Dict[str, Any],
+    rule: Dict[str, Any],
+    target_path: str,
+    timeout: float = 180.0,
+    cancel_event=None,
+) -> Dict[str, Any]:
+    """Read a generated video URL from the configured page and download it."""
+    page = _page_for_target(target, timeout=min(timeout, 8.0))
+    if not page:
+        return {"ok": False, "error": "未找到目标浏览器的 CDP 页面，无法读取视频地址"}
+
+    selectors = json.dumps(list(rule.get("video_selectors") or ["video"]), ensure_ascii=False)
+    patterns = json.dumps(list(rule.get("resource_url_patterns") or []), ensure_ascii=False)
+    attribute = json.dumps(str(rule.get("video_url_attribute") or "currentSrc"), ensure_ascii=False)
+    mode = json.dumps(str(rule.get("mode") or "video_src"), ensure_ascii=False)
+    try:
+        settle_ms = max(0, min(int(rule.get("settle_ms") or 0), 30000))
+    except (TypeError, ValueError):
+        settle_ms = 0
+    expression = f"""(async () => {{
+      const selectors = {selectors};
+      const patterns = {patterns};
+      const attribute = {attribute};
+      const mode = {mode};
+      const settleMs = {settle_ms};
+      const deadline = Date.now() + {max(1, int(timeout)) * 1000};
+      const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+      const matches = (url) => !patterns.length || patterns.some((item) => String(url).includes(item));
+      const inspect = (node) => {{
+        if (!node) return null;
+        const url = attribute === 'href' ? node.href : (node[attribute] || node.currentSrc || node.src || '');
+        const duration = Number(node.duration || 0);
+        const readyState = Number(node.readyState || 0);
+        return url && !String(url).startsWith('blob:') && matches(url) && (readyState >= 2 || duration > 0)
+          ? {{url:String(url), duration, readyState}} : null;
+      }};
+      while (Date.now() < deadline) {{
+        for (const selector of selectors) {{
+          for (const node of document.querySelectorAll(selector)) {{
+            const found = inspect(node);
+            if (found) {{
+              if (settleMs) await sleep(settleMs);
+              const stable = inspect(node) || found;
+              return {{ok:true, ...stable, page_url:location.href, source:'dom'}};
+            }}
+          }}
+        }}
+        if (mode === 'network_resource') {{
+          const resources = performance.getEntriesByType('resource').slice().reverse();
+          const found = resources.find((entry) => matches(entry.name) && !String(entry.name).startsWith('blob:'));
+          if (found) {{
+            if (settleMs) await sleep(settleMs);
+            return {{ok:true, url:String(found.name), duration:0, readyState:0, page_url:location.href, source:'performance'}};
+          }}
+        }}
+        await sleep(500);
+      }}
+      return {{ok:false, error:'等待页面视频地址超时'}};
+    }})()"""
+    try:
+        result = evaluate(page, expression, timeout=max(10.0, timeout + 2.0))
+    except Exception as exc:
+        return {"ok": False, "error": f"读取页面视频地址失败: {exc}"}
+    if not isinstance(result, dict) or not result.get("ok") or not result.get("url"):
+        return result if isinstance(result, dict) else {"ok": False, "error": "页面未返回视频地址"}
+    if cancel_event is not None and cancel_event.is_set():
+        return {"ok": False, "error": "cancelled"}
+
+    output = Path(target_path).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    part = output.with_name(output.name + ".part")
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": str(result.get("page_url") or target.get("launch_url") or "")}
+    try:
+        with requests.get(str(result["url"]), headers=headers, stream=True, timeout=(10, max(30, int(timeout))), allow_redirects=True) as response:
+            response.raise_for_status()
+            with part.open("wb") as handle:
+                for chunk in response.iter_content(chunk_size=1024 * 256):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return {"ok": False, "error": "cancelled"}
+                    if chunk:
+                        handle.write(chunk)
+        if not part.exists() or part.stat().st_size <= 0:
+            return {"ok": False, "error": "页面视频下载结果为空"}
+        os.replace(str(part), str(output))
+        return {"ok": True, "harvested_from": str(result["url"]), "target_path": str(output), "size": output.stat().st_size, "source": result.get("source") or "dom"}
+    except Exception as exc:
+        return {"ok": False, "error": f"下载页面视频失败: {exc}"}
+    finally:
+        if part.exists():
+            try:
+                part.unlink()
+            except OSError:
+                pass
+
+
+def browser_download_video_from_page(
+    target: Dict[str, Any],
+    rule: Dict[str, Any],
+    filename: str = "aide-video.mp4",
+    timeout: float = 180.0,
+) -> Dict[str, Any]:
+    """Fetch a page video with the browser's login state and start a local download."""
+    page = _page_for_target(target, timeout=min(timeout, 8.0))
+    if not page:
+        return {"ok": False, "error": "未找到目标浏览器的 CDP 页面，无法使用浏览器登录态下载"}
+    selectors = json.dumps(list(rule.get("video_selectors") or ["video"]), ensure_ascii=False)
+    patterns = json.dumps(list(rule.get("resource_url_patterns") or []), ensure_ascii=False)
+    attribute = json.dumps(str(rule.get("video_url_attribute") or "currentSrc"), ensure_ascii=False)
+    safe_filename = json.dumps(Path(filename).name or "aide-video.mp4", ensure_ascii=False)
+    try:
+        settle_ms = max(0, min(int(rule.get("settle_ms") or 0), 30000))
+    except (TypeError, ValueError):
+        settle_ms = 0
+    expression = f"""(async () => {{
+      const selectors = {selectors};
+      const patterns = {patterns};
+      const attribute = {attribute};
+      const filename = {safe_filename};
+      const deadline = Date.now() + {max(1, int(timeout)) * 1000};
+      const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+      const matches = (url) => !patterns.length || patterns.some((item) => String(url).includes(item));
+      const inspect = (node) => {{
+        const url = attribute === 'href' ? node?.href : (node?.[attribute] || node?.currentSrc || node?.src || '');
+        const duration = Number(node?.duration || 0);
+        const readyState = Number(node?.readyState || 0);
+        return url && !String(url).startsWith('blob:') && matches(url) && (readyState >= 2 || duration > 0) ? String(url) : '';
+      }};
+      let videoUrl = '';
+      while (Date.now() < deadline && !videoUrl) {{
+        for (const selector of selectors) {{
+          for (const node of document.querySelectorAll(selector)) {{
+            videoUrl = inspect(node);
+            if (videoUrl) break;
+          }}
+          if (videoUrl) break;
+        }}
+        if (!videoUrl) await sleep(500);
+      }}
+      if (!videoUrl) return {{ok:false, error:'等待页面视频地址超时'}};
+      if ({settle_ms}) await sleep({settle_ms});
+      const response = await fetch(videoUrl, {{credentials:'include'}});
+      if (!response.ok) return {{ok:false, error:'浏览器请求视频失败: HTTP ' + response.status}};
+      const blob = await response.blob();
+      const objectUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = objectUrl;
+      anchor.download = filename;
+      anchor.style.display = 'none';
+      document.body.appendChild(anchor);
+      anchor.click();
+      setTimeout(() => {{ URL.revokeObjectURL(objectUrl); anchor.remove(); }}, 30000);
+      return {{ok:true, url:videoUrl, size:blob.size, source:'browser_fetch'}};
+    }})()"""
+    try:
+        result = evaluate(page, expression, timeout=max(15.0, timeout + 5.0))
+        return result if isinstance(result, dict) else {"ok": False, "error": "浏览器下载未返回结果"}
+    except Exception as exc:
+        return {"ok": False, "error": f"浏览器登录态下载失败: {exc}"}
 
 
 def navigate_to_url(port: int, url: str, timeout: float = 5.0) -> bool:

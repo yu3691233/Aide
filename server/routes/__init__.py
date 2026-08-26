@@ -45,6 +45,8 @@ def register_all_routes(app):
     # Media harvest HTTP bridge: thin async wrapper around media_watcher.watch_and_harvest_download.
     from .media_harvest_routes import media_harvest_bp
     app.register_blueprint(media_harvest_bp)
+    from .web_platform_rule_routes import web_platform_rule_bp
+    app.register_blueprint(web_platform_rule_bp)
     from .image_generation_routes import image_generation_bp
     app.register_blueprint(image_generation_bp)
 

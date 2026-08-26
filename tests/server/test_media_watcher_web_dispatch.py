@@ -221,6 +221,146 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
         replace_keyboard.assert_called_once_with(window, control, "shot prompt")
         send_key.assert_not_called()
 
+    def test_physical_dispatch_refocuses_prompt_after_image_upload(self):
+        send_key = Mock()
+        robust_copy = Mock()
+        fake_inject = SimpleNamespace(
+            robust_copy=robust_copy,
+            _send_key_combination=send_key,
+            activate_window=lambda _window: True,
+            find_window_by_aliases=lambda *_args: None,
+        )
+        fake_window = SimpleNamespace(_hWnd=123, title="Dreamina - Google Chrome")
+        fake_user32 = SimpleNamespace()
+        focus_calls = []
+
+        def focus_again(_target, _hwnd, *, log_prefix):
+            focus_calls.append(log_prefix)
+            return {"ok": True}
+
+        target = {
+            "id": "dreamina-1",
+            "hwnd": 123,
+            "platform_config_id": "dreamina",
+            "platform_id": "dreamina",
+            "focus_strategy": "auto",
+            "window_title": "Dreamina",
+            "process_name": "chrome.exe",
+        }
+
+        with patch.dict(
+            sys.modules,
+            {
+                "pyautogui": SimpleNamespace(),
+                "pygetwindow": SimpleNamespace(getAllWindows=lambda: [fake_window]),
+                "inject_to_ide": fake_inject,
+            },
+        ), patch.object(
+            media_watcher,
+            "_find_target_focus_window",
+            return_value=fake_window,
+        ), patch.object(
+            media_watcher,
+            "_wait_for_target_page",
+            return_value=True,
+        ), patch.object(
+            media_watcher,
+            "_physical_focus_click",
+            side_effect=focus_again,
+        ), patch.object(
+            media_watcher,
+            "dispatch_via_web_accessibility",
+            side_effect=AssertionError("Dreamina 带图 auto 派发不应先走 UIA"),
+        ), patch.object(
+            media_watcher,
+            "set_image_to_clipboard",
+            return_value=True,
+        ), patch.object(
+            media_watcher,
+            "_increment_target_daily_count",
+            return_value=1,
+        ), patch.object(
+            media_watcher.os.path,
+            "exists",
+            return_value=True,
+        ), patch.object(
+            media_watcher.time,
+            "sleep",
+        ), patch.object(
+            media_watcher.ctypes,
+            "windll",
+            SimpleNamespace(user32=fake_user32),
+        ):
+            result = media_watcher.inject_to_native_target(
+                target,
+                prompt="shot prompt",
+                image_path="C:/shot.png",
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(["INJECT", "INJECT-PROMPT"], focus_calls)
+        self.assertEqual(
+            [
+                (0x11, 0x56),  # image paste
+                (0x11, 0x41),  # replace prompt contents
+                (0x11, 0x56),  # prompt paste
+            ],
+            [call.args for call in send_key.call_args_list],
+        )
+        robust_copy.assert_called_once_with("shot prompt")
+
+    def test_dreamina_auto_focus_test_uses_dispatch_coordinate_path(self):
+        fake_window = SimpleNamespace(_hWnd=123, title="Dreamina - Google Chrome")
+        fake_inject = SimpleNamespace(
+            activate_window=Mock(),
+            _send_key_combination=Mock(),
+            find_window_by_aliases=Mock(),
+        )
+        fake_user32 = SimpleNamespace()
+        focus_click = Mock(return_value={"ok": True, "coords": {"screen_x": 10, "screen_y": 20}})
+        target = {
+            "id": "dreamina-1",
+            "hwnd": 123,
+            "platform_config_id": "dreamina",
+            "platform_id": "dreamina",
+            "focus_strategy": "auto",
+            "window_title": "Dreamina",
+            "process_name": "chrome.exe",
+        }
+
+        with patch.dict(
+            sys.modules,
+            {
+                "pyautogui": SimpleNamespace(),
+                "pygetwindow": SimpleNamespace(getAllWindows=lambda: [fake_window]),
+                "inject_to_ide": fake_inject,
+            },
+        ), patch.object(
+            media_watcher,
+            "_find_target_focus_window",
+            return_value=fake_window,
+        ), patch.object(
+            media_watcher,
+            "_wait_for_target_page",
+            return_value=True,
+        ), patch.object(
+            media_watcher,
+            "_physical_focus_click",
+            focus_click,
+        ), patch.object(
+            media_watcher,
+            "dispatch_via_web_accessibility",
+            side_effect=AssertionError("Dreamina auto 测试不应先走 UIA"),
+        ), patch.object(
+            media_watcher.ctypes,
+            "windll",
+            SimpleNamespace(user32=fake_user32),
+        ), patch.object(media_watcher.time, "sleep"):
+            result = media_watcher.test_focus_web_target(target)
+
+        self.assertTrue(result["ok"])
+        focus_click.assert_called_once_with(target, 123, log_prefix="TEST-FOCUS")
+
 
 if __name__ == "__main__":
     unittest.main()
