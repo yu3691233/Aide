@@ -15,7 +15,8 @@ web_injection_command_bp = Blueprint("web_injection_command", __name__)
 QUEUE_FILE = STATE_DIR / "web_injection_commands.json"
 _LOCK = threading.Lock()
 _CLAIM_TIMEOUT_SEC = 45.0
-_ALLOWED_ACTIONS = {"focus", "inject", "inject_and_send", "inspect"}
+_ALLOWED_ACTIONS = {"focus", "inject", "inject_and_send", "inspect", "harvest_video"}
+_TARGET_POLLS = {}
 
 
 def _read():
@@ -27,7 +28,15 @@ def _write(items):
     safe_write_json(QUEUE_FILE, items[-200:])
 
 
-def enqueue_web_command(target_id, prompt="", image_path="", action="inject", prompt_selectors=None, focus_text=""):
+def enqueue_web_command(
+    target_id,
+    prompt="",
+    image_path="",
+    action="inject",
+    prompt_selectors=None,
+    focus_text="",
+    harvest_rule=None,
+):
     action = str(action or "inject").strip().lower()
     if action not in _ALLOWED_ACTIONS:
         raise ValueError(f"不支持的网页指令: {action}")
@@ -39,7 +48,8 @@ def enqueue_web_command(target_id, prompt="", image_path="", action="inject", pr
         "image_path": str(image_path or ""),
         "prompt_selectors": [str(item) for item in (prompt_selectors or []) if str(item).strip()],
         "focus_text": str(focus_text or ""),
-        "min_protocol": 2 if prompt_selectors else 1,
+        "harvest_rule": dict(harvest_rule or {}) if isinstance(harvest_rule, dict) else {},
+        "min_protocol": 4 if action == "harvest_video" else (2 if prompt_selectors else 1),
         "status": "pending",
         "created_at": time.time(),
     }
@@ -55,15 +65,50 @@ def enqueue_web_command(target_id, prompt="", image_path="", action="inject", pr
     return command
 
 
-def wait_web_command(command_id, timeout=25.0):
+def wait_web_command(command_id, timeout=25.0, claim_timeout=None):
     deadline = time.time() + timeout
+    claim_deadline = time.time() + float(claim_timeout) if claim_timeout else None
     while time.time() < deadline:
         with _LOCK:
             item = next((x for x in _read() if x.get("id") == command_id), None)
         if item and item.get("status") in {"done", "failed"}:
             return item
+        if item and item.get("status") == "pending" and claim_deadline and time.time() >= claim_deadline:
+            return {
+                "id": command_id,
+                "status": "failed",
+                "error": "浏览器页面未绑定该账号；请从平台设置点击打开页面后重试",
+            }
         time.sleep(0.25)
     return {"id": command_id, "status": "failed", "error": "浏览器插件等待超时"}
+
+
+def consume_web_command_details(command_id):
+    """Return command details once and scrub signed media URLs from disk."""
+    with _LOCK:
+        items = _read()
+        item = next((x for x in items if x.get("id") == command_id), None)
+        if not item:
+            return {}
+        details = item.get("details") if isinstance(item.get("details"), dict) else {}
+        item["details"] = {
+            "consumed": True,
+            "source": str(details.get("source") or ""),
+            "baseline_count": int(details.get("baseline_count") or 0),
+        }
+        _write(items)
+    return dict(details)
+
+
+def is_web_target_extension_live(target_id, min_protocol=1, max_age_sec=4.0):
+    """Whether the account-bound content script has polled recently."""
+    with _LOCK:
+        state = dict(_TARGET_POLLS.get(str(target_id or "")) or {})
+    return bool(
+        state
+        and int(state.get("protocol") or 0) >= int(min_protocol or 1)
+        and time.time() - float(state.get("seen_at") or 0) <= float(max_age_sec)
+    )
 
 
 @web_injection_command_bp.route("/api/web-injection/enqueue", methods=["POST"])
@@ -85,6 +130,7 @@ def enqueue_command_route():
         action=action,
         prompt_selectors=payload.get("prompt_selectors") or [],
         focus_text=payload.get("focus_text") or "",
+        harvest_rule=payload.get("harvest_rule") or {},
     )
     return jsonify({"ok": True, "command_id": command["id"]})
 
@@ -111,6 +157,8 @@ def next_command():
     except (TypeError, ValueError):
         protocol = 1
     with _LOCK:
+        if target_id:
+            _TARGET_POLLS[target_id] = {"seen_at": time.time(), "protocol": protocol}
         items = _read()
         now = time.time()
         for candidate in items:

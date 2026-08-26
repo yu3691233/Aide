@@ -615,9 +615,14 @@ def _wait_for_target_page(target: Dict[str, Any], hwnd: int, timeout_sec: float 
 
 def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
     """Open/navigate the saved account page without running a focus action."""
-    url = _target_launch_url(target)
-    if not url:
+    base_url = _target_launch_url(target)
+    if not base_url:
         return {"ok": False, "error": "该账号没有可打开的目标页面地址"}
+    # Bind every opened page to its registered account target.  The extension
+    # persists this value in sessionStorage and uses it to claim both injection
+    # and harvest commands.  Opening the raw platform URL left the page unable
+    # to receive either kind of account-scoped command.
+    url = _extension_launch_url(base_url, str(target.get("id") or "").strip())
     try:
         if target.get("cdp_port"):
             from cdp_browser import navigate_to_url
@@ -633,22 +638,38 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
             import pyperclip
             user32 = ctypes.windll.user32
             if user32.IsWindow(hwnd):
+                user32.ShowWindow(hwnd, 9)
                 user32.SetForegroundWindow(hwnd)
-                time.sleep(0.15)
+                deadline = time.time() + 1.0
+                while time.time() < deadline and int(user32.GetForegroundWindow() or 0) != hwnd:
+                    time.sleep(0.05)
+                if int(user32.GetForegroundWindow() or 0) != hwnd:
+                    return {
+                        "ok": False,
+                        "error": "目标浏览器未成功成为前台窗口，已停止打开页面，未发送任何键盘输入",
+                    }
                 old_clipboard = pyperclip.paste()
-                pyautogui.hotkey("ctrl", "l")
-                pyperclip.copy(url)
-                pyautogui.hotkey("ctrl", "v")
-                pyautogui.press("enter")
                 try:
-                    pyperclip.copy(old_clipboard)
-                except Exception:
-                    pass
+                    pyautogui.hotkey("ctrl", "l")
+                    time.sleep(0.1)
+                    if int(user32.GetForegroundWindow() or 0) != hwnd:
+                        return {"ok": False, "error": "打开地址栏时前台窗口发生变化，已停止输入"}
+                    pyperclip.copy(url)
+                    pyautogui.hotkey("ctrl", "v")
+                    time.sleep(0.1)
+                    if int(user32.GetForegroundWindow() or 0) != hwnd:
+                        return {"ok": False, "error": "粘贴地址后前台窗口发生变化，已停止提交"}
+                    pyautogui.press("enter")
+                finally:
+                    try:
+                        pyperclip.copy(old_clipboard)
+                    except Exception:
+                        pass
                 return {"ok": True, "message": "已在当前账号浏览器窗口打开目标页面", "url": url}
         except Exception:
             pass
 
-    if _launch_target_browser(target):
+    if _launch_target_browser(target, str(target.get("id") or "").strip() or None):
         return {"ok": True, "message": "已打开对应浏览器账号和目标页面，请等待页面加载完成", "url": url}
     return {"ok": False, "error": "无法打开对应浏览器账号的目标页面"}
 
@@ -2155,6 +2176,7 @@ def test_focus_web_target(target: Dict[str, Any]) -> Dict[str, Any]:
     activate_window(win)
     time.sleep(0.3)
     hwnd = win._hWnd
+    target["hwnd"] = int(hwnd)
 
     if not _wait_for_target_page(target, hwnd):
         return {"ok": False, "error": "目标页面尚未加载完成或页面地址不匹配，请等待页面稳定后重试"}

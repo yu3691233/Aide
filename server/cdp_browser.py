@@ -98,6 +98,51 @@ def click_download_buttons(target: Dict[str, Any], selectors: list[str], timeout
         return {"ok": False, "error": f"点击下载按钮失败: {exc}"}
 
 
+def download_video_url(
+    url: str,
+    target_path: str,
+    *,
+    referer: str = "",
+    source: str = "dom",
+    timeout: float = 180.0,
+    cancel_event=None,
+) -> Dict[str, Any]:
+    """Download a page-observed video URL to an atomic local MP4 path."""
+    if not str(url or "").strip():
+        return {"ok": False, "error": "页面未返回视频地址"}
+    output = Path(target_path).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    part = output.with_name(output.name + ".part")
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": str(referer or "")}
+    try:
+        with requests.get(str(url), headers=headers, stream=True, timeout=(10, max(30, int(timeout))), allow_redirects=True) as response:
+            response.raise_for_status()
+            with part.open("wb") as handle:
+                for chunk in response.iter_content(chunk_size=1024 * 256):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return {"ok": False, "error": "cancelled"}
+                    if chunk:
+                        handle.write(chunk)
+        if not part.exists() or part.stat().st_size <= 0:
+            return {"ok": False, "error": "页面视频下载结果为空"}
+        os.replace(str(part), str(output))
+        return {
+            "ok": True,
+            "harvested_from": str(url),
+            "target_path": str(output),
+            "size": output.stat().st_size,
+            "source": source or "dom",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": f"下载页面视频失败: {exc}"}
+    finally:
+        if part.exists():
+            try:
+                part.unlink()
+            except OSError:
+                pass
+
+
 def capture_video_from_page(
     target: Dict[str, Any],
     rule: Dict[str, Any],
@@ -167,31 +212,14 @@ def capture_video_from_page(
     if cancel_event is not None and cancel_event.is_set():
         return {"ok": False, "error": "cancelled"}
 
-    output = Path(target_path).resolve()
-    output.parent.mkdir(parents=True, exist_ok=True)
-    part = output.with_name(output.name + ".part")
-    headers = {"User-Agent": "Mozilla/5.0", "Referer": str(result.get("page_url") or target.get("launch_url") or "")}
-    try:
-        with requests.get(str(result["url"]), headers=headers, stream=True, timeout=(10, max(30, int(timeout))), allow_redirects=True) as response:
-            response.raise_for_status()
-            with part.open("wb") as handle:
-                for chunk in response.iter_content(chunk_size=1024 * 256):
-                    if cancel_event is not None and cancel_event.is_set():
-                        return {"ok": False, "error": "cancelled"}
-                    if chunk:
-                        handle.write(chunk)
-        if not part.exists() or part.stat().st_size <= 0:
-            return {"ok": False, "error": "页面视频下载结果为空"}
-        os.replace(str(part), str(output))
-        return {"ok": True, "harvested_from": str(result["url"]), "target_path": str(output), "size": output.stat().st_size, "source": result.get("source") or "dom"}
-    except Exception as exc:
-        return {"ok": False, "error": f"下载页面视频失败: {exc}"}
-    finally:
-        if part.exists():
-            try:
-                part.unlink()
-            except OSError:
-                pass
+    return download_video_url(
+        str(result["url"]),
+        target_path,
+        referer=str(result.get("page_url") or target.get("launch_url") or ""),
+        source=str(result.get("source") or "dom"),
+        timeout=timeout,
+        cancel_event=cancel_event,
+    )
 
 
 def browser_download_video_from_page(

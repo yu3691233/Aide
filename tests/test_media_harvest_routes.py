@@ -120,6 +120,25 @@ class RequestValidationTests(unittest.TestCase):
         self.assertEqual(400, resp.status_code)
         self.assertIn("target_path", resp.get_json()["error"])
 
+    def test_dom_harvest_fails_before_dispatch_when_no_collector_is_live(self):
+        with patch("cdp_browser._page_for_target", return_value=None), patch(
+            "routes.web_injection_command_routes.is_web_target_extension_live",
+            return_value=False,
+        ):
+            resp = self.client.post(
+                "/api/media/harvest/start",
+                json={
+                    "target_path": "F:/out.mp4",
+                    "timeout": 30,
+                    "target": {"id": "target_dreamina_1", "cdp_port": 9225},
+                    "harvest_rule": {"mode": "video_src", "fetch_mode": "server"},
+                },
+            )
+        self.assertEqual(409, resp.status_code)
+        body = resp.get_json()
+        self.assertFalse(body["ok"])
+        self.assertIn("没有可用的视频抓取通道", body["error"])
+
     def test_bad_timeout_returns_400(self):
         resp = self.client.post(
             "/api/media/harvest/start",
@@ -573,6 +592,39 @@ class BackwardCompatTests(unittest.TestCase):
         )
         self.assertFalse(result["ok"])
         self.assertIn("Timeout", result["error"])
+
+
+class ExtensionHarvestFallbackTests(unittest.TestCase):
+    def test_bound_extension_returns_url_then_server_downloads_it(self):
+        cancel_event = threading.Event()
+        target = {"id": "target_dreamina_1", "launch_url": "https://dreamina.capcut.com/ai-tool/home"}
+        rule = {"mode": "video_src", "video_selectors": ["video"], "wait_timeout_sec": 30}
+        with patch(
+            "routes.web_injection_command_routes.enqueue_web_command",
+            return_value={"id": "command_1"},
+        ) as enqueue, patch(
+            "routes.web_injection_command_routes.wait_web_command",
+            return_value={"id": "command_1", "status": "done"},
+        ) as wait, patch(
+            "routes.web_injection_command_routes.consume_web_command_details",
+            return_value={
+                "video_url": "https://cdn.example/video.mp4?token=secret",
+                "page_url": target["launch_url"],
+                "source": "dom",
+            },
+        ), patch(
+            "cdp_browser.download_video_url",
+            return_value={"ok": True, "target_path": "F:/out.mp4", "size": 1024},
+        ) as download:
+            result = harvest_routes._capture_video_via_bound_extension(
+                target, rule, "F:/out.mp4", 30, cancel_event
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertEqual("harvest_video", enqueue.call_args.kwargs["action"])
+        self.assertEqual(30, enqueue.call_args.kwargs["harvest_rule"]["wait_timeout_sec"])
+        self.assertGreater(wait.call_args.kwargs["claim_timeout"], 0)
+        self.assertEqual("https://cdn.example/video.mp4?token=secret", download.call_args.args[0])
 
 
 if __name__ == "__main__":

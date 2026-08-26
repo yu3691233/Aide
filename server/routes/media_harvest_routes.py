@@ -105,6 +105,55 @@ def _try_reserve_slot_locked() -> bool:
     return len(_jobs) < _MAX_JOBS
 
 
+def _capture_video_via_bound_extension(
+    target: Dict[str, Any],
+    rule: Dict[str, Any],
+    target_path: str,
+    timeout_sec: int,
+    cancel_event: threading.Event,
+) -> Dict[str, Any]:
+    """Use the account-bound page extension when Chrome CDP is unavailable."""
+    target_id = str(target.get("id") or "").strip()
+    if not target_id:
+        return {"ok": False, "error": "视频抓取目标缺少账号 target_id"}
+    try:
+        from routes.web_injection_command_routes import (
+            consume_web_command_details,
+            enqueue_web_command,
+            wait_web_command,
+        )
+        from cdp_browser import download_video_url
+
+        command = enqueue_web_command(
+            target_id,
+            action="harvest_video",
+            harvest_rule={**rule, "wait_timeout_sec": timeout_sec},
+        )
+        completed = wait_web_command(
+            command["id"],
+            timeout=timeout_sec + 5.0,
+            claim_timeout=min(8.0, max(2.0, timeout_sec / 4.0)),
+        )
+        if cancel_event.is_set():
+            return {"ok": False, "error": "cancelled"}
+        if completed.get("status") != "done":
+            return {"ok": False, "error": completed.get("error") or "浏览器扩展视频抓取失败"}
+        details = consume_web_command_details(command["id"])
+        video_url = str(details.get("video_url") or "").strip()
+        if not video_url:
+            return {"ok": False, "error": "浏览器扩展未返回视频地址"}
+        return download_video_url(
+            video_url,
+            target_path,
+            referer=str(details.get("page_url") or target.get("launch_url") or ""),
+            source=f"extension:{details.get('source') or 'dom'}",
+            timeout=timeout_sec,
+            cancel_event=cancel_event,
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"浏览器扩展视频抓取异常: {exc}"}
+
+
 def _run_harvest_job(
     job_id: str,
     target_path: str,
@@ -155,8 +204,29 @@ def _run_harvest_job(
                         extensions=(".mp4", ".mov", ".webm"),
                     )
             else:
-                from cdp_browser import capture_video_from_page
-                result = capture_video_from_page(target or {}, {**rule, "mode": mode}, target_path, timeout=timeout_sec, cancel_event=cancel_event)
+                from cdp_browser import _page_for_target, capture_video_from_page
+                bound_target = target or {}
+                # Standard Chrome often reuses an existing profile process and
+                # silently ignores a later --remote-debugging-port flag.  Use
+                # CDP only when the port is actually reachable; otherwise the
+                # account-bound extension observes the same DOM without a
+                # global browser restart.
+                if _page_for_target(bound_target, timeout=0.4):
+                    result = capture_video_from_page(
+                        bound_target,
+                        {**rule, "mode": mode},
+                        target_path,
+                        timeout=timeout_sec,
+                        cancel_event=cancel_event,
+                    )
+                else:
+                    result = _capture_video_via_bound_extension(
+                        bound_target,
+                        {**rule, "mode": mode},
+                        target_path,
+                        timeout_sec,
+                        cancel_event,
+                    )
         elif mode == "download_button":
             from cdp_browser import click_download_buttons
             click_result = click_download_buttons(target or {}, list(rule.get("download_selectors") or []), timeout=min(timeout_sec, 8))
@@ -274,6 +344,31 @@ def api_media_harvest_start():
 
     target = payload.get("target") if isinstance(payload.get("target"), dict) else None
     harvest_rule = payload.get("harvest_rule") if isinstance(payload.get("harvest_rule"), dict) else None
+
+    # DOM video harvest must be observable before dispatch is allowed.  Chrome
+    # can silently ignore --remote-debugging-port when it reuses an existing
+    # profile process; returning 202 in that state caused paid/quota generation
+    # to proceed while no collector was actually attached.
+    rule_mode = str((harvest_rule or {}).get("mode") or "download_directory")
+    fetch_mode = str((harvest_rule or {}).get("fetch_mode") or "server")
+    if rule_mode in {"video_src", "network_resource"} and fetch_mode == "server":
+        from cdp_browser import _page_for_target
+        from routes.web_injection_command_routes import is_web_target_extension_live
+
+        cdp_live = bool(target and _page_for_target(target, timeout=0.25))
+        extension_live = bool(
+            target
+            and is_web_target_extension_live(str(target.get("id") or ""), min_protocol=4)
+        )
+        if not cdp_live and not extension_live:
+            return jsonify({
+                "ok": False,
+                "error": (
+                    "该账号没有可用的视频抓取通道：CDP 端口未连通，且账号页面未运行 "
+                    "AideLink 扩展。请在此 Chrome 账号加载 AideLink 扩展后，从平台设置重新打开页面。"
+                ),
+                "capability": {"cdp": False, "extension": False},
+            }), 409
 
     job_id = uuid.uuid4().hex[:16]
     cancel_event = threading.Event()

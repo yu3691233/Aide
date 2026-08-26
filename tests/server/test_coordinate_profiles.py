@@ -75,6 +75,18 @@ class CoordinateProfileTests(unittest.TestCase):
         self.assertEqual(530, profile["offset_y"])
         self.assertEqual(3840, profile["client_width"])
 
+    def test_open_target_page_binds_account_id_for_extension_commands(self):
+        target = {
+            "id": "target_dreamina_account_1",
+            "launch_url": "https://dreamina.capcut.com/ai-tool/home?type=video&workspace=0",
+            "hwnd": 0,
+        }
+        with patch.object(media_watcher, "_launch_target_browser", return_value=True) as launch:
+            result = media_watcher.open_target_page(target)
+        self.assertTrue(result["ok"])
+        self.assertIn("aidelink_target=target_dreamina_account_1", result["url"])
+        launch.assert_called_once_with(target, "target_dreamina_account_1")
+
 
 if __name__ == "__main__":
     unittest.main()

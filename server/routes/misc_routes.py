@@ -644,10 +644,10 @@ def api_test_focus_target():
         targets = _read_web_targets()
         stored_target = next((t for t in targets if t.get("id") == target_id), None)
         if stored_target:
-            # The desktop UI may send a legacy/minimal target for a test. Keep
-            # persisted monitor profiles in that case while honoring fresh UI
-            # coordinate edits from the request.
-            target = {**stored_target, **(target or {})}
+            # Settings saves edits before testing.  The registry is therefore
+            # the source of truth; a stale renderer snapshot must not replace
+            # the just-saved per-monitor profile or resolved HWND.
+            target = {**(target or {}), **stored_target}
     if not target:
         return jsonify({"ok": False, "error": "未指定目标或目标不存在"}), 400
     try:
@@ -660,6 +660,11 @@ def api_test_focus_target():
             stored_target = next((item for item in targets if item.get("id") == target_id), None)
             if stored_target is not None:
                 stored_target["hwnd"] = int(target["hwnd"])
+                try:
+                    from media_watcher import update_coordinate_profiles
+                    update_coordinate_profiles(stored_target)
+                except Exception:
+                    pass
                 _write_web_targets(targets)
         return jsonify(res)
     except Exception as e:
@@ -688,7 +693,10 @@ def api_inject_to_target():
         targets = _read_web_targets()
         stored_target = next((t for t in targets if t.get("id") == target_id), None)
         if stored_target:
-            target = {**stored_target, **(target or {})}
+            # Workbench objects are UI snapshots and may lag behind a settings
+            # save.  Persisted identity, HWND and monitor coordinates must win
+            # so dispatch reuses the exact platform-settings path.
+            target = {**(target or {}), **stored_target}
 
     if not target:
         return jsonify({"ok": False, "error": "未指定目标或目标不存在"}), 400
@@ -709,8 +717,13 @@ def api_inject_to_target():
             if resolved_hwnd:
                 targets = _read_web_targets()
                 stored_target = next((item for item in targets if item.get("id") == target_id), None)
-                if stored_target is not None and int(stored_target.get("hwnd") or 0) != resolved_hwnd:
+                if stored_target is not None:
                     stored_target["hwnd"] = resolved_hwnd
+                    try:
+                        from media_watcher import update_coordinate_profiles
+                        update_coordinate_profiles(stored_target)
+                    except Exception:
+                        pass
                     _write_web_targets(targets)
         return jsonify(res)
     except Exception as e:

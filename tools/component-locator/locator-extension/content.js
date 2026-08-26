@@ -1174,7 +1174,75 @@
     return { requested: true, injected: true, fileInputCount: fileInputs.length };
   }
 
+  function collectVideoCandidates(rule) {
+    const selectors = Array.isArray(rule.video_selectors) && rule.video_selectors.length
+      ? rule.video_selectors
+      : ["video"];
+    const attribute = rule.video_url_attribute || "currentSrc";
+    const candidates = [];
+    for (const selector of selectors) {
+      try {
+        document.querySelectorAll(selector).forEach((node) => {
+          const url = attribute === "href"
+            ? node.href
+            : (node[attribute] || node.currentSrc || node.src || "");
+          if (!url || String(url).startsWith("blob:")) return;
+          const rect = node.getBoundingClientRect();
+          candidates.push({
+            url: String(url),
+            source: "dom",
+            visible: rect.width > 0 && rect.height > 0,
+            area: Math.max(0, rect.width * rect.height),
+            readyState: Number(node.readyState || 0),
+          });
+        });
+      } catch (_) {}
+    }
+    if (rule.mode === "network_resource") {
+      const patterns = Array.isArray(rule.resource_url_patterns) ? rule.resource_url_patterns : [];
+      const matches = (url) => !patterns.length || patterns.some((pattern) => String(url).includes(String(pattern)));
+      try {
+        performance.getEntriesByType("resource").slice().reverse().forEach((entry) => {
+          if (entry && entry.name && !String(entry.name).startsWith("blob:") && matches(entry.name)) {
+            candidates.push({ url: String(entry.name), source: "performance", visible: false, area: 0, readyState: 0 });
+          }
+        });
+      } catch (_) {}
+    }
+    const deduped = Array.from(new Map(candidates.map((item) => [item.url, item])).values());
+    return deduped.sort((a, b) =>
+      Number(b.visible) - Number(a.visible) || b.area - a.area || b.readyState - a.readyState
+    );
+  }
+
+  async function harvestVideoCommand(command) {
+    const rule = command.harvest_rule || {};
+    const allowExisting = rule.allow_existing === true;
+    const timeoutMs = Math.max(1000, Math.min(3600000, Number(rule.wait_timeout_sec || 180) * 1000));
+    const settleMs = Math.max(0, Math.min(30000, Number(rule.settle_ms || 0)));
+    const baseline = new Set(collectVideoCandidates(rule).map((item) => item.url));
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const candidates = collectVideoCandidates(rule);
+      const selected = allowExisting ? candidates[0] : candidates.find((item) => !baseline.has(item.url));
+      if (selected) {
+        if (settleMs) await sleep(settleMs);
+        return {
+          video_url: selected.url,
+          source: selected.source,
+          page_url: location.href,
+          baseline_count: baseline.size,
+        };
+      }
+      await sleep(500);
+    }
+    throw new Error(allowExisting ? "当前页面未发现可抓取的视频地址" : "等待新生成视频地址超时");
+  }
+
   async function executeWebCommand(command) {
+    if (command.action === "harvest_video") {
+      return harvestVideoCommand(command);
+    }
     const configuredSelectors = Array.isArray(command.prompt_selectors) ? command.prompt_selectors : [];
     const input = await waitForPromptInput(30000, configuredSelectors);
     if (!input) throw new Error("页面加载完成后仍未找到提示词输入框");
@@ -1278,7 +1346,7 @@
     webCommandBusy = true;
     let command = null;
     try {
-      const next = await fetch(`${WEB_COMMAND_BASE}/next?protocol=3&target_id=${encodeURIComponent(targetId)}`, { cache: "no-store" });
+      const next = await fetch(`${WEB_COMMAND_BASE}/next?protocol=4&target_id=${encodeURIComponent(targetId)}`, { cache: "no-store" });
       if (!next.ok) return;
       const payload = await next.json();
       command = payload.command || null;
