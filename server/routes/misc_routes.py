@@ -411,6 +411,16 @@ def api_get_web_targets():
     return jsonify({"ok": True, "targets": targets})
 
 
+@misc_bp.route('/api/monitors', methods=['GET'])
+def api_get_monitors():
+    try:
+        import screenshot_engine
+        monitors = screenshot_engine.get_all_monitors()
+        return jsonify({"ok": True, "monitors": monitors})
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e), "monitors": []}), 500
+
+
 @misc_bp.route('/api/web-targets/open', methods=['POST'])
 def api_open_web_target():
     """在指定账号实例的浏览器配置中打开扩展管理页。"""
@@ -546,7 +556,7 @@ def api_register_web_target():
         "viewport_width": payload.get("viewport_width") or existing.get("viewport_width"),
         "viewport_height": payload.get("viewport_height") or existing.get("viewport_height"),
         "coordinate_reference": payload.get("coordinate_reference") or existing.get("coordinate_reference"),
-        "coordinate_profiles": payload.get("coordinate_profiles") or existing.get("coordinate_profiles") or {},
+        "coordinate_profiles": {**(existing.get("coordinate_profiles") or {}), **(payload.get("coordinate_profiles") or {})},
         "uia_prompt_terms": payload.get("uia_prompt_terms") or [],
         "focus_verified": bool(payload.get("focus_verified")),
         "calibration_status": payload.get("calibration_status") or ("verified" if payload.get("focus_verified") else existing.get("calibration_status") or ""),
