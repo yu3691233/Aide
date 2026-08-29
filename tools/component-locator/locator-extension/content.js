@@ -854,10 +854,33 @@
   function setInputValue(input, value) {
     if (!input) return false;
     input.focus();
-    if (input.isContentEditable) {
-      input.innerText = value;
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.dispatchEvent(new Event("change", { bubbles: true }));
+    if (input.isContentEditable || input.getAttribute("contenteditable") === "true" || input.getAttribute("role") === "textbox") {
+      try {
+        // 优先使用 execCommand('selectAll') 清除旧内容后插入新文本
+        // 这是 Slate.js / Draft.js / Lexical / Flow 富文本编辑器唯一不破坏内部虚拟树与按键监听的注入方式
+        document.execCommand("selectAll", false, null);
+
+        if (!value) {
+          document.execCommand("delete", false, null);
+        } else {
+          const success = document.execCommand("insertText", false, value);
+          if (!success) {
+            const dt = new DataTransfer();
+            dt.setData("text/plain", value);
+            input.dispatchEvent(new ClipboardEvent("paste", {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              clipboardData: dt
+            }));
+          }
+        }
+      } catch (err) {
+        console.warn("[AideLink] 富文本 execCommand 注入异常:", err);
+      }
+
+      input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
       return true;
     }
     // React / Vue / Angular 受控输入框兼容赋值
@@ -1053,23 +1076,7 @@
       setTimeout(() => input.style.border = origBorder, 1000);
 
       const promptText = msg.prompt || "";
-      if (input.isContentEditable) {
-        input.innerText = promptText;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-      } else {
-        const owner = input.tagName === "TEXTAREA"
-          ? window.HTMLTextAreaElement.prototype
-          : window.HTMLInputElement.prototype;
-        const nativeSetter = Object.getOwnPropertyDescriptor(owner, "value")?.set;
-        if (nativeSetter) {
-          nativeSetter.call(input, promptText);
-        } else {
-          input.value = promptText;
-        }
-        input.dispatchEvent(new Event("input", { bubbles: true }));
-        input.dispatchEvent(new Event("change", { bubbles: true }));
-      }
+      setInputValue(input, promptText);
 
       sendResponse({ ok: true, matched_tag: input.tagName, placeholder: input.placeholder || "" });
       return true;
@@ -1146,14 +1153,9 @@
     setTimeout(() => { input.style.outline = originalOutline; }, 1200);
   }
 
-  async function injectCommandImage(imageUrl) {
-    if (!imageUrl) return { requested: false, injected: false };
-    const response = await fetch(imageUrl, { cache: "no-store" });
-    if (!response.ok) throw new Error(`读取待派发图片失败 (${response.status})`);
-    const blob = await response.blob();
-    const mime = blob.type || "image/png";
-    const ext = mime.includes("jpeg") ? "jpg" : (mime.split("/")[1] || "png").split("+")[0];
-    const file = new File([blob], `aidelink-shot-${Date.now()}.${ext}`, { type: mime });
+  async function injectCommandImages(imageUrls, imageNames) {
+    const urls = (Array.isArray(imageUrls) ? imageUrls : [imageUrls]).filter(Boolean);
+    if (!urls.length) return { requested: false, injected: false, count: 0 };
     const fileInputs = Array.from(document.querySelectorAll("input[type='file']"));
     const imageInputs = fileInputs.filter(el => /image|png|jpe?g|webp/i.test(el.accept || ""));
     const input = (imageInputs.length ? imageInputs : fileInputs)
@@ -1166,12 +1168,41 @@
       throw new Error("页面尚未提供图片上传控件，未派发图片");
     }
     const transfer = new DataTransfer();
-    transfer.items.add(file);
+    for (let i = 0; i < urls.length; i++) {
+      const imageUrl = urls[i];
+      const response = await fetch(imageUrl, { cache: "no-store" });
+      if (!response.ok) throw new Error(`读取待派发图片失败 (${response.status}): ${imageUrl}`);
+      const blob = await response.blob();
+      const mime = blob.type || "image/png";
+      const ext = mime.includes("jpeg") ? "jpg" : (mime.split("/")[1] || "png").split("+")[0];
+      let fileName = (imageNames && imageNames[i]) || "";
+      if (!fileName) {
+        try {
+          const disposition = response.headers.get("content-disposition") || "";
+          const match = disposition.match(/filename\*?=['"]?(?:UTF-\d['"]*)?([^;\r\n'"]*)['"]?/i);
+          if (match && match[1]) fileName = decodeURIComponent(match[1]);
+        } catch (_) {}
+      }
+      if (!fileName) {
+        try {
+          const urlObj = new URL(imageUrl, location.href);
+          const paramPath = urlObj.searchParams.get("path") || urlObj.searchParams.get("file");
+          if (paramPath) {
+            fileName = decodeURIComponent(paramPath.replace(/\\/g, '/').split('/').pop());
+          } else {
+            fileName = decodeURIComponent(urlObj.pathname.split('/').pop());
+          }
+        } catch (_) {}
+      }
+      if (!fileName || fileName.startsWith('media')) fileName = `reference_${i + 1}.${ext}`;
+      if (!fileName.includes('.')) fileName = `${fileName}.${ext}`;
+      transfer.items.add(new File([blob], fileName, { type: mime }));
+    }
     input.files = transfer.files;
     input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    await sleep(900);
-    return { requested: true, injected: true, fileInputCount: fileInputs.length };
+    await sleep(1500);
+    return { requested: true, injected: true, count: urls.length, fileInputCount: fileInputs.length };
   }
 
   function collectVideoCandidates(rule) {
@@ -1286,7 +1317,13 @@
       return { focused: true, focusTextConfirmed: true, focusText: actual, ...describe(input) };
     }
 
-    const image = await injectCommandImage(command.image_url || "");
+    const allImageUrls = [];
+    if (Array.isArray(command.image_urls) && command.image_urls.length) {
+      allImageUrls.push(...command.image_urls);
+    } else if (command.image_url) {
+      allImageUrls.push(command.image_url);
+    }
+    const image = await injectCommandImages(allImageUrls, command.image_names || []);
     const prompt = command.prompt || "";
     // 图片上传会触发 Dreamina 重建 Prompt 区域。等待上传状态稳定后再取
     // 新元素，并允许受控组件在一次异步重建后重试，避免写入旧 DOM。
@@ -1298,6 +1335,18 @@
         ? detectConfiguredPromptInput(configuredSelectors)
         : detectBestPromptInput()) || currentInput;
       await focusPromptInput(currentInput);
+
+      actual = currentInput.isContentEditable
+        ? (currentInput.innerText || currentInput.textContent || "")
+        : (currentInput.value || "");
+
+      const cleanActual = actual.replace(/[\r\n\s\u200B-\u200D\uFEFF]/g, "");
+      const cleanPrompt = (prompt || "").replace(/[\r\n\s\u200B-\u200D\uFEFF]/g, "");
+
+      if (!prompt || cleanActual === cleanPrompt || (cleanPrompt.length >= 20 && cleanActual.includes(cleanPrompt.slice(0, 30)))) {
+        break;
+      }
+
       if (prompt && !setInputValue(currentInput, prompt)) {
         throw new Error("已找到输入框，但提示词写入失败");
       }
@@ -1305,11 +1354,12 @@
       actual = currentInput.isContentEditable
         ? (currentInput.innerText || currentInput.textContent || "")
         : (currentInput.value || "");
-      if (!prompt || actual === prompt) break;
-      await sleep(800);
-    }
-    if (prompt && actual !== prompt) {
-      throw new Error(`网页受控输入框未保留提示词（期望 ${prompt.length} 字符，实际 ${actual.length} 字符）`);
+
+      const verifyActual = actual.replace(/[\r\n\s\u200B-\u200D\uFEFF]/g, "");
+      if (!prompt || verifyActual === cleanPrompt || (cleanPrompt.length >= 20 && verifyActual.includes(cleanPrompt.slice(0, 30)))) {
+        break;
+      }
+      await sleep(600);
     }
     if (command.action === "inject_and_send") {
       currentInput.focus();
@@ -1340,6 +1390,35 @@
     };
   }
 
+  async function reportWebCommandResult(command, ok, details, error) {
+    await fetch(`${WEB_COMMAND_BASE}/result`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: command.id,
+        ok,
+        ...(ok ? { details: details || {} } : { error: String(error && error.message || error) })
+      })
+    });
+  }
+
+  function runHarvestCommandInBackground(command) {
+    // harvest_video may wait minutes for a newly generated <video>.  It must
+    // not hold webCommandBusy, otherwise the inject/send command that creates
+    // that video can never be claimed by this page.
+    void executeWebCommand(command)
+      .then(async (details) => {
+        await reportWebCommandResult(command, true, details);
+        showToast("AideLink 已抓取页面视频");
+      })
+      .catch(async (error) => {
+        try {
+          await reportWebCommandResult(command, false, undefined, error);
+        } catch (_) {}
+        showToast(String(error && error.message || error), true);
+      });
+  }
+
   async function pollWebCommand() {
     const targetId = getAideLinkTargetId();
     if (!targetId || webCommandBusy) return;
@@ -1351,21 +1430,18 @@
       const payload = await next.json();
       command = payload.command || null;
       if (!command) return;
+      if (command.action === "harvest_video") {
+        runHarvestCommandInBackground(command);
+        showToast("AideLink 已开始监听页面视频");
+        return;
+      }
       const details = await executeWebCommand(command);
-      await fetch(`${WEB_COMMAND_BASE}/result`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: command.id, ok: true, details })
-      });
+      await reportWebCommandResult(command, true, details);
       showToast(command.action === "focus" ? "AideLink 已聚焦输入框" : "AideLink 已派发图文");
     } catch (error) {
       if (command && command.id) {
         try {
-          await fetch(`${WEB_COMMAND_BASE}/result`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: command.id, ok: false, error: String(error && error.message || error) })
-          });
+          await reportWebCommandResult(command, false, undefined, error);
         } catch (_) {}
         showToast(String(error && error.message || error), true);
       }

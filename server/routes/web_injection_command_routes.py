@@ -19,6 +19,11 @@ _ALLOWED_ACTIONS = {"focus", "inject", "inject_and_send", "inspect", "harvest_vi
 _TARGET_POLLS = {}
 
 
+def _command_lane(action):
+    """Long-running video watchers must coexist with page injection commands."""
+    return "harvest" if str(action or "").strip().lower() == "harvest_video" else "page_action"
+
+
 def _read():
     data = safe_read_json(QUEUE_FILE, default=[])
     return data if isinstance(data, list) else []
@@ -32,6 +37,8 @@ def enqueue_web_command(
     target_id,
     prompt="",
     image_path="",
+    image_paths=None,
+    chunks=None,
     action="inject",
     prompt_selectors=None,
     focus_text="",
@@ -40,12 +47,19 @@ def enqueue_web_command(
     action = str(action or "inject").strip().lower()
     if action not in _ALLOWED_ACTIONS:
         raise ValueError(f"不支持的网页指令: {action}")
+    all_image_paths = []
+    for candidate in list(image_paths or []) + ([image_path] if image_path else []):
+        val = str(candidate or "").strip()
+        if val and val not in all_image_paths:
+            all_image_paths.append(val)
     command = {
         "id": uuid.uuid4().hex,
         "target_id": str(target_id),
         "action": action,
         "prompt": str(prompt or ""),
-        "image_path": str(image_path or ""),
+        "image_path": str(image_path or (all_image_paths[0] if all_image_paths else "")),
+        "image_paths": all_image_paths,
+        "chunks": list(chunks or []),
         "prompt_selectors": [str(item) for item in (prompt_selectors or []) if str(item).strip()],
         "focus_text": str(focus_text or ""),
         "harvest_rule": dict(harvest_rule or {}) if isinstance(harvest_rule, dict) else {},
@@ -55,10 +69,15 @@ def enqueue_web_command(
     }
     with _LOCK:
         items = _read()
+        command_lane = _command_lane(command["action"])
         for existing in items:
-            if existing.get("target_id") == command["target_id"] and existing.get("status") in {"pending", "claimed"}:
+            if (
+                existing.get("target_id") == command["target_id"]
+                and existing.get("status") in {"pending", "claimed"}
+                and _command_lane(existing.get("action")) == command_lane
+            ):
                 existing["status"] = "failed"
-                existing["error"] = "已被同一目标的新指令替换"
+                existing["error"] = "已被同一目标同类型的新指令替换"
                 existing["finished_at"] = time.time()
         items.append(command)
         _write(items)
@@ -127,6 +146,8 @@ def enqueue_command_route():
         target_id,
         prompt=payload.get("prompt") or "",
         image_path=image_path,
+        image_paths=payload.get("image_paths") or [],
+        chunks=payload.get("chunks") or [],
         action=action,
         prompt_selectors=payload.get("prompt_selectors") or [],
         focus_text=payload.get("focus_text") or "",
@@ -162,10 +183,14 @@ def next_command():
         items = _read()
         now = time.time()
         for candidate in items:
+            claim_timeout = _CLAIM_TIMEOUT_SEC
+            if candidate.get("action") == "harvest_video":
+                rule = candidate.get("harvest_rule") if isinstance(candidate.get("harvest_rule"), dict) else {}
+                claim_timeout = max(_CLAIM_TIMEOUT_SEC, float(rule.get("wait_timeout_sec") or 0) + 15.0)
             if (
                 candidate.get("target_id") == target_id
                 and candidate.get("status") == "claimed"
-                and now - float(candidate.get("claimed_at") or 0) >= _CLAIM_TIMEOUT_SEC
+                and now - float(candidate.get("claimed_at") or 0) >= claim_timeout
             ):
                 candidate["status"] = "pending"
                 candidate.pop("claimed_at", None)
@@ -181,8 +206,16 @@ def next_command():
             _write(items)
     if not item:
         return jsonify({"ok": True, "command": None})
-    public = {k: v for k, v in item.items() if k != "image_path"}
-    public["image_url"] = f"http://localhost:5000/api/web-injection/media/{item['id']}" if item.get("image_path") else ""
+    public = {k: v for k, v in item.items() if k not in ("image_path", "image_paths")}
+    img_paths = list(item.get("image_paths") or ([item.get("image_path")] if item.get("image_path") else []))
+    public["image_url"] = f"http://localhost:5000/api/web-injection/media/{item['id']}" if img_paths else ""
+    public["image_urls"] = [
+        f"http://localhost:5000/api/web-injection/media/{item['id']}?index={idx}"
+        for idx in range(len(img_paths))
+    ]
+    public["image_names"] = [
+        Path(p).name for p in img_paths
+    ]
     return jsonify({"ok": True, "command": public})
 
 
@@ -206,8 +239,19 @@ def command_result():
 
 @web_injection_command_bp.route("/api/web-injection/media/<command_id>", methods=["GET"])
 def command_media(command_id):
+    index_param = request.args.get("index")
     item = next((x for x in _read() if x.get("id") == command_id), None)
-    path = Path(str((item or {}).get("image_path") or ""))
-    if not item or not path.is_file():
+    if not item:
         return jsonify({"ok": False, "error": "图片不存在"}), 404
-    return send_file(path)
+    img_paths = list(item.get("image_paths") or ([item.get("image_path")] if item.get("image_path") else []))
+    if index_param is not None:
+        try:
+            idx = int(index_param)
+            path = Path(img_paths[idx])
+        except Exception:
+            path = Path(str(item.get("image_path") or ""))
+    else:
+        path = Path(str(item.get("image_path") or (img_paths[0] if img_paths else "")))
+    if not path.is_file():
+        return jsonify({"ok": False, "error": "图片不存在"}), 404
+    return send_file(path, as_attachment=True, download_name=path.name)
