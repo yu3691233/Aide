@@ -13,6 +13,35 @@ import requests
 from web_platform_profiles import profile_for_url
 
 
+def scan_all_open_tabs(ports: list, *, timeout: float = 1.5) -> list:
+    """Scan all CDP ports and return every open page tab with its port.
+
+    Returns a list of dicts: {port, id, url, title, webSocketDebuggerUrl}
+    Unreachable ports are silently skipped.
+    """
+    results = []
+    for port in ports:
+        try:
+            port_int = int(port)
+            resp = requests.get(
+                "http://127.0.0.1:" + str(port_int) + "/json",
+                timeout=timeout,
+            )
+            pages = resp.json()
+            for page in pages:
+                if page.get("type") == "page":
+                    results.append({
+                        "port": port_int,
+                        "id": str(page.get("id") or ""),
+                        "url": str(page.get("url") or ""),
+                        "title": str(page.get("title") or ""),
+                        "webSocketDebuggerUrl": str(page.get("webSocketDebuggerUrl") or ""),
+                    })
+        except Exception:
+            pass
+    return results
+
+
 def launch_with_cdp(target: Dict[str, Any], url: str, port: int) -> bool:
     executable = str(target.get("browser_executable") or target.get("process_name") or "chrome.exe")
     args = [executable, f"--remote-debugging-port={int(port)}", "--new-window"]

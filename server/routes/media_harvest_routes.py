@@ -114,8 +114,9 @@ def _capture_video_via_bound_extension(
 ) -> Dict[str, Any]:
     """Use the account-bound page extension when Chrome CDP is unavailable."""
     target_id = str(target.get("id") or "").strip()
-    if not target_id:
-        return {"ok": False, "error": "视频抓取目标缺少账号 target_id"}
+    page_id = str(target.get("open_page_id") or "").strip()
+    if not target_id and not page_id:
+        return {"ok": False, "error": "视频抓取目标缺少 target_id 或 open_page_id"}
     try:
         from routes.web_injection_command_routes import (
             consume_web_command_details,
@@ -128,6 +129,7 @@ def _capture_video_via_bound_extension(
             target_id,
             action="harvest_video",
             harvest_rule={**rule, "wait_timeout_sec": timeout_sec},
+            page_id=page_id,
         )
         completed = wait_web_command(
             command["id"],
@@ -364,13 +366,18 @@ def api_media_harvest_start():
     fetch_mode = str((harvest_rule or {}).get("fetch_mode") or "server")
     if rule_mode in {"video_src", "network_resource"} and fetch_mode == "server":
         from cdp_browser import _page_for_target
-        from routes.web_injection_command_routes import is_web_target_extension_live
+        from routes.web_injection_command_routes import (
+            is_web_page_extension_live,
+            is_web_target_extension_live,
+        )
 
         cdp_live = bool(target and _page_for_target(target, timeout=0.25))
-        extension_live = bool(
-            target
-            and is_web_target_extension_live(str(target.get("id") or ""), min_protocol=4)
-        )
+        open_page_id = str((target or {}).get("open_page_id") or "")
+        extension_live = bool(target and (
+            is_web_page_extension_live(open_page_id, min_protocol=5)
+            if open_page_id
+            else is_web_target_extension_live(str(target.get("id") or ""), min_protocol=4)
+        ))
         if not cdp_live and not extension_live:
             return jsonify({
                 "ok": False,
@@ -474,3 +481,145 @@ def api_media_harvest_cancel(job_id: str):
     if snap["status"] not in _TERMINAL_STATUSES:
         snap["status"] = "cancelling"
     return jsonify({"ok": True, **snap}), 202
+
+
+_MIN_IMAGE_DIMENSION = 80   # px — ignore tiny icons/tracking pixels
+_MIN_IMAGE_BYTES = 4096     # byte size heuristic for data-uri filter
+
+
+@media_harvest_bp.route("/api/media/harvest/scan-all-tabs", methods=["POST"])
+def api_media_harvest_scan_all_tabs():
+    """Scan every open browser tab on all configured CDP ports and extract
+    media URLs (videos + images) found in the DOM.
+
+    Request body (all fields optional):
+      {
+        "ports": [9222, 9223, ...],   // CDP ports to scan; defaults to all ports in web_targets.json
+        "include_images": true,        // also harvest <img> elements (default true)
+        "include_videos": true,        // harvest <video> elements (default true)
+        "min_image_width": 80,         // skip images narrower than this (default 80px)
+        "timeout": 1.5,                // per-port connect timeout in seconds (default 1.5)
+      }
+
+    Response:
+      {
+        "ok": true,
+        "tabs": [
+          {
+            "port": 9222,
+            "tab_url": "https://...",
+            "tab_title": "...",
+            "videos": ["https://media.pixverse.ai/..."],
+            "images": ["https://..."],
+          },
+          ...
+        ],
+        "total_videos": N,
+        "total_images": M,
+      }
+    """
+    payload = request.get_json(silent=True) or {}
+    include_images = bool(payload.get("include_images", True))
+    include_videos = bool(payload.get("include_videos", True))
+    min_image_width = int(payload.get("min_image_width", _MIN_IMAGE_DIMENSION))
+    try:
+        cdp_timeout = float(payload.get("timeout", 1.5))
+        cdp_timeout = max(0.3, min(cdp_timeout, 10.0))
+    except (TypeError, ValueError):
+        cdp_timeout = 1.5
+
+    # Determine which ports to scan
+    if "ports" in payload and isinstance(payload["ports"], list):
+        ports = [int(p) for p in payload["ports"] if str(p).isdigit() or isinstance(p, int)]
+    else:
+        # Collect all cdp_port values from web_targets.json
+        try:
+            from routes.misc_routes import _read_web_targets
+            all_targets = _read_web_targets()
+        except Exception:
+            all_targets = []
+        seen = set()
+        ports = []
+        for t in all_targets:
+            p = t.get("cdp_port")
+            if p and isinstance(p, int) and p not in seen:
+                seen.add(p)
+                ports.append(p)
+
+    if not ports:
+        return jsonify({"ok": True, "tabs": [], "total_videos": 0, "total_images": 0,
+                        "warning": "没有可用的 CDP 端口，请先打开 Chrome 并配置 web targets"}), 200
+
+    from cdp_browser import scan_all_open_tabs, evaluate
+
+    open_tabs = scan_all_open_tabs(ports, timeout=cdp_timeout)
+
+    tabs_result = []
+    total_videos = 0
+    total_images = 0
+
+    # JS to extract all video + image URLs from a tab
+    min_w = int(min_image_width)
+    js_expr = f"""(() => {{
+      const videos = [];
+      const images = [];
+      if ({str(include_videos).lower()}) {{
+        document.querySelectorAll('video,source').forEach(el => {{
+          const src = el.currentSrc || el.src || el.getAttribute('src') || '';
+          if (src && !src.startsWith('blob:') && !src.startsWith('data:') && !videos.includes(src))
+            videos.push(src);
+        }});
+        // Also check performance resource entries for video MIME types
+        performance.getEntriesByType('resource').forEach(e => {{
+          const n = e.name;
+          if (n && (n.includes('.mp4') || n.includes('.webm') || n.includes('.mov'))
+              && !n.startsWith('blob:') && !n.startsWith('data:') && !videos.includes(n))
+            videos.push(n);
+        }});
+      }}
+      if ({str(include_images).lower()}) {{
+        document.querySelectorAll('img').forEach(el => {{
+          const src = el.currentSrc || el.src || '';
+          if (src && !src.startsWith('blob:') && !src.startsWith('data:')
+              && el.naturalWidth >= {min_w} && el.naturalHeight >= {min_w}
+              && !images.includes(src))
+            images.push(src);
+        }});
+        // Also check CSS background-image for visible elements
+        document.querySelectorAll('[style*="background-image"]').forEach(el => {{
+          const m = (el.style.backgroundImage || '').match(/url\\(["']?([^"')]+)["']?\\)/);
+          if (m && m[1] && !m[1].startsWith('data:') && !images.includes(m[1]))
+            images.push(m[1]);
+        }});
+      }}
+      return {{ok: true, videos, images}};
+    }})()"""
+
+    for tab in open_tabs:
+        ws_url = tab.get("webSocketDebuggerUrl", "")
+        if not ws_url:
+            continue
+        try:
+            result = evaluate(tab, js_expr, timeout=5.0)
+        except Exception:
+            result = None
+        if not isinstance(result, dict) or not result.get("ok"):
+            continue
+        vids = [v for v in (result.get("videos") or []) if isinstance(v, str) and v.strip()]
+        imgs = [i for i in (result.get("images") or []) if isinstance(i, str) and i.strip()]
+        total_videos += len(vids)
+        total_images += len(imgs)
+        tabs_result.append({
+            "port": tab["port"],
+            "tab_url": tab["url"],
+            "tab_title": tab["title"],
+            "videos": vids,
+            "images": imgs,
+        })
+
+    return jsonify({
+        "ok": True,
+        "tabs": tabs_result,
+        "total_videos": total_videos,
+        "total_images": total_images,
+    }), 200
