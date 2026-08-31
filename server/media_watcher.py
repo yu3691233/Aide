@@ -1206,7 +1206,7 @@ def get_known_download_dirs(target_obj: Optional[Dict[str, Any]] = None) -> List
 
 
 def set_image_to_clipboard(image_path: str) -> bool:
-    """将指定图片文件作为 Bitmap 数据写入 Windows 系统剪贴板"""
+    """将指定图片文件作为 Bitmap 数据和文件列表写入 Windows 系统剪贴板（保留真实文件名）"""
     abs_path = os.path.abspath(image_path)
     if not os.path.exists(abs_path):
         print(f"[ERROR] Image file does not exist: {abs_path}", flush=True)
@@ -1217,17 +1217,21 @@ def set_image_to_clipboard(image_path: str) -> bool:
         return False
 
     try:
+        import base64
         ps_script = f"""
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$bmp = [System.Drawing.Bitmap]::FromFile('{abs_path}')
-[System.Windows.Forms.Clipboard]::SetImage($bmp)
-Start-Sleep -Milliseconds 100
-$bmp.Dispose()
+$data = New-Object System.Windows.Forms.DataObject
+$files = New-Object System.Collections.Specialized.StringCollection
+$files.Add(@'
+{abs_path}
+'@)
+$data.SetFileDropList($files)
+[System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
 """
+        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
         creationflags = 0x08000000  # CREATE_NO_WINDOW
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
+            ["powershell", "-NoProfile", "-STA", "-EncodedCommand", encoded],
             capture_output=True,
             text=True,
             creationflags=creationflags,

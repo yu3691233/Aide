@@ -173,7 +173,7 @@ def is_ide_reachable(ide):
 
 
 def set_image_to_clipboard(image_path):
-    """通过 PowerShell 把图片本身写入 Windows 系统剪贴板"""
+    """通过 PowerShell 把图片写入 Windows 系统剪贴板（同时支持位图和文件拖放格式，保留真实文件名）"""
     if os.name != 'nt':
         return False
     try:
@@ -184,15 +184,13 @@ def set_image_to_clipboard(image_path):
             return False
         ps_script = f"""
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$img = [System.Drawing.Image]::FromFile(@'
+$data = New-Object System.Windows.Forms.DataObject
+$files = New-Object System.Collections.Specialized.StringCollection
+$files.Add(@'
 {abs_path}
 '@)
-$bmp = New-Object System.Drawing.Bitmap $img
-$img.Dispose()
-[System.Windows.Forms.Clipboard]::SetImage($bmp)
-Start-Sleep -Milliseconds 100
-$bmp.Dispose()
+$data.SetFileDropList($files)
+[System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
 """
         encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
         creationflags = 0x08000000  # CREATE_NO_WINDOW
