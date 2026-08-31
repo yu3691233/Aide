@@ -3,6 +3,69 @@
 
   let hoveredEl = null;
 
+  // Common editor surfaces used by Agent/chat products.  `contenteditable`
+  // may be `plaintext-only` (not just `true`), while Lexical/Slate editors
+  // frequently expose their own semantic attributes.
+  const AGENT_EDITABLE_SELECTOR = [
+    "textarea",
+    "input:not([type])",
+    "input[type='text']",
+    "input[type='search']",
+    "[contenteditable]:not([contenteditable='false'])",
+    "[role='textbox']",
+    "[aria-multiline='true']",
+    "[data-lexical-editor='true']",
+    "[data-slate-editor='true']"
+  ].join(",");
+
+  function resolveEditableTarget(event) {
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [event.target];
+    for (const node of path) {
+      if (!(node instanceof Element)) continue;
+      if (node.matches(AGENT_EDITABLE_SELECTOR)) return node;
+      const closest = node.closest(AGENT_EDITABLE_SELECTOR);
+      if (closest) return closest;
+    }
+    return null;
+  }
+
+  function querySelectorAllDeep(selector, root = document) {
+    const found = [];
+    const visit = currentRoot => {
+      try {
+        currentRoot.querySelectorAll(selector).forEach(el => found.push(el));
+        currentRoot.querySelectorAll("*").forEach(el => {
+          if (el.shadowRoot) visit(el.shadowRoot);
+        });
+      } catch (_) {}
+    };
+    visit(root);
+    return Array.from(new Set(found));
+  }
+
+  function buildPromptSelectors(input, info) {
+    const selectors = [];
+    const escapeAttr = value => String(value || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+    if (info.placeholder) selectors.push(`${info.tag}[placeholder='${escapeAttr(info.placeholder)}']`);
+    if (info.id) selectors.push(`${info.tag}#${CSS.escape(info.id)}`);
+    const testId = input.getAttribute("data-testid");
+    if (testId) selectors.push(`[data-testid='${escapeAttr(testId)}']`);
+    if (input.getAttribute("data-lexical-editor") === "true") selectors.push("[data-lexical-editor='true']");
+    if (input.getAttribute("data-slate-editor") === "true") selectors.push("[data-slate-editor='true']");
+    if (info.role === "textbox" && info.ariaLabel) {
+      selectors.push(`[role='textbox'][aria-label='${escapeAttr(info.ariaLabel)}']`);
+    }
+    if (input.hasAttribute("contenteditable")) {
+      selectors.push(`${info.tag}[contenteditable]:not([contenteditable='false'])`);
+    }
+    const classes = info.className.split(/\s+/).filter(Boolean)
+      .filter(cls => !/^(css-|[a-z0-9_-]{18,}$)/i.test(cls))
+      .sort((a, b) => Number(!/(prompt|editor|composer|input|chat)/i.test(a)) - Number(!/(prompt|editor|composer|input|chat)/i.test(b)));
+    classes.slice(0, 3).forEach(cls => selectors.push(`${info.tag}.${CSS.escape(cls)}`));
+    if (!selectors.length) selectors.push(info.cssSelector || AGENT_EDITABLE_SELECTOR);
+    return { selectors: Array.from(new Set(selectors)), classes };
+  }
+
   function getXPath(el) {
     if (!el) return "";
     const parts = [];
@@ -57,6 +120,9 @@
       text: isSensitiveInput(el) ? "" : (el.textContent || "").trim().slice(0, 200),
       ariaLabel: el.getAttribute("aria-label") || "",
       placeholder: el.getAttribute("placeholder") || "",
+      contentEditable: el.getAttribute("contenteditable") || "",
+      ariaMultiline: el.getAttribute("aria-multiline") || "",
+      dataTestId: el.getAttribute("data-testid") || "",
       role,
       inputType,
       componentType,
@@ -167,21 +233,14 @@
     if ((e.shiftKey && e.altKey) || pickerMode === "web") {
       e.preventDefault();
       e.stopPropagation();
-      const input = e.target.closest("input, textarea, [contenteditable='true'], [role='textbox']");
+      const input = resolveEditableTarget(e);
       if (!input) {
-        showToast("请点击真实的 input、textarea 或可编辑输入框", true);
+        showToast("请点击真实的输入框或 Agent 富文本编辑器", true);
         return;
       }
       flash(input);
       const info = collectInfo(input);
-      const selectors = [];
-      const escapedPlaceholder = info.placeholder.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
-      if (info.placeholder) selectors.push(`${info.tag}[placeholder='${escapedPlaceholder}']`);
-      if (info.id) selectors.push(`${info.tag}#${CSS.escape(info.id)}`);
-      const classes = info.className.split(/\s+/).filter(Boolean)
-        .sort((a, b) => Number(!a.toLowerCase().includes("prompt")) - Number(!b.toLowerCase().includes("prompt")));
-      classes.slice(0, 3).forEach(cls => selectors.push(`${info.tag}.${CSS.escape(cls)}`));
-      if (!selectors.length) selectors.push(info.cssSelector || info.tag);
+      const { selectors, classes } = buildPromptSelectors(input, info);
       const marker = "聚焦成功";
       if (!setInputValue(input, marker)) {
         showToast("已找到输入框，但验证文字写入失败", true);
@@ -200,7 +259,9 @@
       cleanUrl.hash = hashParams.toString() ? `#${hashParams}` : "";
 
       const targetData = {
-        id: boundTargetId || ("web_" + Date.now().toString().slice(-6)),
+        // An empty id lets the server reuse the stable extension-profile
+        // account identity supplied by background.js after a tab/session reset.
+        id: boundTargetId || "",
         name: document.title ? document.title.slice(0, 24) : "Web 输入框",
         window_title: document.title || "",
         url: cleanUrl.href,
@@ -249,6 +310,9 @@
             ? (input.innerText || input.textContent || "")
             : (input.value || "");
           if (verified !== marker) throw new Error("标定后自动聚焦验证未通过");
+          if (!setInputValue(input, "")) throw new Error("标定成功，但验证文字清除失败");
+          await sleep(120);
+          await focusPromptInput(input);
           showToast("🎯 标定成功，自动聚焦验证已通过");
         } else {
           showToast("⚠️ 标定同步失败: " + (d.error || ""), true);
@@ -537,9 +601,9 @@
     function findComposer() {
       const selectors = [
         "#prompt-textarea",
-        ".ProseMirror[contenteditable='true']",
+        ".ProseMirror[contenteditable]:not([contenteditable='false'])",
         'textarea[data-testid="chat-input"]',
-        "[contenteditable='true']",
+        "[contenteditable]:not([contenteditable='false'])",
       ];
       for (const sel of selectors) {
         const el = document.querySelector(sel);
@@ -839,7 +903,7 @@
   function findPromptInput() {
     // 1. 优先当前获得焦点的输入框
     const active = document.activeElement;
-    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)) {
+    if (active && active.matches && active.matches(AGENT_EDITABLE_SELECTOR)) {
       return active;
     }
     // 2. 查找常见的 AI 提示词输入框选择器
@@ -849,14 +913,18 @@
       "textarea[placeholder*='描述' i]",
       "textarea[placeholder*='story' i]",
       "textarea[placeholder*='video' i]",
-      "div[contenteditable='true'][role='textbox']",
-      "div[contenteditable='true']",
+      "[data-lexical-editor='true']",
+      "[data-slate-editor='true']",
+      "[contenteditable]:not([contenteditable='false'])[role='textbox']",
+      "[contenteditable]:not([contenteditable='false'])",
+      "[aria-multiline='true']",
       "textarea",
-      "input[type='text']"
+      "input[type='text']",
+      "input[type='search']"
     ];
     for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      if (el && el.offsetParent !== null) {
+      const el = querySelectorAllDeep(sel).find(candidate => candidate.offsetParent !== null);
+      if (el) {
         return el;
       }
     }
@@ -866,7 +934,7 @@
   function setInputValue(input, value) {
     if (!input) return false;
     input.focus();
-    if (input.isContentEditable || input.getAttribute("contenteditable") === "true" || input.getAttribute("role") === "textbox") {
+    if (input.isContentEditable || (input.hasAttribute("contenteditable") && input.getAttribute("contenteditable") !== "false") || input.getAttribute("role") === "textbox") {
       try {
         // 优先使用 execCommand('selectAll') 清除旧内容后插入新文本
         // 这是 Slate.js / Draft.js / Lexical / Flow 富文本编辑器唯一不破坏内部虚拟树与按键监听的注入方式
@@ -942,7 +1010,7 @@
         ? "input.prompt-input-KcV3eA"
         : input.matches("textarea.prompt-textarea-VmuAIn")
           ? "textarea.prompt-textarea-VmuAIn"
-          : input.isContentEditable ? "[contenteditable='true']" : "[role='textbox']";
+          : input.hasAttribute("contenteditable") ? "[contenteditable]:not([contenteditable='false'])" : "[role='textbox']";
       sendResponse({ ok: true, selector, tag: input.tagName.toLowerCase(), placeholder: input.getAttribute("placeholder") || "" });
       return true;
     }
@@ -1016,16 +1084,14 @@
     if (location.hostname === "dreamina.capcut.com") return null;
     // 1. 优先检测当前已有焦点的输入框
     const active = document.activeElement;
-    if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)) {
+    if (active && active.matches && active.matches(AGENT_EDITABLE_SELECTOR)) {
       if (active.offsetWidth > 100 && active.offsetHeight > 20) {
         return active;
       }
     }
 
     // 2. 收集页面所有可编辑/输入候选元素
-    const candidates = Array.from(document.querySelectorAll(
-      "textarea, input[type='text'], input:not([type]), div[contenteditable='true'], [role='textbox']"
-    )).filter(el => {
+    const candidates = querySelectorAllDeep(AGENT_EDITABLE_SELECTOR).filter(el => {
       if (!el || el.offsetParent === null) return false;
       const rect = el.getBoundingClientRect();
       return rect.width >= 120 && rect.height >= 24; // 排除搜索小图标或微型输入框
@@ -1176,6 +1242,36 @@
     }
   }
 
+  let targetResolvePromise = null;
+  let targetResolveAttemptAt = 0;
+
+  async function ensureAideLinkTargetId() {
+    const existing = getAideLinkTargetId();
+    if (existing) return existing;
+    if (targetResolvePromise) return targetResolvePromise;
+    if (Date.now() - targetResolveAttemptAt < 3000) return "";
+    targetResolveAttemptAt = Date.now();
+    targetResolvePromise = (async () => {
+      try {
+        const response = await sendMessageToBackground({
+          type: "WEB_TARGET_RESOLVE",
+          url: location.href,
+        });
+        const targetId = String((response && response.target && response.target.id) || "").trim();
+        if (targetId) {
+          sessionStorage.setItem("aidelink_web_target_id", targetId);
+          return targetId;
+        }
+      } catch (_) {}
+      return "";
+    })();
+    try {
+      return await targetResolvePromise;
+    } finally {
+      targetResolvePromise = null;
+    }
+  }
+
   function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
@@ -1184,7 +1280,7 @@
     const matches = [];
     for (const selector of selectors || []) {
       try {
-        document.querySelectorAll(selector).forEach(el => {
+        querySelectorAllDeep(selector).forEach(el => {
           const rect = el.getBoundingClientRect();
           const cls = typeof el.className === "string" ? el.className : "";
           if (rect.width > 0 && rect.height > 0 && !cls.includes("collapsed")) {
@@ -1412,10 +1508,77 @@
     throw new Error(allowExisting ? "当前页面未发现可抓取的视频地址" : "等待新生成视频地址超时");
   }
 
+  function isDoubaoPage() {
+    const host = String(location.hostname || "").toLowerCase();
+    return host === "doubao.com" || host.endsWith(".doubao.com")
+      || host === "dola.com" || host.endsWith(".dola.com");
+  }
+
+  function visibleButtonText(button) {
+    return String((button && (button.innerText || button.textContent)) || "").replace(/\s+/g, "").trim();
+  }
+
+  function findDoubaoVideoModeButton() {
+    const exactSelectors = [
+      "button[data-component-type='skill-item'][data-skill-id='skill_bar_button_17']",
+      "button[data-component-type='skill-item'][data-input-engine-action-source='actionbar']",
+      "button.skill-bar-button[data-dbx-name='button']"
+    ];
+    for (const selector of exactSelectors) {
+      const button = querySelectorAllDeep(selector).find(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && visibleButtonText(el).includes("视频生成");
+      });
+      if (button) return { button, selector };
+    }
+    return null;
+  }
+
+  function readDoubaoModeSignal(button) {
+    const cls = String(button.className || "");
+    return button.getAttribute("aria-pressed") === "true"
+      || button.getAttribute("data-selected") === "true"
+      || button.getAttribute("data-active") === "true"
+      || ["active", "selected", "checked"].includes(String(button.getAttribute("data-state") || "").toLowerCase())
+      || /(^|\s)(active|selected)(\s|$)/i.test(cls);
+  }
+
+  async function ensureDoubaoVideoMode(command) {
+    if (String(command.generation_type || "").toLowerCase() !== "video" || !isDoubaoPage()) {
+      return { requested: false };
+    }
+    const match = findDoubaoVideoModeButton();
+    if (!match) {
+      throw new Error("豆包页面未找到“视频生成”模式按钮，已阻止派发，避免把视频提示词发送到普通对话");
+    }
+    const { button, selector } = match;
+    const alreadyActive = readDoubaoModeSignal(button);
+    if (!alreadyActive) {
+      button.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+      button.focus({ preventScroll: true });
+      button.click();
+      await sleep(800);
+    }
+    const current = findDoubaoVideoModeButton();
+    if (!current || visibleButtonText(current.button) !== "视频生成") {
+      throw new Error("已点击豆包“视频生成”，但页面没有保留该模式入口，无法确认切换结果");
+    }
+    return {
+      requested: true,
+      clicked: !alreadyActive,
+      label: "视频生成",
+      selector,
+      activeSignal: readDoubaoModeSignal(current.button),
+    };
+  }
+
   async function executeWebCommand(command) {
     if (command.action === "harvest_video") {
       return harvestVideoCommand(command);
     }
+    // Video dispatch is explicitly marked by Aide Video.  Ordinary Doubao
+    // conversations and focus tests do not switch modes.
+    const videoMode = await ensureDoubaoVideoMode(command);
     const configuredSelectors = Array.isArray(command.prompt_selectors) ? command.prompt_selectors : [];
     const input = await waitForPromptInput(30000, configuredSelectors);
     if (!input) throw new Error("页面加载完成后仍未找到提示词输入框");
@@ -1430,9 +1593,8 @@
       height: Math.round(el.getBoundingClientRect().height)
     });
     if (command.action === "inspect") {
-      const candidates = Array.from(document.querySelectorAll(
-        "textarea, input[type='text'], input:not([type]), [contenteditable='true'], [role='textbox']"
-      )).filter(el => el.offsetWidth > 0 && el.offsetHeight > 0).slice(0, 20).map(describe);
+      const candidates = querySelectorAllDeep(AGENT_EDITABLE_SELECTOR)
+        .filter(el => el.offsetWidth > 0 && el.offsetHeight > 0).slice(0, 20).map(describe);
       const fileInputs = Array.from(document.querySelectorAll("input[type='file']")).slice(0, 20).map(el => ({
         id: el.id || "",
         className: typeof el.className === "string" ? el.className : "",
@@ -1442,7 +1604,7 @@
         parentClassName: el.parentElement && typeof el.parentElement.className === "string" ? el.parentElement.className : "",
         parentText: (el.parentElement && el.parentElement.innerText || "").trim().replace(/\s+/g, " ").slice(0, 160)
       }));
-      return { matched: describe(input), candidates, fileInputs };
+      return { matched: describe(input), candidates, fileInputs, videoMode };
     }
     if (command.action === "focus") {
       const marker = command.focus_text || "聚焦成功";
@@ -1543,6 +1705,7 @@
       focused: true,
       promptInjected: !prompt || actual === prompt,
       image,
+      videoMode,
       tag: currentInput.tagName.toLowerCase(),
       placeholder: currentInput.getAttribute("placeholder") || ""
     };
@@ -1603,7 +1766,7 @@
   }
 
   async function pollWebCommand() {
-    const targetId = getAideLinkTargetId();
+    const targetId = await ensureAideLinkTargetId();
     if (webCommandBusy) return;
     const pageId = await getWebCommandPageId();
     if (!targetId && !pageId) return;

@@ -133,6 +133,39 @@ PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
             "settle_ms": 1200,
         },
     },
+    "doubao": {
+        "domains": ("doubao.com", "dola.com"),
+        "prompt_selectors": (
+            "div.tiptap.ProseMirror[contenteditable]:not([contenteditable='false'])",
+            ".ProseMirror[contenteditable]:not([contenteditable='false'])",
+            "[data-lexical-editor='true']",
+            "[contenteditable]:not([contenteditable='false'])[role='textbox']",
+            "[contenteditable]:not([contenteditable='false'])",
+            "[role='textbox']",
+            "textarea",
+        ),
+        "model_selectors": ("[role='combobox']", "button"),
+        "mode_selectors": (
+            "button[data-component-type='skill-item'][data-skill-id='skill_bar_button_17']",
+            "button[data-component-type='skill-item'][data-input-engine-action-source='actionbar']",
+            "button.skill-bar-button[data-dbx-name='button']",
+        ),
+        "load_markers": ("ProseMirror", "豆包", "视频生成"),
+        "uia_prompt_terms": ("问问豆包", "发送消息", "描述你想生成的视频"),
+        "duration_min_sec": 0,
+        "duration_max_sec": 0,
+        "duration_control": "platform",
+        "harvest_defaults": {
+            "mode": "video_src",
+            "video_selectors": ("video",),
+            "video_url_attribute": "currentSrc",
+            "fetch_mode": "browser_download",
+            "download_selectors": (),
+            "resource_url_patterns": ("doubao", "byteimg", "bytecdn", ".mp4"),
+            "wait_timeout_sec": 240,
+            "settle_ms": 1500,
+        },
+    },
     "pixverse": {
         "domains": ("pixverse.ai", "app.pixverse.ai"),
         "prompt_selectors": (
@@ -185,7 +218,8 @@ class _PromptElementParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         values = {str(key).lower(): str(value or "") for key, value in attrs}
-        if tag.lower() in {"input", "textarea"} or values.get("contenteditable", "").lower() == "true":
+        contenteditable = values.get("contenteditable", "").lower()
+        if tag.lower() in {"input", "textarea"} or (contenteditable and contenteditable != "false"):
             self.elements.append({"tag": tag.lower(), "attrs": values})
 
 
@@ -217,7 +251,7 @@ def parse_prompt_element(source: str) -> Dict[str, Any]:
         )
         selectors.extend(f"{tag}.{value}" for value in semantic_classes[:3])
         if not placeholder and not element_id and not classes:
-            selectors.append(f"[contenteditable='true']" if attrs.get("contenteditable", "").lower() == "true" else tag)
+            selectors.append("[contenteditable]:not([contenteditable='false'])" if attrs.get("contenteditable", "").lower() not in {"", "false"} else tag)
     primary = parser.elements[0]
     primary_placeholder = primary["attrs"].get("placeholder", "").strip()
     return {

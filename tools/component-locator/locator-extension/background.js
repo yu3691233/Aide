@@ -8,6 +8,7 @@ const LAST_SUCCESS_KEY = "aidelinkTaskLastSuccess";
 const LAST_ERROR_KEY = "aidelinkTaskLastError";
 const SETTINGS_KEY = "aidelinkSettings";
 const AUTO_LOG_KEY = "aidelinkAutoExecLog";
+const BROWSER_INSTANCE_KEY = "aidelinkBrowserInstanceId";
 const WEB_PAGE_SESSION_ID = crypto.randomUUID();
 const MAX_RECORDS = 300;
 const MAX_AGE_MS = 180 * 24 * 3600 * 1000; // 去重记录保留 180 天
@@ -66,6 +67,15 @@ function removeStorage(keys) {
       resolve();
     });
   });
+}
+
+async function getBrowserInstanceId() {
+  let instanceId = String((await readStorage(BROWSER_INSTANCE_KEY)) || "").trim();
+  if (!instanceId) {
+    instanceId = crypto.randomUUID();
+    await writeStorage({ [BROWSER_INSTANCE_KEY]: instanceId });
+  }
+  return instanceId;
 }
 
 async function readSettings() {
@@ -424,10 +434,52 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   } else if (msg.type === "WEB_TARGET_REGISTER") {
     Promise.resolve()
       .then(async () => {
+        const browserInstanceId = await getBrowserInstanceId();
+        const source = { ...(msg.target || {}) };
+        let hostname = "unknown";
+        try {
+          hostname = new URL(source.launch_url || source.url || sender.tab?.url || "").hostname.toLowerCase() || "unknown";
+        } catch (_) {}
+        const browserInstanceLabel = `Chrome ${browserInstanceId.slice(0, 8)}`;
+        const target = {
+          ...source,
+          account_key: source.account_key || `extension:${browserInstanceId}:${hostname}`,
+          browser_instance_id: browserInstanceId,
+          browser_instance_label: source.browser_instance_label || browserInstanceLabel,
+          browser_window_id: sender.tab && sender.tab.windowId != null ? sender.tab.windowId : undefined,
+          browser_tab_id: sender.tab && sender.tab.id != null ? sender.tab.id : undefined,
+          browser_user_agent: navigator.userAgent || "",
+        };
+        if (!target.account_email && !target.account_name && target.name && !target.name.includes(browserInstanceLabel)) {
+          target.name = `${target.name} (${browserInstanceLabel})`;
+        }
         const res = await fetch(`${SERVER}/api/web-targets/register`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(msg.target || {}),
+          body: JSON.stringify(target),
+        });
+        const body = await res.json().catch(() => ({}));
+        sendResponse(body);
+      })
+      .catch((e) => {
+        sendResponse({ ok: false, error: e && e.message ? e.message : String(e) });
+      });
+    return true;
+  } else if (msg.type === "WEB_TARGET_RESOLVE") {
+    Promise.resolve()
+      .then(async () => {
+        if (!sender.tab || sender.tab.active !== true) {
+          sendResponse({ ok: true, target: null });
+          return;
+        }
+        const browserInstanceId = await getBrowserInstanceId();
+        const res = await fetch(`${SERVER}/api/web-targets/resolve-extension`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            browser_instance_id: browserInstanceId,
+            url: String(msg.url || sender.tab.url || ""),
+          }),
         });
         const body = await res.json().catch(() => ({}));
         sendResponse(body);

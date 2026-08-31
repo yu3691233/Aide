@@ -98,6 +98,49 @@ class WebTargetCliSettingsTests(unittest.TestCase):
         self.assertEqual("", target["account_email"])
         self.assertEqual("即梦主账号", target["name"])
 
+    def test_extension_profile_identity_separates_accounts_and_reuses_same_profile(self):
+        base = {
+            "name": "豆包 (Chrome profile)",
+            "window_title": "豆包",
+            "launch_url": "https://www.doubao.com/chat/",
+            "browser_instance_label": "Chrome profile",
+        }
+        first = self.client.post("/api/web-targets/register", json={
+            **base,
+            "account_key": "extension:profile-a:www.doubao.com",
+            "browser_instance_id": "profile-a",
+            "browser_window_id": 11,
+            "browser_tab_id": 101,
+        }).get_json()["target"]
+        second = self.client.post("/api/web-targets/register", json={
+            **base,
+            "account_key": "extension:profile-b:www.doubao.com",
+            "browser_instance_id": "profile-b",
+            "browser_window_id": 22,
+            "browser_tab_id": 202,
+        }).get_json()["target"]
+        repeated = self.client.post("/api/web-targets/register", json={
+            **base,
+            "account_key": "extension:profile-a:www.doubao.com",
+            "browser_instance_id": "profile-a",
+            "browser_window_id": 33,
+            "browser_tab_id": 303,
+        }).get_json()["target"]
+
+        self.assertNotEqual(first["id"], second["id"])
+        self.assertEqual(first["id"], repeated["id"])
+        self.assertEqual("profile-a", repeated["browser_instance_id"])
+        self.assertEqual(33, repeated["browser_window_id"])
+        self.assertEqual(303, repeated["browser_tab_id"])
+        self.assertEqual(2, len(misc_routes._read_web_targets()))
+
+        resolved = self.client.post("/api/web-targets/resolve-extension", json={
+            "browser_instance_id": "profile-a",
+            "url": "https://www.doubao.com/chat/new-session",
+        }).get_json()
+        self.assertTrue(resolved["ok"])
+        self.assertEqual(first["id"], resolved["target"]["id"])
+
     def test_dreamina_free_account_defaults_to_one_generation_per_day(self):
         response = self.client.post("/api/web-targets/register", json={
             "id": "target_dreamina_free",
@@ -109,6 +152,18 @@ class WebTargetCliSettingsTests(unittest.TestCase):
         target = response.get_json()["target"]
         self.assertEqual(1, target["daily_generation_limit"])
         self.assertEqual("has_quota", target["quota_status"])
+
+    def test_video_generation_type_is_forwarded_to_dispatch_engine(self):
+        with patch("media_watcher.inject_to_native_target", return_value={"ok": True}) as inject:
+            response = self.client.post("/api/web-targets/inject", json={
+                "target": {"id": "doubao-1", "platform_config_id": "doubao"},
+                "prompt": "生成视频",
+                "generation_type": "video",
+            })
+
+        self.assertEqual(200, response.status_code)
+        self.assertTrue(response.get_json()["ok"])
+        self.assertEqual("video", inject.call_args.kwargs["generation_type"])
 
     def test_dreamina_account_is_unavailable_after_today_limit(self):
         from datetime import date

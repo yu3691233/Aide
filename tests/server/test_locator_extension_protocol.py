@@ -22,6 +22,17 @@ class LocatorExtensionProtocolTests(unittest.TestCase):
         self.assertIn('setInputValue(input, "")', content)
         self.assertIn('msg.type === "GET_WEB_PAGE_ID"', background)
         self.assertIn('id: String(msg.command_id || msg.id || "")', background)
+        self.assertIn('const BROWSER_INSTANCE_KEY = "aidelinkBrowserInstanceId"', background)
+        self.assertIn("browser_instance_id: browserInstanceId", background)
+        self.assertIn("account_key: source.account_key || `extension:${browserInstanceId}:${hostname}`", background)
+        self.assertIn("event.composedPath", content)
+        self.assertIn("[contenteditable]:not([contenteditable='false'])", content)
+        self.assertIn("[data-lexical-editor='true']", content)
+        self.assertIn("data-skill-id='skill_bar_button_17'", content)
+        self.assertIn('command.generation_type || ""', content)
+        self.assertIn('msg.type === "WEB_TARGET_RESOLVE"', background)
+        self.assertIn("async function ensureAideLinkTargetId()", content)
+        self.assertIn('sessionStorage.setItem("aidelink_web_target_id", targetId)', content)
         self.assertGreaterEqual(tuple(map(int, manifest["version"].split("."))), (2, 3, 6))
 
 

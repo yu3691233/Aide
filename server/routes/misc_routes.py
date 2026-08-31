@@ -9,6 +9,7 @@ import json
 import socket
 import time
 import re
+import uuid
 from urllib.parse import urlparse, unquote
 from paths import CONFIG_FILE
 from json_utils import safe_read_json, safe_write_json
@@ -493,20 +494,25 @@ def api_register_web_target():
         window_title = str(payload.get("window_title") or "").strip().lower()
         candidate = next((item for item in all_existing if (
             account_key and str(item.get("account_key") or "").strip().lower() == account_key
+            and (
+                not platform_key
+                or item.get("platform_id") == platform_key
+                or item.get("platform_config_id") == platform_key
+            )
         ) or (
             user_data and profile_dir and
             str(item.get("browser_user_data_dir") or "").strip().lower() == user_data and
             str(item.get("browser_profile_directory") or "").strip().lower() == profile_dir and
             (not platform_key or item.get("platform_id") == platform_key or item.get("platform_config_id") == platform_key)
         ) or (
-            platform_key and window_title and
+            not account_key and platform_key and window_title and
             str(item.get("window_title") or "").strip().lower() == window_title and
             (item.get("platform_id") == platform_key or item.get("platform_config_id") == platform_key)
         )), None)
         if candidate:
             target_id = str(candidate.get("id") or "")
             existing = candidate
-    target_id = target_id or f"target_{int(time.time()*1000)%100000}"
+    target_id = target_id or f"web_{uuid.uuid4().hex[:12]}"
     user_given_name = str(payload.get("name") or payload.get("account_email") or "").strip()
     if user_given_name:
         name = user_given_name
@@ -529,6 +535,7 @@ def api_register_web_target():
             or ""
         ).strip(),
         "account_name": payload.get("account_name") or existing.get("account_name", ""),
+        "account_key": payload.get("account_key") or existing.get("account_key", ""),
         "window_title": payload.get("window_title") or existing.get("window_title") or name,
         "process_name": payload.get("process_name") or existing.get("process_name") or "",
         "hwnd": payload.get("hwnd") or existing.get("hwnd") or 0,
@@ -536,6 +543,14 @@ def api_register_web_target():
         "browser_executable": payload.get("browser_executable") or existing.get("browser_executable") or "",
         "browser_user_data_dir": payload.get("browser_user_data_dir") or existing.get("browser_user_data_dir") or "",
         "browser_profile_directory": payload.get("browser_profile_directory") or existing.get("browser_profile_directory") or "",
+        # Extensions cannot read Chrome's native User Data/Profile path, but
+        # chrome.storage.local is isolated per Chrome Profile.  Persist its
+        # generated instance id so identical accounts/pages remain distinct.
+        "browser_instance_id": payload.get("browser_instance_id") or existing.get("browser_instance_id") or "",
+        "browser_instance_label": payload.get("browser_instance_label") or existing.get("browser_instance_label") or "",
+        "browser_window_id": payload.get("browser_window_id") if payload.get("browser_window_id") is not None else existing.get("browser_window_id"),
+        "browser_tab_id": payload.get("browser_tab_id") if payload.get("browser_tab_id") is not None else existing.get("browser_tab_id"),
+        "browser_user_agent": payload.get("browser_user_agent") or existing.get("browser_user_agent") or "",
         # launch_url 保留完整路径及 query string；兼容扩展旧字段 url。
         "launch_url": (payload.get("launch_url") if payload.get("launch_url") is not None else (existing.get("launch_url") or payload.get("url") or existing.get("url") or "")) or existing.get("launch_url") or existing.get("url") or "",
         "download_dir": payload.get("download_dir") or str(Path.home() / "Downloads"),
@@ -646,6 +661,36 @@ def api_register_web_target():
         pass
     return jsonify({"ok": True, "target": target, "targets": targets})
 
+
+@misc_bp.route('/api/web-targets/resolve-extension', methods=['POST'])
+def api_resolve_extension_web_target():
+    """Resolve the saved account target for one Chrome Profile extension."""
+    payload = request.get_json(silent=True) or {}
+    instance_id = str(payload.get("browser_instance_id") or "").strip()
+    page_url = str(payload.get("url") or "").strip()
+    host = (urlparse(page_url).hostname or "").lower()
+    if not instance_id or not host:
+        return jsonify({"ok": False, "error": "缺少浏览器实例或页面地址"}), 400
+    account_key = f"extension:{instance_id}:{host}".lower()
+    matches = [
+        target for target in _read_web_targets()
+        if str(target.get("account_key") or "").strip().lower() == account_key
+    ]
+    target = matches[0] if matches else None
+    if not target:
+        return jsonify({"ok": True, "target": None})
+    launch_host = (urlparse(str(target.get("launch_url") or target.get("url") or "")).hostname or "").lower()
+    if launch_host and launch_host != host:
+        return jsonify({"ok": True, "target": None})
+    return jsonify({
+        "ok": True,
+        "target": {
+            "id": str(target.get("id") or ""),
+            "name": str(target.get("name") or ""),
+            "platform_id": str(target.get("platform_id") or target.get("platform_config_id") or ""),
+        },
+    })
+
 @misc_bp.route('/api/web-targets/calibrate', methods=['POST'])
 def api_calibrate_web_target():
     payload = request.get_json(silent=True) or {}
@@ -726,6 +771,7 @@ def api_inject_to_target():
     if image_path and str(image_path) not in image_paths:
         image_paths.insert(0, str(image_path))
     auto_send = bool(payload.get("auto_send", False))
+    generation_type = str(payload.get("generation_type") or "").strip().lower()
     # 视频工作台默认要求 Web 扩展/CDP 工具通道；保留显式 native fallback
     # 仅供平台设置/人工排障调用，不能由正常生产派发静默触发。
     allow_native_fallback = bool(payload.get("allow_native_fallback", True))
@@ -751,6 +797,7 @@ def api_inject_to_target():
             image_paths=image_paths,
             auto_send=auto_send,
             allow_native_fallback=allow_native_fallback,
+            generation_type=generation_type,
         )
         # 与测试聚焦保持一致：若派发期间按账号配置找到并使用了新窗口，
         # 立即持久化 HWND，避免下一次按同标题在多个 Dreamina 窗口间串台。

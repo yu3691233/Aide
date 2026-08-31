@@ -130,6 +130,17 @@ class WebInjectionCommandLaneTests(unittest.TestCase):
         self.assertEqual("done", saved["status"])
         self.assertTrue(saved["details"]["focused"])
 
+    def test_generation_type_is_preserved_for_extension_mode_switch(self):
+        command = commands.enqueue_web_command(
+            "target_doubao",
+            action="inject_and_send",
+            prompt="生成视频",
+            generation_type="VIDEO",
+        )
+
+        self.assertEqual("video", command["generation_type"])
+        self.assertEqual("video", commands._read()[0]["generation_type"])
+
 
 if __name__ == "__main__":
     unittest.main()

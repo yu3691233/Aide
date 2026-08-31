@@ -128,6 +128,24 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
         self.assertEqual(3, result["daily_count"])
         increment.assert_called_once_with("web_doubao")
 
+    def test_video_generation_type_reaches_extension_queue(self):
+        responses = [
+            {"ok": True, "command_id": "cmd-video"},
+            {"ok": True, "status": "done", "details": {"videoMode": {"clicked": True}}},
+        ]
+        with patch.object(media_watcher, "_web_command_request", side_effect=responses) as request:
+            result = media_watcher.dispatch_via_web_extension(
+                {"id": "web_doubao"},
+                prompt="生成视频",
+                action="inject_and_send",
+                allow_auto_open=False,
+                generation_type="video",
+            )
+
+        self.assertTrue(result["ok"])
+        enqueue_payload = request.call_args_list[0].args[1]
+        self.assertEqual("video", enqueue_payload["generation_type"])
+
     def test_plugin_target_without_cdp_skips_default_port_and_uses_uia(self):
         fake_window = SimpleNamespace(_hWnd=123, title="豆包 - Google Chrome")
         fake_inject = SimpleNamespace(
