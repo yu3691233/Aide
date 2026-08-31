@@ -16,6 +16,17 @@ def test_gemini_url_resolves_to_gemini_platform():
     assert "textarea" in profile["prompt_selectors"]
 
 
+def test_pixverse_url_exposes_direct_video_harvest_defaults():
+    profile = profile_for_url("https://app.pixverse.ai/create")
+
+    assert profile is not None
+    assert profile["id"] == "pixverse"
+    assert profile["duration_min_sec"] == 4
+    assert profile["duration_max_sec"] == 8
+    assert profile["harvest_defaults"]["mode"] == "video_src"
+    assert "/ori/" in profile["harvest_defaults"]["resource_url_patterns"]
+
+
 def test_parse_prompt_element_prefers_placeholder_and_prompt_class():
     parsed = parse_prompt_element(
         '<input translate="no" placeholder="输入文字，描述你想创作的画面内容" '

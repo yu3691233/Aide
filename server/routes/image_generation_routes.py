@@ -44,11 +44,12 @@ def api_media_generate_image():
     image_paths = [str(item) for item in (image_paths or []) if isinstance(item, str) and Path(item).is_file()]
 
     since_ts = time.time() - 2.0
+    force_new_chat = bool(payload.get("force_new_chat", True))
     success, detail = chatgpt_image_harvest.dispatch_i2i_to_chatgpt(
         prompt.strip(),
         image_paths=image_paths,
         upload_wait_sec=12.0 if image_paths else 1.0,
-        force_new_chat=True,
+        force_new_chat=force_new_chat,
         auto_switch_back=True,
     )
     if not success:

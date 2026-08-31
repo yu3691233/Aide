@@ -49,6 +49,221 @@ class EditControl:
 
 
 class MediaWatcherWebDispatchTests(unittest.TestCase):
+    def test_extension_registered_short_chinese_title_matches_open_browser_page(self):
+        target = {
+            "id": "web_doubao",
+            "name": "豆包 - 字节跳动旗下 AI 智能助手",
+            "window_title": "豆包 - 字节跳动旗下 AI 智能助手",
+            "launch_url": "https://www.doubao.com/chat/",
+            "platform_config_id": "auto_doubao_com",
+            "process_name": "",
+            "hwnd": 0,
+            "cdp_port": None,
+        }
+
+        self.assertIn("豆包", media_watcher._target_page_tokens(target))
+        self.assertTrue(media_watcher._target_window_matches_page(
+            target,
+            "豆包 - 字节跳动旗下 AI 智能助手 - Google Chrome",
+        ))
+
+    def test_smart_focus_prefers_live_bound_extension_page(self):
+        fake_windows = SimpleNamespace(getAllWindows=Mock(side_effect=AssertionError("native lookup should not run")))
+        fake_inject = SimpleNamespace(
+            activate_window=Mock(),
+            _send_key_combination=Mock(),
+            find_window_by_aliases=Mock(),
+        )
+        fake_commands = SimpleNamespace(
+            is_web_target_extension_live=lambda *_args, **_kwargs: True,
+        )
+        target = {
+            "id": "web_doubao",
+            "platform_config_id": "auto_doubao_com",
+            "focus_strategy": "auto",
+            "focus_test_verify_text": True,
+        }
+
+        with patch.dict(sys.modules, {
+            "pyautogui": SimpleNamespace(),
+            "pygetwindow": fake_windows,
+            "inject_to_ide": fake_inject,
+            "routes.web_injection_command_routes": fake_commands,
+        }), patch.object(
+            media_watcher,
+            "dispatch_via_web_extension",
+            return_value={"ok": True, "details": {"focused": True}},
+        ) as dispatch:
+            result = media_watcher.test_focus_web_target(target)
+
+        self.assertTrue(result["ok"])
+        self.assertIn("Web 扩展", result["message"])
+        dispatch.assert_called_once()
+
+    def test_extension_inject_and_send_reports_dispatch_and_increments_count(self):
+        responses = [
+            {"ok": True, "command_id": "cmd-1"},
+            {"ok": True, "status": "done", "details": {"promptInjected": True}},
+        ]
+        target = {"id": "web_doubao", "daily_count": 2}
+
+        with patch.object(
+            media_watcher,
+            "_web_command_request",
+            side_effect=responses,
+        ), patch.object(
+            media_watcher,
+            "_increment_target_daily_count",
+            return_value=3,
+        ) as increment:
+            result = media_watcher.dispatch_via_web_extension(
+                target,
+                prompt="shot prompt",
+                action="inject_and_send",
+                allow_auto_open=False,
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertIn("派发完成", result["message"])
+        self.assertEqual(3, result["daily_count"])
+        increment.assert_called_once_with("web_doubao")
+
+    def test_plugin_target_without_cdp_skips_default_port_and_uses_uia(self):
+        fake_window = SimpleNamespace(_hWnd=123, title="豆包 - Google Chrome")
+        fake_inject = SimpleNamespace(
+            activate_window=Mock(),
+            _send_key_combination=Mock(),
+            find_window_by_aliases=Mock(),
+        )
+        fake_commands = SimpleNamespace(
+            is_web_target_extension_live=lambda *_args, **_kwargs: False,
+        )
+        fake_cdp = SimpleNamespace(
+            focus_prompt=Mock(side_effect=AssertionError("unconfigured CDP must not be used")),
+        )
+        target = {
+            "id": "web_doubao",
+            "platform_config_id": "auto_doubao_com",
+            "focus_strategy": "semantic",
+            "window_title": "豆包",
+            "cdp_port": None,
+        }
+
+        with patch.dict(sys.modules, {
+            "pyautogui": SimpleNamespace(),
+            "pygetwindow": SimpleNamespace(getAllWindows=lambda: [fake_window]),
+            "inject_to_ide": fake_inject,
+            "routes.web_injection_command_routes": fake_commands,
+            "cdp_browser": fake_cdp,
+        }), patch.object(
+            media_watcher,
+            "_resolve_platform_target_window",
+            return_value=(fake_window, ""),
+        ), patch.object(
+            media_watcher,
+            "_wait_for_target_page",
+            return_value=True,
+        ), patch.object(
+            media_watcher,
+            "dispatch_via_web_accessibility",
+            return_value={"ok": True, "message": "UIA focused"},
+        ) as uia, patch.object(media_watcher.time, "sleep"):
+            result = media_watcher.test_focus_web_target(target)
+
+        self.assertTrue(result["ok"])
+        uia.assert_called_once()
+        fake_cdp.focus_prompt.assert_not_called()
+
+    def test_360_profile_match_accepts_only_the_saved_window_handle(self):
+        def set_pid(_hwnd, pid_ptr):
+            pid_ptr._obj.value = 4400
+
+        fake_user32 = SimpleNamespace(GetWindowThreadProcessId=set_pid)
+        fake_process = SimpleNamespace(
+            name=lambda: "360chromex.exe",
+            cmdline=lambda: ["360chromex.exe"],
+        )
+        fake_auto = SimpleNamespace(ControlFromHandle=Mock(side_effect=RuntimeError("no UIA title")))
+        target = {
+            "hwnd": 101,
+            "process_name": "360chromex.exe",
+            "cdp_port": 9275,
+            "account_email": "account@example.com",
+        }
+
+        with patch.dict(sys.modules, {"uiautomation": fake_auto}), patch.object(
+            media_watcher.ctypes,
+            "windll",
+            SimpleNamespace(user32=fake_user32),
+        ), patch.object(media_watcher.psutil, "Process", return_value=fake_process):
+            self.assertTrue(media_watcher._target_window_matches_profile(target, 101))
+            self.assertFalse(media_watcher._target_window_matches_profile(target, 202))
+
+    def test_formal_dispatch_blocks_when_extension_is_offline(self):
+        fake_inject = SimpleNamespace(
+            robust_copy=Mock(),
+            _send_key_combination=Mock(),
+            activate_window=Mock(),
+            find_window_by_aliases=Mock(),
+        )
+        target = {
+            "id": "pixverse-1",
+            "platform_config_id": "pixverse",
+            "platform_id": "pixverse",
+            "focus_strategy": "physical",
+            "process_name": "360chromex.exe",
+        }
+        fake_commands = SimpleNamespace(is_web_target_extension_live=lambda *_args, **_kwargs: False)
+
+        with patch.dict(sys.modules, {
+            "pyautogui": SimpleNamespace(),
+            "inject_to_ide": fake_inject,
+            "routes.web_injection_command_routes": fake_commands,
+        }):
+            result = media_watcher.inject_to_native_target(
+                target,
+                prompt="shot prompt",
+                allow_native_fallback=False,
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("没有在线 AideLink 网页扩展通道", result["error"])
+
+    def test_extension_success_without_image_acknowledgement_is_rejected(self):
+        fake_inject = SimpleNamespace(
+            robust_copy=Mock(),
+            _send_key_combination=Mock(),
+            activate_window=Mock(),
+            find_window_by_aliases=Mock(),
+        )
+        target = {
+            "id": "pixverse-1",
+            "platform_config_id": "pixverse",
+            "platform_id": "pixverse",
+            "focus_strategy": "physical",
+            "process_name": "360chromex.exe",
+        }
+        fake_commands = SimpleNamespace(is_web_target_extension_live=lambda *_args, **_kwargs: True)
+
+        with patch.dict(sys.modules, {
+            "pyautogui": SimpleNamespace(),
+            "inject_to_ide": fake_inject,
+            "routes.web_injection_command_routes": fake_commands,
+        }), patch.object(
+            media_watcher,
+            "dispatch_via_web_extension",
+            return_value={"ok": True, "details": {}},
+        ):
+            result = media_watcher.inject_to_native_target(
+                target,
+                prompt="shot prompt",
+                image_path="C:/shot.png",
+                allow_native_fallback=False,
+            )
+
+        self.assertFalse(result["ok"])
+        self.assertIn("未确认参考图已上传", result["error"])
+
     def test_profile_match_fails_closed_for_another_dreamina_profile(self):
         def set_pid(_hwnd, pid_ptr):
             pid_ptr._obj.value = 23172

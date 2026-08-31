@@ -21,6 +21,7 @@ import logging
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Optional
 
 from flask import Blueprint, jsonify, request
@@ -521,7 +522,10 @@ def api_media_harvest_scan_all_tabs():
     payload = request.get_json(silent=True) or {}
     include_images = bool(payload.get("include_images", True))
     include_videos = bool(payload.get("include_videos", True))
-    min_image_width = int(payload.get("min_image_width", _MIN_IMAGE_DIMENSION))
+    try:
+        min_image_width = max(1, int(payload.get("min_image_width", _MIN_IMAGE_DIMENSION)))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "min_image_width must be an integer"}), 400
     try:
         cdp_timeout = float(payload.get("timeout", 1.5))
         cdp_timeout = max(0.3, min(cdp_timeout, 10.0))
@@ -595,27 +599,33 @@ def api_media_harvest_scan_all_tabs():
       return {{ok: true, videos, images}};
     }})()"""
 
-    for tab in open_tabs:
+    def inspect_tab(tab):
         ws_url = tab.get("webSocketDebuggerUrl", "")
         if not ws_url:
-            continue
+            return None
         try:
-            result = evaluate(tab, js_expr, timeout=5.0)
+            result = evaluate(tab, js_expr, timeout=2.0)
         except Exception:
             result = None
         if not isinstance(result, dict) or not result.get("ok"):
-            continue
+            return None
         vids = [v for v in (result.get("videos") or []) if isinstance(v, str) and v.strip()]
         imgs = [i for i in (result.get("images") or []) if isinstance(i, str) and i.strip()]
-        total_videos += len(vids)
-        total_images += len(imgs)
-        tabs_result.append({
+        return {
             "port": tab["port"],
             "tab_url": tab["url"],
             "tab_title": tab["title"],
             "videos": vids,
             "images": imgs,
-        })
+        }
+
+    if open_tabs:
+        with ThreadPoolExecutor(max_workers=min(16, len(open_tabs))) as executor:
+            for item in executor.map(inspect_tab, open_tabs):
+                if item:
+                    total_videos += len(item["videos"])
+                    total_images += len(item["images"])
+                    tabs_result.append(item)
 
     return jsonify({
         "ok": True,

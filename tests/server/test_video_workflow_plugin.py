@@ -77,6 +77,30 @@ class VideoWorkflowPluginTests(unittest.TestCase):
         payload = json.loads(result["content"][0]["text"])
         self.assertEqual("shot_1.mp4", payload["target"])
 
+    def test_harvest_prefers_direct_video_source_over_download_directory(self):
+        download = SimpleNamespace(
+            download_video_url=lambda url, **kwargs: {
+                "ok": True,
+                "video_url": url,
+                "target_path": kwargs["target_path"],
+                "source": kwargs["source"],
+            }
+        )
+        with patch.dict(sys.modules, {"cdp_browser": download}):
+            result = self.plugin.handle_mcp_tool(
+                "harvest_media_download",
+                {
+                    "target_path": "shot_1.mp4",
+                    "video_src": "https://cdn.example/ori/video.mp4?x=1&amp;y=2",
+                    "referer": "https://app.pixverse.ai/create",
+                    "timeout": 30,
+                },
+            )
+
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual("https://cdn.example/ori/video.mp4?x=1&y=2", payload["video_url"])
+        self.assertEqual("video.currentSrc", payload["source"])
+
     def test_assembly_keeps_material_order_and_sequential_mode(self):
         watcher = SimpleNamespace(resolve_moneyprinter_turbo_dir=lambda _value: Path("MPT"))
         completed = subprocess.CompletedProcess([], 0, stdout="final.mp4", stderr="")

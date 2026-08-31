@@ -627,5 +627,57 @@ class ExtensionHarvestFallbackTests(unittest.TestCase):
         self.assertEqual("https://cdn.example/video.mp4?token=secret", download.call_args.args[0])
 
 
+class ScanAllTabsTests(unittest.TestCase):
+    def setUp(self):
+        self.client = _make_client()
+
+    def test_scan_all_tabs_aggregates_media_from_each_reachable_tab(self):
+        tabs = [
+            {
+                "port": 9222,
+                "url": "https://app.pixverse.ai/create",
+                "title": "PixVerse",
+                "webSocketDebuggerUrl": "ws://one",
+            },
+            {
+                "port": 9223,
+                "url": "https://dreamina.capcut.com/create",
+                "title": "Dreamina",
+                "webSocketDebuggerUrl": "ws://two",
+            },
+        ]
+
+        def evaluate(tab, _expression, timeout):
+            self.assertEqual(2.0, timeout)
+            suffix = "one" if tab["port"] == 9222 else "two"
+            return {
+                "ok": True,
+                "videos": [f"https://cdn.example/{suffix}.mp4"],
+                "images": [f"https://cdn.example/{suffix}.jpg"],
+            }
+
+        with patch("cdp_browser.scan_all_open_tabs", return_value=tabs), patch(
+            "cdp_browser.evaluate", side_effect=evaluate
+        ):
+            response = self.client.post(
+                "/api/media/harvest/scan-all-tabs",
+                json={"ports": [9222, 9223]},
+            )
+
+        self.assertEqual(200, response.status_code)
+        payload = response.get_json()
+        self.assertEqual(2, payload["total_videos"])
+        self.assertEqual(2, payload["total_images"])
+        self.assertEqual({9222, 9223}, {tab["port"] for tab in payload["tabs"]})
+
+    def test_scan_all_tabs_rejects_invalid_minimum_image_width(self):
+        response = self.client.post(
+            "/api/media/harvest/scan-all-tabs",
+            json={"ports": [9222], "min_image_width": "not-a-number"},
+        )
+        self.assertEqual(400, response.status_code)
+        self.assertIn("min_image_width", response.get_json()["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

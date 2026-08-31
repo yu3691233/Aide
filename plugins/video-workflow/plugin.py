@@ -51,13 +51,21 @@ MCP_TOOL_DEFINITIONS = [
     },
     {
         "name": "harvest_media_download",
-        "description": "监听浏览器下载目录，并把新生成的视频归集到指定镜头路径",
+        "description": "优先从生成结果 video.currentSrc/<video src> 直链下载无平台水印视频；未提供直链时才监听浏览器下载目录",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "target_path": {"type": "string"},
                 "timeout": {"type": "integer", "minimum": 1, "default": 120},
                 "min_mtime": {"type": "number"},
+                "video_src": {
+                    "type": "string",
+                    "description": "生成结果 video.currentSrc 或 video.src 的完整视频直链；优先使用此值，不点击下载按钮",
+                },
+                "referer": {
+                    "type": "string",
+                    "description": "读取 video.currentSrc 的页面地址，用于带登录态/来源校验的平台",
+                },
             },
             "required": ["target_path"],
         },
@@ -769,6 +777,32 @@ class VideoWorkflowPlugin:
         timeout = int(arguments.get("timeout") or 120)
         min_mtime = arguments.get("min_mtime")
         try:
+            # 平台下载按钮可能导出带水印版本。生成卡片的 video.currentSrc
+            # 是页面已经解析出的实际 MP4 地址，应直接服务端拉取，避免再次走
+            # 下载按钮或浏览器 Downloads 目录。
+            video_src = str(arguments.get("video_src") or arguments.get("source_url") or "").strip()
+            if video_src:
+                from cdp_browser import download_video_url
+
+                result = download_video_url(
+                    video_src.replace("&amp;", "&"),
+                    target_path=target_path,
+                    referer=str(arguments.get("referer") or ""),
+                    source="video.currentSrc",
+                    timeout=timeout,
+                )
+                if not result.get("ok"):
+                    return _error_result(f"直链归集失败: {result.get('error')}")
+                try:
+                    import media_watcher
+                    sync_fn = getattr(media_watcher, "sync_completed_media_shot_tasks", None)
+                    if callable(sync_fn):
+                        runtime = _get_runtime()
+                        sync_fn(runtime=runtime)
+                except Exception:
+                    pass
+                return _text_result(json.dumps(result, ensure_ascii=False, indent=2))
+
             from media_watcher import watch_and_harvest_download
 
             result = watch_and_harvest_download(

@@ -71,7 +71,9 @@ def dispatch_i2i_to_chatgpt(
     VK_MENU, VK_1, VK_CONTROL, VK_V, VK_RETURN = 0x12, 0x31, 0x11, 0x56, 0x0D
     
     if force_new_chat:
-        print('[SESSION] 触发 Alt+1 新建 ChatGPT 生图专属会话...')
+        print('[SESSION] 触发双击 Alt+1：首次切入 ChatGPT 模式，再次新建专属生图会话...')
+        _send_key_combination(VK_MENU, VK_1)
+        time.sleep(0.35)
         _send_key_combination(VK_MENU, VK_1)
         time.sleep(0.5)
     else:

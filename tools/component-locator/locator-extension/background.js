@@ -8,6 +8,7 @@ const LAST_SUCCESS_KEY = "aidelinkTaskLastSuccess";
 const LAST_ERROR_KEY = "aidelinkTaskLastError";
 const SETTINGS_KEY = "aidelinkSettings";
 const AUTO_LOG_KEY = "aidelinkAutoExecLog";
+const WEB_PAGE_SESSION_ID = crypto.randomUUID();
 const MAX_RECORDS = 300;
 const MAX_AGE_MS = 180 * 24 * 3600 * 1000; // 去重记录保留 180 天
 const DEFAULT_SETTINGS = {
@@ -382,6 +383,90 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse({ ok: false, error: e && e.message ? e.message : String(e) });
       });
     return true;
+  } else if (msg.type === "WEB_COMMAND_NEXT") {
+    Promise.resolve()
+      .then(async () => {
+        const params = new URLSearchParams(msg.params || {});
+        const res = await fetch(`${SERVER}/api/web-injection/next?${params.toString()}`, {
+          cache: "no-store",
+        });
+        if (!res.ok) {
+          sendResponse({ ok: false, status: res.status });
+          return;
+        }
+        const body = await res.json().catch(() => ({}));
+        sendResponse(body);
+      })
+      .catch((e) => {
+        sendResponse({ ok: false, error: e && e.message ? e.message : String(e) });
+      });
+    return true;
+  } else if (msg.type === "WEB_COMMAND_RESULT") {
+    Promise.resolve()
+      .then(async () => {
+        const res = await fetch(`${SERVER}/api/web-injection/result`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            id: String(msg.command_id || msg.id || ""),
+            ok: msg.ok === true,
+            details: msg.details || {},
+            error: msg.error ? String(msg.error) : null,
+          }),
+        });
+        const body = await res.json().catch(() => ({}));
+        sendResponse(body);
+      })
+      .catch((e) => {
+        sendResponse({ ok: false, error: e && e.message ? e.message : String(e) });
+      });
+    return true;
+  } else if (msg.type === "WEB_TARGET_REGISTER") {
+    Promise.resolve()
+      .then(async () => {
+        const res = await fetch(`${SERVER}/api/web-targets/register`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(msg.target || {}),
+        });
+        const body = await res.json().catch(() => ({}));
+        sendResponse(body);
+      })
+      .catch((e) => {
+        sendResponse({ ok: false, error: e && e.message ? e.message : String(e) });
+      });
+    return true;
+  } else if (msg.type === "FETCH_MEDIA_DATA") {
+    Promise.resolve()
+      .then(async () => {
+        const res = await fetch(msg.url, { cache: "no-store" });
+        if (!res.ok) {
+          sendResponse({ ok: false, status: res.status, error: `HTTP ${res.status}` });
+          return;
+        }
+        const mime = res.headers.get("content-type") || "image/png";
+        const disposition = res.headers.get("content-disposition") || "";
+        const arrayBuf = await res.arrayBuffer();
+        let binary = "";
+        const bytes = new Uint8Array(arrayBuf);
+        const len = bytes.byteLength;
+        const chunkSize = 0x8000;
+        for (let i = 0; i < len; i += chunkSize) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(i + chunkSize, len)));
+        }
+        const base64 = btoa(binary);
+        sendResponse({ ok: true, base64, mime, disposition });
+      })
+      .catch((e) => {
+        sendResponse({ ok: false, error: e && e.message ? e.message : String(e) });
+      });
+    return true;
+  } else if (msg.type === "GET_WEB_PAGE_ID") {
+    if (!sender.tab || sender.tab.id == null) {
+      sendResponse({ ok: false, error: "无法识别当前浏览器标签页" });
+    } else {
+      sendResponse({ ok: true, page_id: `${WEB_PAGE_SESSION_ID}:${sender.tab.id}` });
+    }
   } else if (msg.type === "FOCUS_OWN_TAB") {
     Promise.resolve()
       .then(async () => {

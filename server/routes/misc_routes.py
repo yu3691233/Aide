@@ -507,17 +507,28 @@ def api_register_web_target():
             target_id = str(candidate.get("id") or "")
             existing = candidate
     target_id = target_id or f"target_{int(time.time()*1000)%100000}"
-    name = str(payload.get("name") or existing.get("name") or payload.get("window_title") or "Web 输入框").strip()
-    try:
-        from media_watcher import _disambiguate_target_name
-        name = _disambiguate_target_name(name, payload.get("hwnd", 0), payload.get("process_name", ""), payload.get("window_title", ""), _read_web_targets())
-    except Exception:
-        pass
+    user_given_name = str(payload.get("name") or payload.get("account_email") or "").strip()
+    if user_given_name:
+        name = user_given_name
+    else:
+        name = str(existing.get("name") or payload.get("window_title") or "Web 输入框").strip()
+        try:
+            from media_watcher import _disambiguate_target_name
+            name = _disambiguate_target_name(name, payload.get("hwnd", 0), payload.get("process_name", ""), payload.get("window_title", ""), _read_web_targets())
+        except Exception:
+            pass
 
     target = {
         **existing,
         "id": target_id,
         "name": name,
+        "account_email": str(
+            payload.get("account_email")
+            or (payload.get("name") if "@" in str(payload.get("name") or "") else "")
+            or existing.get("account_email")
+            or ""
+        ).strip(),
+        "account_name": payload.get("account_name") or existing.get("account_name", ""),
         "window_title": payload.get("window_title") or existing.get("window_title") or name,
         "process_name": payload.get("process_name") or existing.get("process_name") or "",
         "hwnd": payload.get("hwnd") or existing.get("hwnd") or 0,
@@ -627,7 +638,6 @@ def api_register_web_target():
                     t["coordinate_reference"] = target["coordinate_reference"]
                 if target.get("prompt_selectors"):
                     t["prompt_selectors"] = target["prompt_selectors"]
-    targets = targets[:20]
     _write_web_targets(targets)
     try:
         with socket.create_connection(("127.0.0.1", 51231), timeout=0.25) as client:
@@ -649,8 +659,6 @@ def api_calibrate_web_target():
         target = res["target"]
         targets = _read_web_targets()
         targets.insert(0, target)
-        # 最多保留 20 个标定记录
-        targets = targets[:20]
         _write_web_targets(targets)
         return jsonify({"ok": True, "target": target, "targets": targets})
     except Exception as e:
@@ -718,6 +726,9 @@ def api_inject_to_target():
     if image_path and str(image_path) not in image_paths:
         image_paths.insert(0, str(image_path))
     auto_send = bool(payload.get("auto_send", False))
+    # 视频工作台默认要求 Web 扩展/CDP 工具通道；保留显式 native fallback
+    # 仅供平台设置/人工排障调用，不能由正常生产派发静默触发。
+    allow_native_fallback = bool(payload.get("allow_native_fallback", True))
 
     if target_id:
         targets = _read_web_targets()
@@ -739,6 +750,7 @@ def api_inject_to_target():
             image_path=image_path,
             image_paths=image_paths,
             auto_send=auto_send,
+            allow_native_fallback=allow_native_fallback,
         )
         # 与测试聚焦保持一致：若派发期间按账号配置找到并使用了新窗口，
         # 立即持久化 HWND，避免下一次按同标题在多个 Dreamina 窗口间串台。

@@ -390,11 +390,15 @@ def dispatch_via_web_extension(
         state = status.get("status")
         if state == "done":
             count = target.get("daily_count", 0)
-            if action == "inject" and not (prompt == "聚焦成功" and not image_path):
+            if action in {"inject", "inject_and_send"} and not (prompt == "聚焦成功" and not image_path):
                 count = _increment_target_daily_count(target_id)
             return {
                 "ok": True,
-                "message": "浏览器页面已确认输入框派发完成" if action == "inject" else "浏览器页面已确认输入框聚焦完成",
+                "message": (
+                    "浏览器页面已确认输入框聚焦完成"
+                    if action == "focus"
+                    else "浏览器页面已确认输入框派发完成"
+                ),
                 "daily_count": count,
                 "details": status.get("details") or {},
             }
@@ -440,7 +444,13 @@ def _target_page_tokens(target: Dict[str, Any]) -> List[str]:
             part = part.split(":", 1)[0].strip()
             if " - " in part:
                 part = part.split(" - ", 1)[0].strip()
-            if len(part) >= 3:
+            # Latin titles need at least three characters to avoid ambiguous
+            # fragments such as account initials.  CJK platform names are
+            # commonly only two characters (for example "豆包"/"即梦"), so
+            # applying the same length rule makes extension-registered pages
+            # impossible to rediscover when they have no HWND/profile/CDP.
+            cjk_count = sum(1 for char in part if "\u3400" <= char <= "\u9fff")
+            if len(part) >= 3 or cjk_count >= 2:
                 tokens.append(part)
     host = ""
     try:
@@ -483,6 +493,20 @@ def _target_window_matches_profile(target: Dict[str, Any], hwnd: int) -> bool:
     target_cdp = target.get("cdp_port")
     account_email = str(target.get("account_email") or "").strip().lower()
     account_name = str(target.get("account_name") or "").strip().lower()
+    is_360 = "360" in str(target.get("process_name") or "").lower() or "360" in str(target.get("name") or "").lower()
+    saved_hwnd = int(target.get("hwnd") or 0)
+    if is_360 and saved_hwnd == int(hwnd):
+        try:
+            user32 = ctypes.windll.user32
+            pid = ctypes.c_ulong()
+            user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+            if pid.value:
+                proc = psutil.Process(pid.value)
+                if "360" in proc.name().lower():
+                    return True
+        except Exception:
+            pass
+
     if not target_profile and not target_cdp and not account_email and not account_name:
         return True
 
@@ -558,6 +582,27 @@ def _find_target_focus_window(target: Dict[str, Any], windows) -> Any:
         title = str(getattr(window, "title", "") or "")
         if _target_window_matches_page(target, title) and _target_window_matches_profile(target, hwnd):
             return window
+
+    # 360 does not expose Chrome profile/CDP arguments. When the saved HWND is
+    # stale, accept a process-only fallback only if exactly one matching 360
+    # page exists; multiple candidates must fail closed to avoid account mixups.
+    is_360 = "360" in str(target.get("process_name") or "").lower() or "360" in str(target.get("name") or "").lower()
+    if is_360:
+        candidates = []
+        for window in windows:
+            hwnd = int(getattr(window, "_hWnd", 0) or 0)
+            title = str(getattr(window, "title", "") or "")
+            if not hwnd or not _target_window_matches_page(target, title):
+                continue
+            try:
+                pid = ctypes.c_ulong()
+                ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value and "360" in psutil.Process(pid.value).name().lower():
+                    candidates.append(window)
+            except Exception:
+                continue
+        if len(candidates) == 1:
+            return candidates[0]
     return None
 
 
@@ -630,6 +675,14 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
         pass
 
     hwnd = int(target.get("hwnd") or 0)
+    if not (hwnd and os.name == "nt" and _target_window_matches_profile(target, hwnd)):
+        try:
+            import pygetwindow as gw
+            matching_win = _find_target_focus_window(target, gw.getAllWindows())
+            if matching_win is not None:
+                hwnd = int(getattr(matching_win, "_hWnd", 0) or 0)
+        except Exception:
+            pass
     if hwnd and os.name == "nt" and _target_window_matches_profile(target, hwnd):
         try:
             import pyautogui
@@ -1784,6 +1837,14 @@ def _resolve_platform_target_window(
     # Browser refresh/open may create a new top-level window. Persist this exact
     # handle so settings focus and storyboard dispatch converge on it.
     target["hwnd"] = int(getattr(win, "_hWnd", 0) or 0)
+    try:
+        # 若标定基线为全屏最大化 (例如 1920x1032)，自动恢复最大化状态，避免窗口化缩放产生坐标偏离
+        ref = target.get("coordinate_reference") or {}
+        if ref.get("client_width", 0) >= 1900 and not win.isMaximized:
+            user32.ShowWindow(target["hwnd"], 3)  # SW_MAXIMIZE
+            time.sleep(0.3)
+    except Exception:
+        pass
     return win, ""
 
 
@@ -1793,6 +1854,7 @@ def inject_to_native_target(
     image_path: Optional[str] = None,
     image_paths: Optional[List[str]] = None,
     auto_send: bool = False,
+    allow_native_fallback: bool = True,
 ) -> Dict[str, Any]:
     """
     向已标定的目标窗口与输入框位置执行图文注入。
@@ -1821,9 +1883,17 @@ def inject_to_native_target(
     focus_strategy = str(target.get("focus_strategy") or "auto").lower()
     physical_mode = not platform_target or focus_strategy == "physical" or (focus_strategy == "auto" and is_360)
     ordered_image_paths = []
+    seen_image_keys = set()
     for candidate in list(image_paths or []) + ([image_path] if image_path else []):
         value = str(candidate or "").strip()
-        if value and value not in ordered_image_paths:
+        if not value:
+            continue
+        try:
+            image_key = os.path.normcase(os.path.abspath(value))
+        except Exception:
+            image_key = value
+        if image_key not in seen_image_keys:
+            seen_image_keys.add(image_key)
             ordered_image_paths.append(value)
     # The current extension/UIA protocol carries one image path. Preserve that
     # path for single-image tasks; multi-reference tasks use the same calibrated
@@ -1831,7 +1901,57 @@ def inject_to_native_target(
     if len(ordered_image_paths) > 1:
         physical_mode = True
 
+    is_omni_mode = bool(target.get("multi_reference") or str(target.get("reference_mode") or "").lower() in ("omni", "multi") or "jimeng" in platform_id)
+    if not allow_native_fallback and len(ordered_image_paths) > 1 and not is_omni_mode:
+        return {
+            "ok": False,
+            "error": "视频图生视频当前要求每个镜头只绑定一张参考图；已拒绝多图派发，避免重复粘贴或错序",
+            "details": {"reference_image_count": len(ordered_image_paths), "reference_image_paths": ordered_image_paths},
+        }
+
     jimeng_cdp_upload = False
+
+    # 360 目标通常没有可用 CDP，但只要账号页加载了 AideLink 扩展，仍然
+    # 可以通过网页 DOM 队列完成单次图片上传、Prompt 回读和发送。必须先
+    # 尝试这条工具通道；只有平台设置/人工排障显式允许时才可以落到坐标。
+    extension_live = False
+    if platform_target:
+        try:
+            from routes.web_injection_command_routes import is_web_target_extension_live
+            extension_live = bool(
+                is_web_target_extension_live(str(target.get("id") or ""), min_protocol=4)
+            )
+        except Exception:
+            extension_live = False
+
+    if platform_target and (is_360 or physical_mode) and extension_live:
+        result = dispatch_via_web_extension(
+            target,
+            prompt=prompt,
+            image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
+            action="inject_and_send" if auto_send else "inject",
+            allow_auto_open=False,
+            timeout_sec=12.0,
+        )
+        if result.get("ok"):
+            details = result.get("details") or {}
+            image_details = details.get("image") if isinstance(details, dict) else None
+            if ordered_image_paths and not (
+                isinstance(image_details, dict) and image_details.get("injected")
+            ):
+                return {"ok": False, "error": "网页扩展未确认参考图已上传，已阻止发送", "details": details}
+            return result
+
+    if platform_target and (is_360 or physical_mode) and not allow_native_fallback:
+        return {
+            "ok": False,
+            "error": (
+                "视频派发已阻断：该目标没有在线 AideLink 网页扩展通道，"
+                "不能使用坐标点击降级。请先让该账号页加载 AideLink 扩展，"
+                "或配置可连通的 CDP 目标。"
+            ),
+            "details": {"extension_live": extension_live, "cdp_port": target.get("cdp_port")},
+        }
 
     # 实际派发必须遵守平台设置里的聚焦策略：语义模式复用测试聚焦的
     # 扩展/UIA 语义路径；物理模式以及 auto 的物理回退则继续走下方统一坐标路径。
@@ -1842,10 +1962,10 @@ def inject_to_native_target(
             prompt=prompt,
             image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
             action="inject_and_send" if auto_send else "inject",
-            allow_auto_open=True,
+            allow_auto_open=allow_native_fallback,
             timeout_sec=4.0,
         )
-        if not result.get("ok") and not is_360:
+        if not result.get("ok") and not is_360 and allow_native_fallback:
             # 扩展未连接时回退 Windows UIA 无障碍语义聚焦
             result = dispatch_via_web_accessibility(
                 target,
@@ -1857,6 +1977,11 @@ def inject_to_native_target(
             )
         if result.get("ok") or focus_strategy == "semantic":
             return result
+        if not allow_native_fallback:
+            return {
+                "ok": False,
+                "error": "视频派发已阻断：AideLink 网页扩展未确认输入框操作，未执行坐标点击",
+            }
         # auto 模式语义路径失败后，按测试聚焦的顺序回退到物理坐标。
         physical_mode = True
 
@@ -2006,7 +2131,9 @@ def inject_to_native_target(
     # 3. 贴图。即梦主表单提供了稳定的文件控件；优先用 CDP 语义上传，
     # 避免图片粘贴后页面异步重绘导致焦点回到错误编辑器。其它平台保留
     # 原有剪贴板协议。
-    if "jimeng" in platform_id and target.get("cdp_port") and ordered_image_paths:
+    # 360 即梦目标不由 _launch_target_browser 启动 CDP，必须沿用已标定的
+    # 物理坐标与剪贴板上传；只有普通 Chromium 即梦账号才走 CDP 文件控件。
+    if "jimeng" in platform_id and target.get("cdp_port") and ordered_image_paths and not is_360:
         try:
             from cdp_browser import upload_jimeng_references
             upload_result = upload_jimeng_references(
@@ -2025,7 +2152,8 @@ def inject_to_native_target(
             if not os.path.exists(current_image_path):
                 return {"ok": False, "error": f"第 {index + 1} 张参考图不存在: {current_image_path}"}
             print(f"[INJECT] Pasting reference image {index + 1}/{len(ordered_image_paths)}: {current_image_path}", flush=True)
-            set_image_to_clipboard(current_image_path)
+            if not set_image_to_clipboard(current_image_path):
+                return {"ok": False, "error": f"第 {index + 1} 张参考图写入剪贴板失败，已停止派发"}
             time.sleep(0.15)
             _send_key_combination(VK_CONTROL, VK_V)
             time.sleep(1.2)
@@ -2063,7 +2191,7 @@ def inject_to_native_target(
         # 编辑器。图片上传会异步重绘页面，若坐标落在页面其它区域，
         # 旧实现仍会返回成功并累加 daily_count。使用同一 CDP 页面回读
         # 可见编辑器，只有全文一致才允许后续提交。
-        if physical_mode and "jimeng" in platform_id and target.get("cdp_port"):
+        if physical_mode and "jimeng" in platform_id and target.get("cdp_port") and not is_360:
             try:
                 from cdp_browser import read_prompt_value
                 expected = str(prompt)
@@ -2088,7 +2216,7 @@ def inject_to_native_target(
                 return {"ok": False, "error": f"即梦提示词回读失败，已停止提交: {exc}"}
 
     if auto_send:
-        if "jimeng" in platform_id and target.get("cdp_port"):
+        if "jimeng" in platform_id and target.get("cdp_port") and not is_360:
             try:
                 from cdp_browser import click_jimeng_submit
                 submitted = click_jimeng_submit(
@@ -2139,8 +2267,45 @@ def test_focus_web_target(target: Dict[str, Any]) -> Dict[str, Any]:
     allow_auto_open = bool(target.get("focus_test_auto_open", False))
     verify_focus_text = target.get("focus_test_verify_text", True) is not False
 
-    # 仅在明确选择纯语义聚焦模式时，才走扩展聚焦；auto/physical 模式优先物理激活并直接点击测试微调坐标
+    # Smart hybrid and semantic focus should use the page that the extension
+    # has already bound to this target before attempting native HWND/title
+    # discovery.  Extension-registered targets may intentionally have no
+    # process/profile/CDP metadata, while protocol 5 gives us an exact page
+    # identity and a DOM-level acknowledgement.
+    extension_focus_attempted = False
+    extension_focus_error = ""
+    if focus_strategy in {"auto", "semantic"} and str(target.get("id") or "").strip():
+        extension_live = False
+        try:
+            from routes.web_injection_command_routes import is_web_target_extension_live
+            extension_live = bool(
+                is_web_target_extension_live(str(target.get("id") or ""), min_protocol=2)
+            )
+        except Exception:
+            extension_live = False
+        if extension_live:
+            extension_focus_attempted = True
+            extension_result = dispatch_via_web_extension(
+                target,
+                prompt="聚焦成功" if verify_focus_text else "",
+                action="focus",
+                timeout_sec=5.0,
+                allow_auto_open=False,
+                focus_text="聚焦成功" if verify_focus_text else "",
+            )
+            if extension_result.get("ok"):
+                return {
+                    "ok": True,
+                    "message": "已通过 Web 扩展成功聚焦输入框",
+                    "details": extension_result.get("details") or {},
+                }
+            extension_focus_error = str(extension_result.get("error") or "Web 扩展未响应")
+
+    # 360 的纯语义模式仍保留主动扩展派发兼容路径；上面的在线快路径
+    # 已覆盖正常绑定页面，下面只处理尚未产生协议心跳但允许自动打开的情况。
     if focus_strategy == "semantic" and target.get("platform_config_id") and "360" in str(target.get("process_name") or "").lower():
+        if extension_focus_attempted:
+            return {"ok": False, "error": extension_focus_error}
         existing_window = _find_target_focus_window(target, gw.getAllWindows())
         if not existing_window and not allow_auto_open:
             return {"ok": False, "error": "目标账号页面未打开或页面不匹配；请先点击“打开页面”，等待加载后再测试聚焦"}
@@ -2191,13 +2356,19 @@ def test_focus_web_target(target: Dict[str, Any]) -> Dict[str, Any]:
 
     is_360_browser = "360" in str(target.get("process_name") or "").lower()
     if focus_strategy in {"auto", "semantic"} and target.get("platform_config_id") and not (focus_strategy == "auto" and is_360_browser):
-        try:
-            from cdp_browser import focus_prompt
-            dom_focused = bool(focus_prompt(int(target.get("cdp_port") or 9222), _target_launch_url(target)))
-            if dom_focused:
-                return {"ok": True, "message": "已通过 CDP DOM 语义成功聚焦输入框"}
-        except Exception:
-            pass
+        # A plugin-created target does not necessarily own a CDP endpoint.
+        # Never guess port 9222: it may belong to another browser account and
+        # would violate the same fail-closed identity rule used for HWNDs.
+        if target.get("cdp_port"):
+            try:
+                from cdp_browser import focus_prompt
+                dom_focused = bool(
+                    focus_prompt(int(target["cdp_port"]), _target_launch_url(target))
+                )
+                if dom_focused:
+                    return {"ok": True, "message": "已通过 CDP DOM 语义成功聚焦输入框"}
+            except Exception:
+                pass
 
         # 没有 CDP 时，使用 Windows UIA 读取浏览器暴露的网页控件，
         # 仍然是语义聚焦，不应直接退回物理坐标。

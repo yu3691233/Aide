@@ -221,13 +221,25 @@
       };
 
       try {
-        const res = await fetch("http://localhost:5000/api/web-targets/register", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(targetData)
-        });
-        const d = await res.json();
+        let d = null;
+        try {
+          d = await sendMessageToBackground({
+            type: "WEB_TARGET_REGISTER",
+            target: targetData,
+          });
+        } catch (_) {
+          const res = await fetch("http://localhost:5000/api/web-targets/register", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(targetData)
+          });
+          d = await res.json().catch(() => ({}));
+        }
         if (d.ok) {
+          const registeredTargetId = String((d.target && d.target.id) || targetData.id || "").trim();
+          if (registeredTargetId) {
+            sessionStorage.setItem("aidelink_web_target_id", registeredTargetId);
+          }
           input.blur();
           await sleep(120);
           await focusPromptInput(input);
@@ -1090,6 +1102,66 @@
   const WEB_COMMAND_BASE = "http://localhost:5000/api/web-injection";
   let webCommandBusy = false;
 
+  function sendMessageToBackground(msg) {
+    return new Promise((resolve, reject) => {
+      try {
+        chrome.runtime.sendMessage(msg, (response) => {
+          const err = chrome.runtime.lastError;
+          if (err) {
+            reject(new Error(err.message || String(err)));
+          } else {
+            resolve(response);
+          }
+        });
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  async function fetchMediaAsFile(imageUrl, fallbackName) {
+    let blob = null;
+    let mime = "image/png";
+    let fileName = fallbackName || "";
+    try {
+      const res = await sendMessageToBackground({ type: "FETCH_MEDIA_DATA", url: imageUrl });
+      if (res && res.ok && res.base64) {
+        mime = res.mime || "image/png";
+        const binary = atob(res.base64);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        blob = new Blob([bytes], { type: mime });
+        if (!fileName && res.disposition) {
+          const match = res.disposition.match(/filename\*?=['"]?(?:UTF-\d['"]*)?([^;\r\n'"]*)['"]?/i);
+          if (match && match[1]) fileName = decodeURIComponent(match[1]);
+        }
+      }
+    } catch (_) {}
+    if (!blob) {
+      const response = await fetch(imageUrl, { cache: "no-store" });
+      if (!response.ok) throw new Error(`读取待派发图片失败 (${response.status}): ${imageUrl}`);
+      blob = await response.blob();
+      mime = blob.type || "image/png";
+    }
+    const ext = mime.includes("jpeg") ? "jpg" : (mime.split("/")[1] || "png").split("+")[0];
+    if (!fileName) {
+      try {
+        const urlObj = new URL(imageUrl, location.href);
+        const paramPath = urlObj.searchParams.get("path") || urlObj.searchParams.get("file");
+        if (paramPath) {
+          fileName = decodeURIComponent(paramPath.replace(/\\/g, "/").split("/").pop());
+        } else {
+          fileName = decodeURIComponent(urlObj.pathname.split("/").pop());
+        }
+      } catch (_) {}
+    }
+    if (!fileName || fileName.startsWith("media")) fileName = `reference.${ext}`;
+    if (!fileName.includes(".")) fileName = `${fileName}.${ext}`;
+    return new File([blob], fileName, { type: mime });
+  }
+
   function getAideLinkTargetId() {
     try {
       const hash = new URLSearchParams((location.hash || "").replace(/^#/, ""));
@@ -1170,33 +1242,9 @@
     const transfer = new DataTransfer();
     for (let i = 0; i < urls.length; i++) {
       const imageUrl = urls[i];
-      const response = await fetch(imageUrl, { cache: "no-store" });
-      if (!response.ok) throw new Error(`读取待派发图片失败 (${response.status}): ${imageUrl}`);
-      const blob = await response.blob();
-      const mime = blob.type || "image/png";
-      const ext = mime.includes("jpeg") ? "jpg" : (mime.split("/")[1] || "png").split("+")[0];
-      let fileName = (imageNames && imageNames[i]) || "";
-      if (!fileName) {
-        try {
-          const disposition = response.headers.get("content-disposition") || "";
-          const match = disposition.match(/filename\*?=['"]?(?:UTF-\d['"]*)?([^;\r\n'"]*)['"]?/i);
-          if (match && match[1]) fileName = decodeURIComponent(match[1]);
-        } catch (_) {}
-      }
-      if (!fileName) {
-        try {
-          const urlObj = new URL(imageUrl, location.href);
-          const paramPath = urlObj.searchParams.get("path") || urlObj.searchParams.get("file");
-          if (paramPath) {
-            fileName = decodeURIComponent(paramPath.replace(/\\/g, '/').split('/').pop());
-          } else {
-            fileName = decodeURIComponent(urlObj.pathname.split('/').pop());
-          }
-        } catch (_) {}
-      }
-      if (!fileName || fileName.startsWith('media')) fileName = `reference_${i + 1}.${ext}`;
-      if (!fileName.includes('.')) fileName = `${fileName}.${ext}`;
-      transfer.items.add(new File([blob], fileName, { type: mime }));
+      const fallbackName = (imageNames && imageNames[i]) || `reference_${i + 1}`;
+      const file = await fetchMediaAsFile(imageUrl, fallbackName);
+      transfer.items.add(file);
     }
     input.files = transfer.files;
     input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
@@ -1205,12 +1253,104 @@
     return { requested: true, injected: true, count: urls.length, fileInputCount: fileInputs.length };
   }
 
+  // 豆包 / Dola 无水印视频直链换取与捕获监听
+  const doubaoCapturedVids = [];
+  const doubaoResolvedVideos = new Map(); // vid -> main_url
+
+  window.addEventListener("AIDE_DOUBAO_MEDIA_CAPTURED", (e) => {
+    if (e && e.detail && e.detail.type === "video" && e.detail.vid) {
+      const vid = String(e.detail.vid);
+      if (!doubaoCapturedVids.includes(vid)) {
+        doubaoCapturedVids.push(vid);
+        console.log("[AideLink] 收到豆包视频捕获事件 vid:", vid);
+      }
+    }
+  });
+
+  async function fetchDoubaoWatermarkFreeUrl(vid) {
+    if (!vid) return null;
+    const strVid = String(vid);
+    if (doubaoResolvedVideos.has(strVid)) {
+      return doubaoResolvedVideos.get(strVid);
+    }
+    const API_PARAMS = "aid=497858&device_platform=web&samantha_web=1&use-olympus-account=1&version_code=20800&pkg_type=release_version";
+    const post = async (path, body = {}) => {
+      const res = await fetch(path + "?" + API_PARAMS, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      if (data && data.code !== 0 && data.code !== undefined) {
+        throw new Error(data.message || "接口请求异常");
+      }
+      return data;
+    };
+
+    try {
+      const homeData = await post("/samantha/aispace/homepage");
+      const creationNode = homeData && homeData.data && homeData.data.children && homeData.data.children.find((item) => item.name === "我的创作");
+      if (!creationNode || !creationNode.id) return null;
+
+      const nodeData = await post("/samantha/aispace/node_info", {
+        node_id: creationNode.id,
+        need_full_path: true,
+        size: 50,
+        sort_param: { need_sort_config: true, sort_order: 1, sort_type: 0 },
+      });
+      const videoItem = nodeData && nodeData.data && nodeData.data.children && nodeData.data.children.find((item) => String(item.key) === strVid);
+      if (!videoItem || !videoItem.id) return null;
+
+      const downloadData = await post("/samantha/aispace/get_download_info", {
+        requests: [{ node_id: videoItem.id }],
+      });
+      const mainUrl = downloadData && downloadData.data && downloadData.data.download_infos && downloadData.data.download_infos[0] && downloadData.data.download_infos[0].main_url;
+      if (mainUrl) {
+        doubaoResolvedVideos.set(strVid, mainUrl);
+        return mainUrl;
+      }
+    } catch (e) {
+      console.warn("[AideLink] 获取豆包无水印视频直链失败:", e);
+    }
+    return null;
+  }
+
+  async function resolvePendingDoubaoVideos() {
+    if (!location.hostname.includes("doubao.com") && !location.hostname.includes("dola.com")) return;
+    const globalVids = (window.__DOUBAO_CAPTURED__ && Array.isArray(window.__DOUBAO_CAPTURED__.videos))
+      ? window.__DOUBAO_CAPTURED__.videos.map((v) => String(v.vid))
+      : [];
+    const allVids = Array.from(new Set([...doubaoCapturedVids, ...globalVids]));
+    for (const vid of allVids) {
+      if (!doubaoResolvedVideos.has(vid)) {
+        await fetchDoubaoWatermarkFreeUrl(vid);
+      }
+    }
+  }
+
   function collectVideoCandidates(rule) {
     const selectors = Array.isArray(rule.video_selectors) && rule.video_selectors.length
       ? rule.video_selectors
       : ["video"];
     const attribute = rule.video_url_attribute || "currentSrc";
     const candidates = [];
+
+    // 针对豆包平台，优先注入已解析的无水印 MP4 直链
+    if (location.hostname.includes("doubao.com") || location.hostname.includes("dola.com")) {
+      for (const [vid, rawUrl] of doubaoResolvedVideos.entries()) {
+        if (rawUrl) {
+          candidates.push({
+            url: rawUrl,
+            source: "doubao_aispace_raw",
+            visible: true,
+            area: 999999,
+            readyState: 4,
+          });
+        }
+      }
+    }
+
     for (const selector of selectors) {
       try {
         document.querySelectorAll(selector).forEach((node) => {
@@ -1251,9 +1391,11 @@
     const allowExisting = rule.allow_existing === true;
     const timeoutMs = Math.max(1000, Math.min(3600000, Number(rule.wait_timeout_sec || 180) * 1000));
     const settleMs = Math.max(0, Math.min(30000, Number(rule.settle_ms || 0)));
+    await resolvePendingDoubaoVideos();
     const baseline = new Set(collectVideoCandidates(rule).map((item) => item.url));
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      await resolvePendingDoubaoVideos();
       const candidates = collectVideoCandidates(rule);
       const selected = allowExisting ? candidates[0] : candidates.find((item) => !baseline.has(item.url));
       if (selected) {
@@ -1314,7 +1456,23 @@
       if (actual !== marker) {
         throw new Error(`聚焦验证文字未保留（实际 ${actual.length} 字符）`);
       }
-      return { focused: true, focusTextConfirmed: true, focusText: actual, ...describe(input) };
+      if (!setInputValue(input, "")) {
+        throw new Error("聚焦验证成功，但测试文字清除失败");
+      }
+      await sleep(120);
+      await focusPromptInput(input);
+      const cleared = input.isContentEditable
+        ? (input.innerText || input.textContent || "")
+        : (input.value || "");
+      if (cleared !== "") {
+        throw new Error("聚焦验证成功，但输入框仍残留测试文字");
+      }
+      return {
+        focused: true,
+        focusTextConfirmed: true,
+        focusTextCleared: true,
+        ...describe(input),
+      };
     }
 
     const allImageUrls = [];
@@ -1391,15 +1549,27 @@
   }
 
   async function reportWebCommandResult(command, ok, details, error) {
-    await fetch(`${WEB_COMMAND_BASE}/result`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id: command.id,
-        ok,
-        ...(ok ? { details: details || {} } : { error: String(error && error.message || error) })
-      })
-    });
+    try {
+      const resp = await sendMessageToBackground({
+        type: "WEB_COMMAND_RESULT",
+        command_id: command.id,
+        ok: !!ok,
+        details: details || {},
+        error: error ? String(error.message || error) : null,
+      });
+      if (resp && resp.ok === true) return;
+    } catch (_) {}
+    try {
+      await fetch(`${WEB_COMMAND_BASE}/result`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: command.id,
+          ok,
+          ...(ok ? { details: details || {} } : { error: String(error && error.message || error) })
+        })
+      });
+    } catch (_) {}
   }
 
   function runHarvestCommandInBackground(command) {
@@ -1419,15 +1589,46 @@
       });
   }
 
+  let webCommandPageId = "";
+
+  async function getWebCommandPageId() {
+    if (webCommandPageId) return webCommandPageId;
+    try {
+      const result = await chrome.runtime.sendMessage({ type: "GET_WEB_PAGE_ID" });
+      if (result && result.ok && result.page_id) {
+        webCommandPageId = String(result.page_id);
+      }
+    } catch (_) {}
+    return webCommandPageId;
+  }
+
   async function pollWebCommand() {
     const targetId = getAideLinkTargetId();
-    if (!targetId || webCommandBusy) return;
+    if (webCommandBusy) return;
+    const pageId = await getWebCommandPageId();
+    if (!targetId && !pageId) return;
     webCommandBusy = true;
     let command = null;
     try {
-      const next = await fetch(`${WEB_COMMAND_BASE}/next?protocol=4&target_id=${encodeURIComponent(targetId)}`, { cache: "no-store" });
-      if (!next.ok) return;
-      const payload = await next.json();
+      const params = {
+        protocol: "5",
+        target_id: targetId,
+        page_id: pageId,
+        page_url: location.href,
+        page_title: document.title || "",
+      };
+      let payload = null;
+      try {
+        payload = await sendMessageToBackground({
+          type: "WEB_COMMAND_NEXT",
+          params,
+        });
+      } catch (_) {
+        const q = new URLSearchParams(params);
+        const next = await fetch(`${WEB_COMMAND_BASE}/next?${q.toString()}`, { cache: "no-store" });
+        if (next.ok) payload = await next.json().catch(() => ({}));
+      }
+      if (!payload || !payload.ok) return;
       command = payload.command || null;
       if (!command) return;
       if (command.action === "harvest_video") {

@@ -133,6 +133,40 @@ PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
             "settle_ms": 1200,
         },
     },
+    "pixverse": {
+        "domains": ("pixverse.ai", "app.pixverse.ai"),
+        "prompt_selectors": (
+            "textarea.w-full",
+            "textarea.bg-transparent",
+            "textarea.border-0",
+            "textarea[placeholder*='PixVerse' i]",
+            "textarea[placeholder*='describe' i]",
+            "textarea[placeholder*='prompt' i]",
+            "textarea",
+            "[contenteditable='true']",
+        ),
+        "model_selectors": ("[role='combobox']", "button"),
+        "mode_selectors": ("[role='tab']", "button"),
+        "load_markers": ("textarea", "PixVerse", "Create"),
+        "uia_prompt_terms": (
+            "PixVerse",
+            "Create",
+            "prompt",
+        ),
+        "duration_min_sec": 4,
+        "duration_max_sec": 8,
+        "duration_control": "manual",
+        "harvest_defaults": {
+            "mode": "video_src",
+            "video_selectors": ("video",),
+            "video_url_attribute": "currentSrc",
+            "fetch_mode": "server",
+            "download_selectors": (),
+            "resource_url_patterns": ("/ori/", "media.pixverse.ai", "mime_type=video_mp4", ".mp4"),
+            "wait_timeout_sec": 180,
+            "settle_ms": 1200,
+        },
+    },
 }
 
 

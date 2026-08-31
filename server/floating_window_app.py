@@ -2163,7 +2163,6 @@ class FloatingWindowApp:
                     # 1. 立即写入本地配置
                     self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
                     self.web_targets.insert(0, target)
-                    self.web_targets = self.web_targets[:20]
                     self._save_web_targets()
                     self.selected_target_id = target.get("id")
 
@@ -2455,7 +2454,6 @@ class FloatingWindowApp:
                             target = res["target"]
                             self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
                             self.web_targets.insert(0, target)
-                            self.web_targets = self.web_targets[:20]
                             self._save_web_targets()
                             self.selected_target_id = target.get("id")
 
@@ -2522,7 +2520,6 @@ class FloatingWindowApp:
                             target = res["target"]
                             self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
                             self.web_targets.insert(0, target)
-                            self.web_targets = self.web_targets[:20]
                             self._save_web_targets()
                             self.selected_target_id = target.get("id")
 
@@ -2647,7 +2644,6 @@ class FloatingWindowApp:
                 }
                 self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target_id]
                 self.web_targets.insert(0, entry)
-                self.web_targets = self.web_targets[:20]
                 self._save_web_targets()
                 self.selected_target_id = target_id
                 from media_watcher import _launch_target_browser
@@ -3144,7 +3140,6 @@ class FloatingWindowApp:
                             target = res["target"]
                             self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
                             self.web_targets.insert(0, target)
-                            self.web_targets = self.web_targets[:20]
                             self._save_web_targets()
                             self.selected_target_id = target.get("id")
 
@@ -3211,7 +3206,6 @@ class FloatingWindowApp:
                             target = res["target"]
                             self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target.get("id")]
                             self.web_targets.insert(0, target)
-                            self.web_targets = self.web_targets[:20]
                             self._save_web_targets()
                             self.selected_target_id = target.get("id")
 
@@ -3330,7 +3324,6 @@ class FloatingWindowApp:
                 }
                 self.web_targets = [t for t in (self.web_targets or []) if t.get("id") != target_id]
                 self.web_targets.insert(0, entry)
-                self.web_targets = self.web_targets[:20]
                 self._save_web_targets()
                 self.selected_target_id = target_id
                 self._set_status(f"🎯 成功标定: {name_val}", "#239957", 2500)

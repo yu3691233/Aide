@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -13,32 +14,42 @@ import requests
 from web_platform_profiles import profile_for_url
 
 
-def scan_all_open_tabs(ports: list, *, timeout: float = 1.5) -> list:
+def scan_all_open_tabs(ports: list, *, timeout: float = 0.35) -> list:
     """Scan all CDP ports and return every open page tab with its port.
 
     Returns a list of dicts: {port, id, url, title, webSocketDebuggerUrl}
     Unreachable ports are silently skipped.
     """
+    if not ports:
+        return []
     results = []
-    for port in ports:
+    def probe_port(port):
         try:
             port_int = int(port)
             resp = requests.get(
-                "http://127.0.0.1:" + str(port_int) + "/json",
+                f"http://127.0.0.1:{port_int}/json",
                 timeout=timeout,
             )
-            pages = resp.json()
-            for page in pages:
-                if page.get("type") == "page":
-                    results.append({
-                        "port": port_int,
-                        "id": str(page.get("id") or ""),
-                        "url": str(page.get("url") or ""),
-                        "title": str(page.get("title") or ""),
-                        "webSocketDebuggerUrl": str(page.get("webSocketDebuggerUrl") or ""),
-                    })
+            if resp.status_code == 200:
+                pages = resp.json()
+                port_tabs = []
+                for page in pages:
+                    if page.get("type") == "page":
+                        port_tabs.append({
+                            "port": port_int,
+                            "id": str(page.get("id") or ""),
+                            "url": str(page.get("url") or ""),
+                            "title": str(page.get("title") or ""),
+                            "webSocketDebuggerUrl": str(page.get("webSocketDebuggerUrl") or ""),
+                        })
+                return port_tabs
         except Exception:
             pass
+        return []
+
+    with ThreadPoolExecutor(max_workers=min(32, max(1, len(ports)))) as executor:
+        for tab_list in executor.map(probe_port, ports):
+            results.extend(tab_list)
     return results
 
 
@@ -63,7 +74,7 @@ def wait_for_page(port: int, url_part: str = "", timeout: float = 20.0) -> Optio
     end = time.time() + timeout
     while time.time() < end:
         try:
-            pages = requests.get(f"http://127.0.0.1:{int(port)}/json", timeout=1.5).json()
+            pages = requests.get(f"http://127.0.0.1:{int(port)}/json", timeout=0.35).json()
             candidates = [p for p in pages if p.get("type") == "page"]
             if url_part:
                 candidates = [p for p in candidates if url_part in str(p.get("url") or "")] or candidates
@@ -71,7 +82,7 @@ def wait_for_page(port: int, url_part: str = "", timeout: float = 20.0) -> Optio
                 return candidates[0]
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(0.1)
     return None
 
 

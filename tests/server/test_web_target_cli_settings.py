@@ -60,6 +60,44 @@ class WebTargetCliSettingsTests(unittest.TestCase):
         self.assertEqual("Default", updated["browser_profile_directory"])
         self.assertEqual(9275, updated["cdp_port"])
 
+    def test_register_does_not_truncate_accounts_after_twenty_targets(self):
+        existing = [
+            {
+                "id": f"target_pixverse_{index}",
+                "name": f"PixVerse {index}",
+                "platform_id": "pixverse",
+                "launch_url": "https://app.pixverse.ai/",
+            }
+            for index in range(25)
+        ]
+        misc_routes._write_web_targets(existing)
+
+        response = self.client.post("/api/web-targets/register", json={
+            "id": "target_pixverse_0",
+            "name": "PixVerse 0 updated",
+            "platform_id": "pixverse",
+        })
+
+        self.assertEqual(200, response.status_code)
+        saved = misc_routes._read_web_targets()
+        self.assertEqual(25, len(saved))
+        self.assertEqual(
+            {target["id"] for target in existing},
+            {target["id"] for target in saved},
+        )
+
+    def test_non_email_display_name_does_not_become_account_email(self):
+        response = self.client.post("/api/web-targets/register", json={
+            "id": "target_jimeng_display_name",
+            "name": "即梦主账号",
+            "platform_id": "jimeng",
+        })
+
+        self.assertEqual(200, response.status_code)
+        target = response.get_json()["target"]
+        self.assertEqual("", target["account_email"])
+        self.assertEqual("即梦主账号", target["name"])
+
     def test_dreamina_free_account_defaults_to_one_generation_per_day(self):
         response = self.client.post("/api/web-targets/register", json={
             "id": "target_dreamina_free",

@@ -10,6 +10,7 @@ from flask import Blueprint, jsonify, request, send_file
 
 from json_utils import safe_read_json, safe_write_json
 from paths import STATE_DIR
+from web_platform_profiles import profile_for_url
 
 web_injection_command_bp = Blueprint("web_injection_command", __name__)
 QUEUE_FILE = STATE_DIR / "web_injection_commands.json"
@@ -17,6 +18,7 @@ _LOCK = threading.Lock()
 _CLAIM_TIMEOUT_SEC = 45.0
 _ALLOWED_ACTIONS = {"focus", "inject", "inject_and_send", "inspect", "harvest_video"}
 _TARGET_POLLS = {}
+_PAGE_POLLS = {}
 
 
 def _command_lane(action):
@@ -43,6 +45,7 @@ def enqueue_web_command(
     prompt_selectors=None,
     focus_text="",
     harvest_rule=None,
+    page_id="",
 ):
     action = str(action or "inject").strip().lower()
     if action not in _ALLOWED_ACTIONS:
@@ -55,6 +58,7 @@ def enqueue_web_command(
     command = {
         "id": uuid.uuid4().hex,
         "target_id": str(target_id),
+        "page_id": str(page_id or ""),
         "action": action,
         "prompt": str(prompt or ""),
         "image_path": str(image_path or (all_image_paths[0] if all_image_paths else "")),
@@ -63,16 +67,17 @@ def enqueue_web_command(
         "prompt_selectors": [str(item) for item in (prompt_selectors or []) if str(item).strip()],
         "focus_text": str(focus_text or ""),
         "harvest_rule": dict(harvest_rule or {}) if isinstance(harvest_rule, dict) else {},
-        "min_protocol": 4 if action == "harvest_video" else (2 if prompt_selectors else 1),
+        "min_protocol": 5 if page_id else (4 if action == "harvest_video" else (2 if prompt_selectors else 1)),
         "status": "pending",
         "created_at": time.time(),
     }
     with _LOCK:
         items = _read()
         command_lane = _command_lane(command["action"])
+        command_identity = command.get("page_id") or command.get("target_id")
         for existing in items:
             if (
-                existing.get("target_id") == command["target_id"]
+                (existing.get("page_id") or existing.get("target_id")) == command_identity
                 and existing.get("status") in {"pending", "claimed"}
                 and _command_lane(existing.get("action")) == command_lane
             ):
@@ -121,8 +126,31 @@ def consume_web_command_details(command_id):
 
 def is_web_target_extension_live(target_id, min_protocol=1, max_age_sec=4.0):
     """Whether the account-bound content script has polled recently."""
+    tid = str(target_id or "").strip()
+    if not tid:
+        return False
     with _LOCK:
-        state = dict(_TARGET_POLLS.get(str(target_id or "")) or {})
+        state = dict(_TARGET_POLLS.get(tid) or {})
+        if (
+            state
+            and int(state.get("protocol") or 0) >= int(min_protocol or 1)
+            and time.time() - float(state.get("seen_at") or 0) <= float(max_age_sec)
+        ):
+            return True
+        for page_state in _PAGE_POLLS.values():
+            if (
+                str(page_state.get("target_id") or "") == tid
+                and int(page_state.get("protocol") or 0) >= int(min_protocol or 1)
+                and time.time() - float(page_state.get("seen_at") or 0) <= float(max_age_sec)
+            ):
+                return True
+    return False
+
+
+def is_web_page_extension_live(page_id, min_protocol=5, max_age_sec=6.0):
+    """Whether one exact browser tab has polled recently."""
+    with _LOCK:
+        state = dict(_PAGE_POLLS.get(str(page_id or "")) or {})
     return bool(
         state
         and int(state.get("protocol") or 0) >= int(min_protocol or 1)
@@ -130,14 +158,49 @@ def is_web_target_extension_live(target_id, min_protocol=1, max_age_sec=4.0):
     )
 
 
+def list_open_extension_pages(min_protocol=5, max_age_sec=6.0):
+    """Return supported media pages reported by live extension content scripts."""
+    now = time.time()
+    pages = []
+    with _LOCK:
+        for page_id in list(_PAGE_POLLS.keys()):
+            state = dict(_PAGE_POLLS.get(page_id) or {})
+            age = now - float(state.get("seen_at") or 0)
+            if age > max(30.0, float(max_age_sec) * 5):
+                _PAGE_POLLS.pop(page_id, None)
+                continue
+            if age > float(max_age_sec) or int(state.get("protocol") or 0) < int(min_protocol or 1):
+                continue
+            profile = profile_for_url(state.get("page_url") or "")
+            if not profile:
+                continue
+            pages.append({
+                "page_id": page_id,
+                "page_url": str(state.get("page_url") or ""),
+                "page_title": str(state.get("page_title") or ""),
+                "target_id": str(state.get("target_id") or ""),
+                "platform_id": str(profile.get("id") or ""),
+                "protocol": int(state.get("protocol") or 0),
+                "seen_at": float(state.get("seen_at") or 0),
+            })
+    return sorted(pages, key=lambda page: page.get("seen_at") or 0, reverse=True)
+
+
+@web_injection_command_bp.route("/api/web-injection/open-pages", methods=["GET"])
+def open_pages():
+    pages = list_open_extension_pages()
+    return jsonify({"ok": True, "pages": pages, "count": len(pages)})
+
+
 @web_injection_command_bp.route("/api/web-injection/enqueue", methods=["POST"])
 def enqueue_command_route():
     payload = request.get_json(silent=True) or {}
     target_id = str(payload.get("target_id") or "").strip()
+    page_id = str(payload.get("page_id") or "").strip()
     action = str(payload.get("action") or "inject").strip().lower()
     image_path = str(payload.get("image_path") or "").strip()
-    if not target_id:
-        return jsonify({"ok": False, "error": "缺少 target_id"}), 400
+    if not target_id and not page_id:
+        return jsonify({"ok": False, "error": "缺少 target_id 或 page_id"}), 400
     if action not in _ALLOWED_ACTIONS:
         return jsonify({"ok": False, "error": f"不支持的网页指令: {action}"}), 400
     if image_path and not Path(image_path).is_file():
@@ -152,6 +215,7 @@ def enqueue_command_route():
         prompt_selectors=payload.get("prompt_selectors") or [],
         focus_text=payload.get("focus_text") or "",
         harvest_rule=payload.get("harvest_rule") or {},
+        page_id=page_id,
     )
     return jsonify({"ok": True, "command_id": command["id"]})
 
@@ -173,6 +237,9 @@ def command_status(command_id):
 @web_injection_command_bp.route("/api/web-injection/next", methods=["GET"])
 def next_command():
     target_id = str(request.args.get("target_id") or "")
+    page_id = str(request.args.get("page_id") or "").strip()
+    page_url = str(request.args.get("page_url") or "")[:4096]
+    page_title = str(request.args.get("page_title") or "")[:512]
     try:
         protocol = int(request.args.get("protocol") or 1)
     except (TypeError, ValueError):
@@ -180,15 +247,28 @@ def next_command():
     with _LOCK:
         if target_id:
             _TARGET_POLLS[target_id] = {"seen_at": time.time(), "protocol": protocol}
+        if page_id:
+            _PAGE_POLLS[page_id] = {
+                "seen_at": time.time(),
+                "protocol": protocol,
+                "target_id": target_id,
+                "page_url": page_url,
+                "page_title": page_title,
+            }
         items = _read()
         now = time.time()
+        def matches_page(candidate):
+            candidate_page_id = str(candidate.get("page_id") or "")
+            if candidate_page_id:
+                return bool(page_id and candidate_page_id == page_id)
+            return bool(target_id and candidate.get("target_id") == target_id)
         for candidate in items:
             claim_timeout = _CLAIM_TIMEOUT_SEC
             if candidate.get("action") == "harvest_video":
                 rule = candidate.get("harvest_rule") if isinstance(candidate.get("harvest_rule"), dict) else {}
                 claim_timeout = max(_CLAIM_TIMEOUT_SEC, float(rule.get("wait_timeout_sec") or 0) + 15.0)
             if (
-                candidate.get("target_id") == target_id
+                matches_page(candidate)
                 and candidate.get("status") == "claimed"
                 and now - float(candidate.get("claimed_at") or 0) >= claim_timeout
             ):
@@ -196,7 +276,7 @@ def next_command():
                 candidate.pop("claimed_at", None)
         item = next((
             x for x in items
-            if x.get("target_id") == target_id
+            if matches_page(x)
             and x.get("status") == "pending"
             and protocol >= int(x.get("min_protocol") or 1)
         ), None)
@@ -222,7 +302,10 @@ def next_command():
 @web_injection_command_bp.route("/api/web-injection/result", methods=["POST"])
 def command_result():
     payload = request.get_json(silent=True) or {}
-    command_id = str(payload.get("id") or "")
+    # Protocol 5 background relays use command_id while older content scripts
+    # post id directly.  Accept both so an extension upgrade cannot strand a
+    # command forever in the claimed state.
+    command_id = str(payload.get("id") or payload.get("command_id") or "")
     with _LOCK:
         items = _read()
         item = next((x for x in items if x.get("id") == command_id), None)

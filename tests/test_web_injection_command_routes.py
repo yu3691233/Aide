@@ -19,8 +19,12 @@ class WebInjectionCommandLaneTests(unittest.TestCase):
         self.queue_path = Path(self.tempdir.name) / "web_injection_commands.json"
         self.queue_patch = patch.object(commands, "QUEUE_FILE", self.queue_path)
         self.queue_patch.start()
+        commands._TARGET_POLLS.clear()
+        commands._PAGE_POLLS.clear()
 
     def tearDown(self):
+        commands._TARGET_POLLS.clear()
+        commands._PAGE_POLLS.clear()
         self.queue_patch.stop()
         self.tempdir.cleanup()
 
@@ -69,6 +73,62 @@ class WebInjectionCommandLaneTests(unittest.TestCase):
 
         self.assertIsNone(payload["command"])
         self.assertEqual("claimed", commands._read()[0]["status"])
+
+    def test_page_command_is_claimed_only_by_the_exact_protocol_five_tab(self):
+        command = commands.enqueue_web_command(
+            "target_1",
+            action="harvest_video",
+            page_id="page-a",
+        )
+        app = Flask(__name__)
+
+        with app.test_request_context(
+            "/api/web-injection/next?protocol=5&page_id=page-b&target_id=target_1"
+        ):
+            self.assertIsNone(commands.next_command().get_json()["command"])
+
+        with app.test_request_context(
+            "/api/web-injection/next?protocol=5&page_id=page-a&target_id=target_1"
+        ):
+            claimed = commands.next_command().get_json()["command"]
+
+        self.assertEqual(command["id"], claimed["id"])
+        self.assertEqual("page-a", claimed["page_id"])
+
+    def test_open_pages_reports_only_live_supported_protocol_five_tabs(self):
+        app = Flask(__name__)
+        with app.test_request_context(
+            "/api/web-injection/next?protocol=5&page_id=page-pixverse"
+            "&page_url=https%3A%2F%2Fapp.pixverse.ai%2Fcreate"
+            "&page_title=PixVerse%20Create"
+        ):
+            commands.next_command()
+        with app.test_request_context(
+            "/api/web-injection/next?protocol=4&page_id=page-old"
+            "&page_url=https%3A%2F%2Fapp.pixverse.ai%2Fcreate"
+        ):
+            commands.next_command()
+
+        pages = commands.list_open_extension_pages()
+
+        self.assertEqual(1, len(pages))
+        self.assertEqual("page-pixverse", pages[0]["page_id"])
+        self.assertEqual("pixverse", pages[0]["platform_id"])
+
+    def test_protocol_five_result_accepts_command_id_alias(self):
+        command = commands.enqueue_web_command("target_1", action="focus")
+        app = Flask(__name__)
+        with app.test_request_context(
+            "/api/web-injection/result",
+            method="POST",
+            json={"command_id": command["id"], "ok": True, "details": {"focused": True}},
+        ):
+            response = commands.command_result()
+
+        self.assertTrue(response.get_json()["ok"])
+        saved = next(item for item in commands._read() if item["id"] == command["id"])
+        self.assertEqual("done", saved["status"])
+        self.assertTrue(saved["details"]["focused"])
 
 
 if __name__ == "__main__":
