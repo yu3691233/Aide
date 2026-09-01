@@ -136,9 +136,20 @@ class WebInjectionCommandLaneTests(unittest.TestCase):
             action="inject_and_send",
             prompt="生成视频",
             generation_type="VIDEO",
+            requested_duration_sec=8,
+            page_prepare={
+                "configured": True,
+                "enabled": True,
+                "mode_label": "视频生成",
+                "wait_ms": 1200,
+                "duration_mode": "text",
+                "duration_template": "{seconds}秒",
+            },
         )
 
         self.assertEqual("video", command["generation_type"])
+        self.assertEqual(8, command["requested_duration_sec"])
+        self.assertEqual("视频生成", command["page_prepare"]["mode_label"])
         self.assertEqual("video", commands._read()[0]["generation_type"])
 
 

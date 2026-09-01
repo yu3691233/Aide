@@ -47,6 +47,8 @@ def enqueue_web_command(
     harvest_rule=None,
     page_id="",
     generation_type="",
+    page_prepare=None,
+    requested_duration_sec=0,
 ):
     action = str(action or "inject").strip().lower()
     if action not in _ALLOWED_ACTIONS:
@@ -69,6 +71,8 @@ def enqueue_web_command(
         "focus_text": str(focus_text or ""),
         "harvest_rule": dict(harvest_rule or {}) if isinstance(harvest_rule, dict) else {},
         "generation_type": str(generation_type or "").strip().lower(),
+        "page_prepare": dict(page_prepare or {}) if isinstance(page_prepare, dict) else {},
+        "requested_duration_sec": max(0, float(requested_duration_sec or 0)),
         "min_protocol": 5 if page_id else (4 if action == "harvest_video" else (2 if prompt_selectors else 1)),
         "status": "pending",
         "created_at": time.time(),
@@ -219,6 +223,8 @@ def enqueue_command_route():
         harvest_rule=payload.get("harvest_rule") or {},
         page_id=page_id,
         generation_type=payload.get("generation_type") or "",
+        page_prepare=payload.get("page_prepare") or {},
+        requested_duration_sec=payload.get("requested_duration_sec") or 0,
     )
     return jsonify({"ok": True, "command_id": command["id"]})
 

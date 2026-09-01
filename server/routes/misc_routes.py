@@ -524,6 +524,14 @@ def api_register_web_target():
         except Exception:
             pass
 
+    try:
+        page_prepare_wait_ms = max(0, min(30000, int(payload.get("page_prepare_wait_ms", existing.get("page_prepare_wait_ms", 500)) or 0)))
+    except (TypeError, ValueError):
+        page_prepare_wait_ms = 500
+    duration_mode = str(payload.get("page_prepare_duration_mode", existing.get("page_prepare_duration_mode", "none")) or "none").strip().lower()
+    if duration_mode not in {"none", "text", "select"}:
+        duration_mode = "none"
+
     target = {
         **existing,
         "id": target_id,
@@ -584,6 +592,13 @@ def api_register_web_target():
         "prompt_placeholder": payload.get("prompt_placeholder") or "",
         "prompt_classes": payload.get("prompt_classes") or [],
         "prompt_rect": payload.get("prompt_rect") or existing.get("prompt_rect") or {},
+        "page_prepare_enabled": (bool(payload.get("page_prepare_enabled")) if "page_prepare_enabled" in payload else bool(existing.get("page_prepare_enabled", False))),
+        "page_prepare_mode_label": (str(payload.get("page_prepare_mode_label") or "").strip() if "page_prepare_mode_label" in payload else str(existing.get("page_prepare_mode_label") or "")),
+        "page_prepare_mode_selector": (str(payload.get("page_prepare_mode_selector") or "").strip() if "page_prepare_mode_selector" in payload else str(existing.get("page_prepare_mode_selector") or "")),
+        "page_prepare_wait_ms": page_prepare_wait_ms,
+        "page_prepare_duration_mode": duration_mode,
+        "page_prepare_duration_selector": (str(payload.get("page_prepare_duration_selector") or "").strip() if "page_prepare_duration_selector" in payload else str(existing.get("page_prepare_duration_selector") or "")),
+        "page_prepare_duration_template": (str(payload.get("page_prepare_duration_template") or "").strip() if "page_prepare_duration_template" in payload else str(existing.get("page_prepare_duration_template") or "{seconds}秒")),
         "viewport_width": payload.get("viewport_width") or existing.get("viewport_width"),
         "viewport_height": payload.get("viewport_height") or existing.get("viewport_height"),
         "coordinate_reference": payload.get("coordinate_reference") or existing.get("coordinate_reference"),
@@ -647,6 +662,13 @@ def api_register_web_target():
                 t["focus_strategy"] = target["focus_strategy"]
                 t["focus_test_verify_text"] = target["focus_test_verify_text"]
                 t["focus_test_auto_open"] = target["focus_test_auto_open"]
+                t["page_prepare_enabled"] = target["page_prepare_enabled"]
+                t["page_prepare_mode_label"] = target["page_prepare_mode_label"]
+                t["page_prepare_mode_selector"] = target["page_prepare_mode_selector"]
+                t["page_prepare_wait_ms"] = target["page_prepare_wait_ms"]
+                t["page_prepare_duration_mode"] = target["page_prepare_duration_mode"]
+                t["page_prepare_duration_selector"] = target["page_prepare_duration_selector"]
+                t["page_prepare_duration_template"] = target["page_prepare_duration_template"]
                 if target.get("coordinate_profiles"):
                     t["coordinate_profiles"] = target["coordinate_profiles"]
                 if target.get("coordinate_reference"):
@@ -772,6 +794,10 @@ def api_inject_to_target():
         image_paths.insert(0, str(image_path))
     auto_send = bool(payload.get("auto_send", False))
     generation_type = str(payload.get("generation_type") or "").strip().lower()
+    try:
+        requested_duration_sec = max(0.0, float(payload.get("requested_duration_sec") or 0))
+    except (TypeError, ValueError):
+        requested_duration_sec = 0.0
     # 视频工作台默认要求 Web 扩展/CDP 工具通道；保留显式 native fallback
     # 仅供平台设置/人工排障调用，不能由正常生产派发静默触发。
     allow_native_fallback = bool(payload.get("allow_native_fallback", True))
@@ -798,6 +824,7 @@ def api_inject_to_target():
             auto_send=auto_send,
             allow_native_fallback=allow_native_fallback,
             generation_type=generation_type,
+            requested_duration_sec=requested_duration_sec,
         )
         # 与测试聚焦保持一致：若派发期间按账号配置找到并使用了新窗口，
         # 立即持久化 HWND，避免下一次按同标题在多个 Dreamina 窗口间串台。

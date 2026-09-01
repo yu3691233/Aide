@@ -1518,23 +1518,7 @@
     return String((button && (button.innerText || button.textContent)) || "").replace(/\s+/g, "").trim();
   }
 
-  function findDoubaoVideoModeButton() {
-    const exactSelectors = [
-      "button[data-component-type='skill-item'][data-skill-id='skill_bar_button_17']",
-      "button[data-component-type='skill-item'][data-input-engine-action-source='actionbar']",
-      "button.skill-bar-button[data-dbx-name='button']"
-    ];
-    for (const selector of exactSelectors) {
-      const button = querySelectorAllDeep(selector).find(el => {
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0 && visibleButtonText(el).includes("视频生成");
-      });
-      if (button) return { button, selector };
-    }
-    return null;
-  }
-
-  function readDoubaoModeSignal(button) {
+  function readPageOptionActiveSignal(button) {
     const cls = String(button.className || "");
     return button.getAttribute("aria-pressed") === "true"
       || button.getAttribute("data-selected") === "true"
@@ -1543,33 +1527,99 @@
       || /(^|\s)(active|selected)(\s|$)/i.test(cls);
   }
 
-  async function ensureDoubaoVideoMode(command) {
-    if (String(command.generation_type || "").toLowerCase() !== "video" || !isDoubaoPage()) {
-      return { requested: false };
+  function findVisiblePageControl(label, selector, root) {
+    const scope = root || document;
+    const normalizedLabel = String(label || "").trim().replace(/\s+/g, " ");
+    if (selector) {
+      const selected = querySelectorAllDeep(selector).find(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0
+          && (!normalizedLabel || visibleButtonText(el).replace(/\s+/g, " ").includes(normalizedLabel));
+      });
+      if (selected) return { control: selected, selector };
     }
-    const match = findDoubaoVideoModeButton();
-    if (!match) {
-      throw new Error("豆包页面未找到“视频生成”模式按钮，已阻止派发，避免把视频提示词发送到普通对话");
+    const candidates = scope === document
+      ? querySelectorAllDeep("button, [role='button'], [role='option'], option")
+      : Array.from(scope.querySelectorAll("button, [role='button'], [role='option'], option"));
+    const exact = candidates.find(el => {
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0
+        && visibleButtonText(el).trim().replace(/\s+/g, " ") === normalizedLabel;
+    });
+    return exact ? { control: exact, selector: "text:" + normalizedLabel } : null;
+  }
+
+  function setPageControlValue(control, seconds, displayText) {
+    if (!control) return false;
+    const value = String(seconds);
+    if (control.tagName === "SELECT") {
+      const options = Array.from(control.options || []);
+      const match = options.find(option => String(option.value) === value || String(option.textContent || "").trim() === displayText);
+      if (!match) return false;
+      control.value = match.value;
+    } else if (control.tagName === "INPUT") {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      if (setter) setter.call(control, value);
+      else control.value = value;
+    } else {
+      return false;
     }
-    const { button, selector } = match;
-    const alreadyActive = readDoubaoModeSignal(button);
-    if (!alreadyActive) {
-      button.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
-      button.focus({ preventScroll: true });
-      button.click();
-      await sleep(800);
+    control.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+    control.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    return true;
+  }
+
+  async function preparePageBeforeDispatch(command) {
+    if (String(command.generation_type || "").toLowerCase() !== "video") return { requested: false };
+    const configured = command.page_prepare && typeof command.page_prepare === "object" ? command.page_prepare : {};
+    const legacyDoubao = isDoubaoPage() && configured.configured !== true;
+    if (configured.enabled !== true && !legacyDoubao) return { requested: false };
+
+    const modeLabel = String(configured.mode_label || (legacyDoubao ? "视频生成" : "")).trim();
+    const modeSelector = String(configured.mode_selector || "").trim();
+    const waitMs = Math.max(0, Math.min(30000, Number(configured.wait_ms ?? (legacyDoubao ? 800 : 500)) || 0));
+    const details = { requested: true, mode: null, duration: null };
+
+    if (modeLabel || modeSelector) {
+      const match = findVisiblePageControl(modeLabel, modeSelector);
+      if (!match) throw new Error(`页面未找到派发前模式入口“${modeLabel || modeSelector}”，已阻止派发`);
+      const alreadyActive = readPageOptionActiveSignal(match.control);
+      if (!alreadyActive) {
+        match.control.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+        match.control.focus({ preventScroll: true });
+        match.control.click();
+        if (waitMs) await sleep(waitMs);
+      }
+      details.mode = { label: modeLabel, selector: match.selector, clicked: !alreadyActive, activeSignal: readPageOptionActiveSignal(match.control) };
     }
-    const current = findDoubaoVideoModeButton();
-    if (!current || visibleButtonText(current.button) !== "视频生成") {
-      throw new Error("已点击豆包“视频生成”，但页面没有保留该模式入口，无法确认切换结果");
+
+    const durationMode = String(configured.duration_mode || "none").toLowerCase();
+    const requestedSeconds = Number(command.requested_duration_sec || 0);
+    if (durationMode !== "none" && requestedSeconds > 0) {
+      const template = String(configured.duration_template || "{seconds}秒");
+      const displayText = template.replaceAll("{seconds}", String(requestedSeconds));
+      const durationSelector = String(configured.duration_selector || "").trim();
+      if (durationMode === "select") {
+        const control = durationSelector ? querySelectorAllDeep(durationSelector).find(el => {
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        }) : null;
+        if (!setPageControlValue(control, requestedSeconds, displayText)) {
+          throw new Error(`页面未找到可写入的秒数控件“${durationSelector || displayText}”，已阻止派发`);
+        }
+        details.duration = { mode: durationMode, seconds: requestedSeconds, selector: durationSelector };
+      } else {
+        const match = findVisiblePageControl(displayText, durationSelector);
+        if (!match) throw new Error(`页面未找到秒数选项“${displayText}”，已阻止派发`);
+        if (!readPageOptionActiveSignal(match.control)) {
+          match.control.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+          match.control.click();
+          if (waitMs) await sleep(waitMs);
+        }
+        details.duration = { mode: durationMode, seconds: requestedSeconds, label: displayText, selector: match.selector };
+      }
     }
-    return {
-      requested: true,
-      clicked: !alreadyActive,
-      label: "视频生成",
-      selector,
-      activeSignal: readDoubaoModeSignal(current.button),
-    };
+    return details;
   }
 
   async function executeWebCommand(command) {
@@ -1578,7 +1628,7 @@
     }
     // Video dispatch is explicitly marked by Aide Video.  Ordinary Doubao
     // conversations and focus tests do not switch modes.
-    const videoMode = await ensureDoubaoVideoMode(command);
+    const pagePreparation = await preparePageBeforeDispatch(command);
     const configuredSelectors = Array.isArray(command.prompt_selectors) ? command.prompt_selectors : [];
     const input = await waitForPromptInput(30000, configuredSelectors);
     if (!input) throw new Error("页面加载完成后仍未找到提示词输入框");
@@ -1604,7 +1654,7 @@
         parentClassName: el.parentElement && typeof el.parentElement.className === "string" ? el.parentElement.className : "",
         parentText: (el.parentElement && el.parentElement.innerText || "").trim().replace(/\s+/g, " ").slice(0, 160)
       }));
-      return { matched: describe(input), candidates, fileInputs, videoMode };
+      return { matched: describe(input), candidates, fileInputs, pagePreparation };
     }
     if (command.action === "focus") {
       const marker = command.focus_text || "聚焦成功";
@@ -1705,7 +1755,7 @@
       focused: true,
       promptInjected: !prompt || actual === prompt,
       image,
-      videoMode,
+      pagePreparation,
       tag: currentInput.tagName.toLowerCase(),
       placeholder: currentInput.getAttribute("placeholder") || ""
     };

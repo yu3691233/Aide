@@ -361,6 +361,7 @@ def dispatch_via_web_extension(
     allow_auto_open: bool = True,
     focus_text: str = "聚焦成功",
     generation_type: str = "",
+    requested_duration_sec: float = 0,
 ) -> Dict[str, Any]:
     """Dispatch through the exact profile's extension and wait for a DOM-level acknowledgement."""
     target_id = str(target.get("id") or "").strip()
@@ -375,6 +376,17 @@ def dispatch_via_web_extension(
             "prompt_selectors": target.get("prompt_selectors") or ([target.get("selector")] if target.get("selector") else []),
             "focus_text": focus_text if action == "focus" else "",
             "generation_type": str(generation_type or "").strip().lower(),
+            "requested_duration_sec": max(0.0, float(requested_duration_sec or 0)),
+            "page_prepare": {
+                "configured": "page_prepare_enabled" in target,
+                "enabled": bool(target.get("page_prepare_enabled", False)),
+                "mode_label": str(target.get("page_prepare_mode_label") or ""),
+                "mode_selector": str(target.get("page_prepare_mode_selector") or ""),
+                "wait_ms": int(target.get("page_prepare_wait_ms") or 0),
+                "duration_mode": str(target.get("page_prepare_duration_mode") or "none"),
+                "duration_selector": str(target.get("page_prepare_duration_selector") or ""),
+                "duration_template": str(target.get("page_prepare_duration_template") or "{seconds}秒"),
+            },
         })
     except Exception as exc:
         return {"ok": False, "error": f"无法连接 AideLink 网页派发服务: {exc}"}
@@ -1862,6 +1874,7 @@ def inject_to_native_target(
     auto_send: bool = False,
     allow_native_fallback: bool = True,
     generation_type: str = "",
+    requested_duration_sec: float = 0,
 ) -> Dict[str, Any]:
     """
     向已标定的目标窗口与输入框位置执行图文注入。
@@ -1940,6 +1953,7 @@ def inject_to_native_target(
             allow_auto_open=False,
             timeout_sec=12.0,
             generation_type=generation_type,
+            requested_duration_sec=requested_duration_sec,
         )
         if result.get("ok"):
             details = result.get("details") or {}
@@ -1973,6 +1987,7 @@ def inject_to_native_target(
             allow_auto_open=allow_native_fallback,
             timeout_sec=4.0,
             generation_type=generation_type,
+            requested_duration_sec=requested_duration_sec,
         )
         if not result.get("ok") and not is_360 and allow_native_fallback:
             # 扩展未连接时回退 Windows UIA 无障碍语义聚焦

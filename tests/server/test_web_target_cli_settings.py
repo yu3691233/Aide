@@ -159,11 +159,43 @@ class WebTargetCliSettingsTests(unittest.TestCase):
                 "target": {"id": "doubao-1", "platform_config_id": "doubao"},
                 "prompt": "生成视频",
                 "generation_type": "video",
+                "requested_duration_sec": 8,
             })
 
         self.assertEqual(200, response.status_code)
         self.assertTrue(response.get_json()["ok"])
         self.assertEqual("video", inject.call_args.kwargs["generation_type"])
+        self.assertEqual(8, inject.call_args.kwargs["requested_duration_sec"])
+
+    def test_platform_page_preparation_settings_persist_and_sync_to_accounts(self):
+        misc_routes._write_web_targets([{
+            "id": "doubao-account-2",
+            "name": "豆包账号 2",
+            "platform_id": "doubao",
+            "platform_config_id": "doubao",
+        }])
+
+        response = self.client.post("/api/web-targets/register", json={
+            "id": "doubao-account-1",
+            "name": "豆包账号 1",
+            "platform_id": "doubao",
+            "platform_config_id": "doubao",
+            "page_prepare_enabled": True,
+            "page_prepare_mode_label": "视频生成",
+            "page_prepare_wait_ms": 1200,
+            "page_prepare_duration_mode": "text",
+            "page_prepare_duration_selector": "[data-duration]",
+            "page_prepare_duration_template": "{seconds}秒",
+        })
+
+        self.assertEqual(200, response.status_code)
+        saved = misc_routes._read_web_targets()
+        self.assertEqual(2, len(saved))
+        for target in saved:
+            self.assertTrue(target["page_prepare_enabled"])
+            self.assertEqual("视频生成", target["page_prepare_mode_label"])
+            self.assertEqual(1200, target["page_prepare_wait_ms"])
+            self.assertEqual("text", target["page_prepare_duration_mode"])
 
     def test_dreamina_account_is_unavailable_after_today_limit(self):
         from datetime import date

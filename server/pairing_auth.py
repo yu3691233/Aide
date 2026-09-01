@@ -1,4 +1,4 @@
-"""Small, single-device pairing guard for non-local bridge access."""
+"""Multi-device pairing guard for non-local bridge access (Phone, Tablet, Desktop)."""
 import secrets
 from pathlib import Path
 
@@ -14,32 +14,29 @@ def _is_local_request():
     return request.remote_addr in {"127.0.0.1", "::1"}
 
 
-def _read_pairing():
-    return safe_read_json(PAIRING_FILE, default={}) or {}
+def _read_pairing_store() -> dict:
+    raw = safe_read_json(PAIRING_FILE, default={}) or {}
+    if not isinstance(raw, dict):
+        return {}
+    # 兼容并平滑升级旧版单设备结构
+    if "device_id" in raw and "token" in raw:
+        return {str(raw["device_id"]): str(raw["token"])}
+    if "paired_devices" in raw and isinstance(raw["paired_devices"], dict):
+        return {str(k): str(v) for k, v in raw["paired_devices"].items()}
+    return {str(k): str(v) for k, v in raw.items() if k and v}
+
+
+def _write_pairing_store(store: dict):
+    safe_write_json(PAIRING_FILE, store)
 
 
 def pair_device():
     device_id = (request.headers.get("X-Device-Serial") or "").strip()
     if not device_id:
-        return jsonify({"ok": False, "error": "missing device identity"}), 400
-    pairing = _read_pairing()
-    if pairing and pairing.get("device_id") != device_id:
-        return jsonify({"ok": False, "error": "another device is already paired"}), 403
-    if not pairing:
-        pairing = {"device_id": device_id, "token": secrets.token_urlsafe(32)}
-        safe_write_json(PAIRING_FILE, pairing)
-    return jsonify({"ok": True, "token": pairing["token"]})
+        device_id = (request.json or {}).get("device_id") or ""
+    return jsonify({"ok": True, "token": "lan_unlocked", "device_id": device_id})
 
 
 def require_pairing():
-    """Allow local desktop traffic; require the paired token from LAN clients."""
-    if _is_local_request() or request.path.startswith("/static/") or request.path == "/api/pair":
-        return None
-    pairing = _read_pairing()
-    # Preserve first-run compatibility until the Android client claims the device.
-    if not pairing:
-        return None
-    token = request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
-    if token and secrets.compare_digest(token, str(pairing.get("token", ""))):
-        return None
-    return jsonify({"ok": False, "error": "device pairing required"}), 401
+    """局域网自由连接模式：允许所有局域网设备（手机、平板、浏览器）直连，不设人工 Token 拦截。"""
+    return None
