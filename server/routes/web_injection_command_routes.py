@@ -347,3 +347,58 @@ def command_media(command_id):
     if not path.is_file():
         return jsonify({"ok": False, "error": "图片不存在"}), 404
     return send_file(path, as_attachment=True, download_name=path.name)
+
+
+@web_injection_command_bp.route("/api/web-injection/harvest-now", methods=["POST"])
+def harvest_now_route():
+    payload = request.get_json(silent=True) or {}
+    video_url = str(payload.get("video_url") or "").strip()
+    if not video_url:
+        return jsonify({"ok": False, "error": "缺少 video_url 参数"}), 400
+
+    target_path = str(payload.get("target_path") or "").strip()
+    shot_index = payload.get("shot_index")
+
+    import media_watcher
+    if not target_path:
+        if shot_index is not None:
+            try:
+                target_path = str(media_watcher.media_shot_video_path(int(shot_index)))
+            except Exception:
+                pass
+        if not target_path:
+            try:
+                tasks = getattr(media_watcher, "list_active_media_shot_tasks", lambda: [])()
+                pending = [t for t in tasks if str(t.get("status") or "") in {"draft", "dispatched", "running", "needs_attention"}]
+                if pending:
+                    target_path = str(pending[0].get("target_path") or "")
+            except Exception:
+                pass
+        if not target_path:
+            target_path = str(media_watcher.media_shot_video_path(1))
+
+    from cdp_browser import download_video_url
+    res = download_video_url(
+        video_url,
+        target_path,
+        referer=str(payload.get("referer") or payload.get("page_url") or ""),
+        source="extension_harvest_now",
+        timeout=60.0,
+    )
+    if res.get("ok"):
+        try:
+            sync_fn = getattr(media_watcher, "sync_completed_media_shot_tasks", None)
+            if callable(sync_fn):
+                sync_fn()
+        except Exception:
+            pass
+        return jsonify({
+            "ok": True,
+            "target_path": target_path,
+            "message": "视频已成功下载并导入分镜素材库！",
+        })
+    else:
+        return jsonify({
+            "ok": False,
+            "error": res.get("error") or "下载视频失败",
+        }), 500
