@@ -1,6 +1,9 @@
 (function () {
   "use strict";
 
+  if (window.__AIDE_CONTENT_SCRIPT_LOADED__) return;
+  window.__AIDE_CONTENT_SCRIPT_LOADED__ = true;
+
   let hoveredEl = null;
 
   // Common editor surfaces used by Agent/chat products.  `contenteditable`
@@ -201,6 +204,25 @@
   // 侧边栏按钮启动的一次性拾取模式；保留原有快捷键作为兼容入口。
   let pendingPickerMode = "";
   let pendingPickerConfig = {};
+  // 拾取悬浮高亮反馈
+  document.addEventListener('mousemove', function (e) {
+    if (!pendingPickerMode) {
+      if (hoveredEl) {
+        hoveredEl.classList.remove('aidelink-picker-hover');
+        hoveredEl = null;
+      }
+      return;
+    }
+    const target = e.target;
+    if (hoveredEl && hoveredEl !== target) {
+      hoveredEl.classList.remove('aidelink-picker-hover');
+    }
+    if (target && target instanceof Element) {
+      hoveredEl = target;
+      target.classList.add('aidelink-picker-hover');
+    }
+  }, true);
+
 
 
   // ------------------------------------------------------------
@@ -258,6 +280,20 @@
       hashParams.delete("aidelink_target");
       cleanUrl.hash = hashParams.toString() ? `#${hashParams}` : "";
 
+      // 精准计算输入框在当前视口中的真实中心坐标、百分比与边距
+      const rect = input.getBoundingClientRect();
+      const winW = window.innerWidth || document.documentElement.clientWidth || 1920;
+      const winH = window.innerHeight || document.documentElement.clientHeight || 1080;
+      const centerX = rect.left + rect.width / 2;
+      const centerY = rect.top + rect.height / 2;
+
+      const margin_edge_x = pendingPickerConfig.marginEdgeX || "left";
+      const margin_edge_y = pendingPickerConfig.marginEdgeY || "top";
+      const pct_x = Math.max(0, Math.min(1, Math.round((centerX / winW) * 10000) / 10000));
+      const pct_y = Math.max(0, Math.min(1, Math.round((centerY / winH) * 10000) / 10000));
+      const offset_x = Math.round(margin_edge_x === "right" ? (winW - centerX) : centerX);
+      const offset_y = Math.round(margin_edge_y === "bottom" ? (winH - centerY) : centerY);
+
       const targetData = {
         // An empty id lets the server reuse the stable extension-profile
         // account identity supplied by background.js after a tab/session reset.
@@ -274,10 +310,16 @@
         uia_prompt_terms: info.placeholder ? [info.placeholder] : [],
         focus_verified: true,
         calibration_status: "verified",
+        pct_x,
+        pct_y,
+        offset_x,
+        offset_y,
         coord_mode_x: pendingPickerConfig.coordModeX || "percent",
-        margin_edge_x: pendingPickerConfig.marginEdgeX || "left",
-        coord_mode_y: pendingPickerConfig.coordModeY || "percent",
-        margin_edge_y: pendingPickerConfig.marginEdgeY || "top",
+        margin_edge_x,
+        coord_mode_y: pendingPickerConfig.coordModeY || "margin",
+        margin_edge_y,
+        client_width: winW,
+        client_height: winH,
         updated_at: new Date().toLocaleTimeString()
       };
 
@@ -320,6 +362,106 @@
       } catch (err) {
         showToast("⚠️ 无法连接 AideLink 本地服务", true);
       }
+      return;
+    }
+
+    
+    // 拾取模式: 视频元素 / 下载按钮交互式拾取
+    if (pickerMode === 'video_element') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (hoveredEl) {
+        hoveredEl.classList.remove('aidelink-picker-hover');
+        hoveredEl = null;
+      }
+      const targetEl = e.target;
+      flash(targetEl);
+      
+      const isVideo = targetEl.tagName === 'VIDEO' || targetEl.querySelector('video');
+      const videoEl = targetEl.tagName === 'VIDEO' ? targetEl : targetEl.querySelector('video');
+      const isDownloadBtn = targetEl.matches('button, a, [role="button"]') || targetEl.closest('button, a, [role="button"]');
+      const btnEl = targetEl.matches('button, a, [role="button"]') ? targetEl : targetEl.closest('button, a, [role="button"]');
+      const selector = getCssSelector(videoEl || btnEl || targetEl);
+
+      if (isVideo && videoEl) {
+        let src = videoEl.currentSrc || videoEl.src || (videoEl.querySelector('source') && videoEl.querySelector('source').src) || '';
+        let isOri = false;
+        if (location.hostname.includes("doubao.com") || location.hostname.includes("dola.com")) {
+          const firstClean = Array.from(doubaoResolvedVideos.values())[0];
+          if (firstClean) {
+            src = firstClean;
+            isOri = true;
+          }
+        }
+        showToast('🎞️ 已拾取视频' + (isOri ? ' [无水印原片]' : '') + ': ' + (selector || 'video'));
+        chrome.runtime.sendMessage({
+          type: 'VIDEO_ELEMENT_PICKED',
+          data: {
+            kind: 'video',
+            selector: selector || 'video',
+            src: src,
+            isOri: isOri,
+            tag: 'video',
+            width: Math.round(videoEl.getBoundingClientRect().width),
+            height: Math.round(videoEl.getBoundingClientRect().height),
+            duration: Math.round((videoEl.duration || 0) * 10) / 10
+          }
+        });
+      } else if (isDownloadBtn && btnEl) {
+        const btnSelector = getCssSelector(btnEl);
+        const btnText = (btnEl.innerText || btnEl.getAttribute('aria-label') || btnEl.getAttribute('title') || '下载').trim().slice(0, 20);
+        showToast('📥 已拾取下载按钮: ' + (btnSelector || 'button'));
+        chrome.runtime.sendMessage({
+          type: 'VIDEO_ELEMENT_PICKED',
+          data: {
+            kind: 'download_button',
+            selector: btnSelector || 'button',
+            text: btnText,
+            tag: btnEl.tagName.toLowerCase()
+          }
+        });
+      } else {
+        showToast('🔎 已拾取页面元素: ' + selector);
+        chrome.runtime.sendMessage({
+          type: 'VIDEO_ELEMENT_PICKED',
+          data: {
+            kind: 'generic',
+            selector: selector,
+            tag: targetEl.tagName.toLowerCase(),
+            text: (targetEl.innerText || '').trim().slice(0, 30)
+          }
+        });
+      }
+      return;
+    }
+
+    // 拾取模式: 页面准备模式按钮交互式拾取
+    if (pickerMode === 'prep_button') {
+      e.preventDefault();
+      e.stopPropagation();
+      if (hoveredEl) {
+        hoveredEl.classList.remove('aidelink-picker-hover');
+        hoveredEl = null;
+      }
+      const targetEl = e.target;
+      flash(targetEl);
+      
+      const btnEl = targetEl.matches('button, a, div[role="button"], span[role="button"], [data-testid], [tabindex]')
+        ? targetEl
+        : (targetEl.closest('button, a, div[role="button"], span[role="button"], [data-testid], [tabindex]') || targetEl);
+      
+      const text = (btnEl.innerText || btnEl.textContent || btnEl.getAttribute('title') || btnEl.getAttribute('aria-label') || '').trim().slice(0, 30);
+      const selector = getCssSelector(btnEl);
+      
+      showToast('🎬 已拾取模式按钮: ' + (text || selector));
+      chrome.runtime.sendMessage({
+        type: 'PREP_BUTTON_PICKED',
+        data: {
+          text: text || '视频生成',
+          selector: selector,
+          tag: btnEl.tagName.toLowerCase()
+        }
+      });
       return;
     }
 
@@ -990,9 +1132,224 @@
     return true;
   }
 
+  function findModeButton(modeLabel, modeSelector) {
+    if (modeSelector) {
+      try {
+        const el = document.querySelector(modeSelector);
+        if (el) return el;
+      } catch (_) {}
+    }
+    const label = (modeLabel || "").trim();
+    if (!label) return null;
+
+    // 1. 优先检测已知平台技能/模式按钮
+    const knownCandidates = Array.from(document.querySelectorAll([
+      "button[data-component-type='skill-item'][data-skill-id='skill_bar_button_17']",
+      "button[data-component-type='skill-item'][data-input-engine-action-source='actionbar']",
+      "button.skill-bar-button",
+      "button[data-skill-id='skill_bar_button_17']",
+      "button[data-testid*='video']",
+      "button[data-testid*='skill']",
+      "[role='tab']",
+      "button"
+    ].join(",")));
+
+    for (const el of knownCandidates) {
+      const text = (el.innerText || el.textContent || "").trim();
+      const title = (el.getAttribute("title") || "").trim();
+      const aria = (el.getAttribute("aria-label") || "").trim();
+      if (text.includes(label) || title.includes(label) || aria.includes(label)) {
+        return el;
+      }
+    }
+
+    // 2. 深度检索所有可交互按钮与元素
+    const allClickables = querySelectorAllDeep("button, a, div[role='button'], span[role='button'], div[data-testid], [tabindex]");
+    for (const el of allClickables) {
+      const text = (el.innerText || el.textContent || "").trim();
+      const title = (el.getAttribute("title") || "").trim();
+      const aria = (el.getAttribute("aria-label") || "").trim();
+      if (text === label || title === label || aria === label) {
+        return el;
+      }
+    }
+    for (const el of allClickables) {
+      const text = (el.innerText || el.textContent || "").trim();
+      if (text.includes(label) && text.length <= label.length + 12) {
+        return el;
+      }
+    }
+
+    return null;
+  }
+
+  async function executePrepStep(step, durationSec = 5, ratio = "16:9") {
+    if (!step) return { ok: true };
+    const type = step.type || "click";
+    const waitMs = Number.isFinite(step.wait_ms) ? Number(step.wait_ms) : 500;
+
+    if (type === "wait") {
+      await sleep(waitMs);
+      return { ok: true, message: "等待 " + waitMs + "ms" };
+    }
+
+    if (type === "sync_duration") {
+      const template = step.value || "{seconds}秒";
+      const targetStr = template.replace("{seconds}", String(durationSec));
+      const el = findModeButton(targetStr, step.selector);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        flash(el);
+        const opts = { bubbles: true, cancelable: true, view: window };
+        el.dispatchEvent(new MouseEvent("mousedown", opts));
+        el.dispatchEvent(new MouseEvent("mouseup", opts));
+        el.dispatchEvent(new MouseEvent("click", opts));
+        if (typeof el.click === "function") try { el.click(); } catch (_) {}
+        await sleep(waitMs);
+        return { ok: true, message: "已同步秒数选项「" + targetStr + "」" };
+      }
+      return { ok: false, error: "未找到秒数选项「" + targetStr + "」" };
+    }
+
+    if (type === "sync_ratio") {
+      const targetRatio = step.value ? step.value.replace("{ratio}", ratio) : ratio;
+      const el = findModeButton(targetRatio, step.selector);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        flash(el);
+        const opts = { bubbles: true, cancelable: true, view: window };
+        el.dispatchEvent(new MouseEvent("mousedown", opts));
+        el.dispatchEvent(new MouseEvent("mouseup", opts));
+        el.dispatchEvent(new MouseEvent("click", opts));
+        if (typeof el.click === "function") try { el.click(); } catch (_) {}
+        await sleep(waitMs);
+        return { ok: true, message: "已同步画幅选项「" + targetRatio + "」" };
+      }
+      return { ok: false, error: "未找到画幅选项「" + targetRatio + "」" };
+    }
+
+    // click or select_option
+    const targetBtn = findModeButton(step.text_match || step.value || step.label, step.selector);
+    if (targetBtn) {
+      targetBtn.scrollIntoView({ behavior: "smooth", block: "center" });
+      flash(targetBtn);
+      const btnName = (targetBtn.innerText || targetBtn.getAttribute("title") || targetBtn.getAttribute("aria-label") || step.label || "按钮").trim().slice(0, 24);
+      const opts = { bubbles: true, cancelable: true, view: window };
+      targetBtn.dispatchEvent(new MouseEvent("mousedown", opts));
+      targetBtn.dispatchEvent(new MouseEvent("mouseup", opts));
+      targetBtn.dispatchEvent(new MouseEvent("click", opts));
+      if (typeof targetBtn.click === "function") try { targetBtn.click(); } catch (_) {}
+      await sleep(waitMs);
+      return { ok: true, message: "已执行「" + btnName + "」" };
+    }
+
+    return { ok: false, error: "页面未找到匹配「" + (step.text_match || step.selector || step.label) + "」的元素" };
+  }
+
+    function openInPageTheaterPlayer(videoSrc) {
+    if (!videoSrc) return;
+    let overlay = document.getElementById("__aide_theater_overlay__");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "__aide_theater_overlay__";
+      overlay.style.cssText = "position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.94); z-index:2147483647; display:flex; flex-direction:column; align-items:center; justify-content:center; backdrop-filter:blur(8px);";
+
+      const topBar = document.createElement("div");
+      topBar.style.cssText = "position:absolute; top:16px; right:24px; display:flex; gap:12px; z-index:10;";
+
+      const badge = document.createElement("div");
+      badge.innerHTML = "✨ AideLink 无水印高清原片";
+      badge.style.cssText = "background:#064e3b; color:#34d399; border:1px solid #059669; padding:8px 16px; border-radius:6px; font-size:13px; font-weight:700;";
+
+      const closeBtn = document.createElement("button");
+      closeBtn.innerHTML = "✕ 关闭全屏 (ESC)";
+      closeBtn.style.cssText = "background:#1e293b; color:#f8fafc; border:1px solid #475569; padding:8px 16px; border-radius:6px; font-size:13px; font-weight:600; cursor:pointer;";
+      closeBtn.onclick = () => {
+        overlay.style.display = "none";
+        const v = document.getElementById("__aide_theater_video__");
+        if (v) v.pause();
+      };
+
+      topBar.appendChild(badge);
+      topBar.appendChild(closeBtn);
+      overlay.appendChild(topBar);
+
+      const video = document.createElement("video");
+      video.id = "__aide_theater_video__";
+      video.controls = true;
+      video.autoplay = true;
+      video.loop = true;
+      video.playsInline = true;
+      video.style.cssText = "max-width:92vw; max-height:86vh; border-radius:8px; box-shadow:0 10px 40px rgba(0,0,0,0.8); outline:none; background:#000;";
+      overlay.appendChild(video);
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && overlay.style.display !== "none") {
+          overlay.style.display = "none";
+          video.pause();
+        }
+      });
+
+      overlay.onclick = (e) => {
+        if (e.target === overlay) {
+          overlay.style.display = "none";
+          video.pause();
+        }
+      };
+
+      document.body.appendChild(overlay);
+    }
+
+    const video = document.getElementById("__aide_theater_video__");
+    if (video) {
+      video.src = videoSrc;
+      overlay.style.display = "flex";
+      video.play().catch(() => {});
+      if (typeof video.requestFullscreen === "function") {
+        video.requestFullscreen().catch(() => {});
+      }
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type === "AUTO_HARVEST_STATE") {
+      autoHarvestEnabled = msg.enabled === true;
+      if (autoHarvestEnabled) startAutoVideoObserver();
+      else stopAutoVideoObserver();
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.type === "AUTO_HARVEST_RESULT") {
+      if (msg.ok) {
+        showToast("✅ " + (msg.message || "视频已自动导入当前分镜"));
+      } else if (!msg.skipped) {
+        showToast("⚠️ 自动入库失败：" + (msg.error || "未知错误"), true);
+      }
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.type === "PLAY_FULLSCREEN_THEATER") {
+      openInPageTheaterPlayer(msg.videoSrc);
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.type === "PING") {
+      sendResponse({ ok: true });
+      return true;
+    }
     if (msg.type === "START_COMPONENT_PICKER") {
       pendingPickerMode = "component";
+      sendResponse({ ok: true });
+      return true;
+    }
+    
+    if (msg.type === 'START_VIDEO_PICKER') {
+      pendingPickerMode = 'video_element';
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.type === 'START_PREP_PICKER') {
+      pendingPickerMode = 'prep_button';
       sendResponse({ ok: true });
       return true;
     }
@@ -1015,13 +1372,140 @@
       return true;
     }
     if (msg.type === "FILL_PROMPT_TO_PAGE") {
-      const input = findPromptInput();
-      if (!input) {
-        sendResponse({ ok: false, error: "未找到网页提示词输入框，请先在页面上点击输入框" });
-        return true;
+      (async () => {
+        // 自动顺序执行页面准备动作步骤（如果有）
+        if (Array.isArray(msg.prepSteps) && msg.prepSteps.length > 0) {
+          for (const step of msg.prepSteps) {
+            await executePrepStep(step, msg.durationSec || 5, msg.ratio || "16:9");
+          }
+        }
+        const input = findPromptInput();
+        if (!input) {
+          sendResponse({ ok: false, error: "未找到网页提示词输入框，请先在页面上点击输入框" });
+          return;
+        }
+        const success = setInputValue(input, msg.prompt || "");
+        sendResponse({ ok: success });
+      })();
+      return true;
+    }
+    if (msg.type === "EXECUTE_PREP_STEPS") {
+      (async () => {
+        const steps = Array.isArray(msg.steps) ? msg.steps : [];
+        if (!steps.length) {
+          sendResponse({ ok: true, message: "步骤列表为空，无需执行" });
+          return;
+        }
+        const results = [];
+        for (let i = 0; i < steps.length; i++) {
+          const res = await executePrepStep(steps[i], msg.durationSec || 5, msg.ratio || "16:9");
+          results.push(res);
+          if (!res.ok) {
+            sendResponse({ ok: false, stepIndex: i + 1, error: res.error, results });
+            return;
+          }
+        }
+        sendResponse({ ok: true, message: "全部 " + steps.length + " 个准备动作步骤已成功按序执行！", results });
+      })();
+      return true;
+    }
+    if (msg.type === "SNIFF_VIDEO_ELEMENTS") {
+      (async () => {
+        const isDoubao = location.hostname.includes("doubao.com") || location.hostname.includes("dola.com");
+        const cleanVideos = [];
+        if (isDoubao) {
+          try {
+            await resolvePendingDoubaoVideos();
+            const currentVideos = getDoubaoCurrentVideos();
+            for (const item of currentVideos) {
+              const vid = String(item.vid || "");
+              const cleanUrl = doubaoResolvedVideos.get(vid);
+              if (cleanUrl) {
+                cleanVideos.push({
+                  index: cleanVideos.length + 1,
+                  src: cleanUrl,
+                  width: 1920,
+                  height: 1080,
+                  duration: 15,
+                  isBlob: false,
+                  isOri: true,
+                  cleanVid: vid,
+                  prompt: item.prompt || "",
+                  paused: false
+                });
+              }
+            }
+          } catch (e) {
+            console.warn("[AideLink] 嗅探解析豆包当前对话无水印视频失败:", e);
+          }
+        }
+
+        const domVideos = Array.from(document.querySelectorAll("video"));
+        const domVideoInfos = domVideos.map((v, i) => {
+          const src = v.currentSrc || v.src || (v.querySelector("source") && v.querySelector("source").src) || "";
+          const rect = v.getBoundingClientRect();
+          return {
+            index: cleanVideos.length + i + 1,
+            src,
+            width: Math.round(rect.width),
+            height: Math.round(rect.height),
+            duration: Math.round((v.duration || 0) * 10) / 10,
+            isBlob: src.startsWith("blob:"),
+            isOri: src.includes("/ori/") || src.includes("original") || src.includes("raw"),
+            paused: v.paused
+          };
+        });
+
+        // 如果在豆包且当前对话成功解析出无水印原片，则优先以当前对话无水印视频为主
+        const allVideos = cleanVideos.length > 0 ? [...cleanVideos, ...domVideoInfos] : domVideoInfos;
+
+        const downloadButtons = Array.from(document.querySelectorAll("button, a")).filter(el => {
+          const aria = (el.getAttribute("aria-label") || "").toLowerCase();
+          const title = (el.getAttribute("title") || "").toLowerCase();
+          const text = (el.innerText || el.textContent || "").toLowerCase();
+          return aria.includes("download") || aria.includes("下载") || title.includes("download") || title.includes("下载") || text.includes("下载") || el.hasAttribute("download");
+        }).slice(0, 5).map(el => {
+          return {
+            text: (el.innerText || el.getAttribute("aria-label") || el.getAttribute("title") || "下载").trim().slice(0, 20),
+            tag: el.tagName.toLowerCase()
+          };
+        });
+
+        sendResponse({
+          ok: true,
+          videoCount: allVideos.length,
+          videos: allVideos,
+          downloadButtons
+        });
+      })();
+      return true;
+    }
+    if (msg.type === "TEST_PAGE_PREPARATION") {
+      const modeLabel = (msg.mode_label || "").trim();
+      const modeSelector = (msg.mode_selector || "").trim();
+      if (modeLabel || modeSelector) {
+        const targetBtn = findModeButton(modeLabel, modeSelector);
+        if (targetBtn) {
+          targetBtn.scrollIntoView({ behavior: "smooth", block: "center" });
+          flash(targetBtn);
+          const btnName = (targetBtn.innerText || targetBtn.getAttribute("title") || targetBtn.getAttribute("aria-label") || modeLabel).trim().slice(0, 24);
+
+          const opts = { bubbles: true, cancelable: true, view: window };
+          targetBtn.dispatchEvent(new MouseEvent("mousedown", opts));
+          targetBtn.dispatchEvent(new MouseEvent("mouseup", opts));
+          targetBtn.dispatchEvent(new MouseEvent("click", opts));
+          if (typeof targetBtn.click === "function") {
+            try { targetBtn.click(); } catch (_) {}
+          }
+
+          sendResponse({ ok: true, message: "已成功定位并点击模式按钮「" + btnName + "」" });
+          return true;
+        } else {
+          sendResponse({ ok: false, error: "页面未找到文字或属性匹配「" + (modeLabel || modeSelector) + "」的按钮" });
+          return true;
+        }
       }
-      const success = setInputValue(input, msg.prompt || "");
-      sendResponse({ ok: success });
+      sendResponse({ ok: true, message: "未指定模式按钮，无需执行点击" });
       return true;
     }
   });
@@ -1137,7 +1621,81 @@
   }
 
   // 网页端收到注入指令时执行精准探测与高亮
+    function openInPageTheaterPlayer(videoSrc) {
+    if (!videoSrc) return;
+    let overlay = document.getElementById("__aide_theater_overlay__");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.id = "__aide_theater_overlay__";
+      overlay.style.cssText = "position:fixed; top:0; left:0; width:100vw; height:100vh; background:rgba(0,0,0,0.94); z-index:2147483647; display:flex; flex-direction:column; align-items:center; justify-content:center; backdrop-filter:blur(8px);";
+
+      const topBar = document.createElement("div");
+      topBar.style.cssText = "position:absolute; top:16px; right:24px; display:flex; gap:12px; z-index:10;";
+
+      const badge = document.createElement("div");
+      badge.innerHTML = "✨ AideLink 无水印高清原片";
+      badge.style.cssText = "background:#064e3b; color:#34d399; border:1px solid #059669; padding:8px 16px; border-radius:6px; font-size:13px; font-weight:700;";
+
+      const closeBtn = document.createElement("button");
+      closeBtn.innerHTML = "✕ 关闭全屏 (ESC)";
+      closeBtn.style.cssText = "background:#1e293b; color:#f8fafc; border:1px solid #475569; padding:8px 16px; border-radius:6px; font-size:13px; font-weight:600; cursor:pointer;";
+      closeBtn.onclick = () => {
+        overlay.style.display = "none";
+        const v = document.getElementById("__aide_theater_video__");
+        if (v) v.pause();
+      };
+
+      topBar.appendChild(badge);
+      topBar.appendChild(closeBtn);
+      overlay.appendChild(topBar);
+
+      const video = document.createElement("video");
+      video.id = "__aide_theater_video__";
+      video.controls = true;
+      video.autoplay = true;
+      video.loop = true;
+      video.playsInline = true;
+      video.style.cssText = "max-width:92vw; max-height:86vh; border-radius:8px; box-shadow:0 10px 40px rgba(0,0,0,0.8); outline:none; background:#000;";
+      overlay.appendChild(video);
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && overlay.style.display !== "none") {
+          overlay.style.display = "none";
+          video.pause();
+        }
+      });
+
+      overlay.onclick = (e) => {
+        if (e.target === overlay) {
+          overlay.style.display = "none";
+          video.pause();
+        }
+      };
+
+      document.body.appendChild(overlay);
+    }
+
+    const video = document.getElementById("__aide_theater_video__");
+    if (video) {
+      video.src = videoSrc;
+      overlay.style.display = "flex";
+      video.play().catch(() => {});
+      if (typeof video.requestFullscreen === "function") {
+        video.requestFullscreen().catch(() => {});
+      }
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg.type === "PLAY_FULLSCREEN_THEATER") {
+      openInPageTheaterPlayer(msg.videoSrc);
+      sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.type === "PING") {
+      sendResponse({ ok: true });
+      return true;
+    }
     if (msg.type === "FILL_PROMPT_TO_PAGE" || msg.type === "INJECT_SHOT_TO_PAGE") {
       const input = detectBestPromptInput();
       if (!input) {
@@ -1352,23 +1910,78 @@
   // 豆包 / Dola 无水印视频直链换取与捕获监听
   const doubaoCapturedVids = [];
   const doubaoResolvedVideos = new Map(); // vid -> main_url
+  const capturedVideoKeys = new Set();
+  let autoHarvestEnabled = false;
+  let autoVideoObserver = null;
+  let autoVideoScanTimer = null;
+
+  function captureKey(capture) {
+    return String(capture && (capture.vid || capture.video_id || capture.video_url || capture.src) || "").trim();
+  }
+
+  function notifyCapturedVideo(capture) {
+    if (!autoHarvestEnabled || !capture || !capture.video_url) return;
+    const key = captureKey(capture);
+    if (!key || capturedVideoKeys.has("reported:" + key)) return;
+    capturedVideoKeys.add("reported:" + key);
+    void sendMessageToBackground({
+      type: "VIDEO_CAPTURED",
+      capture: {
+        ...capture,
+        page_url: location.href,
+        platform: getCurrentVideoPlatformName(),
+      },
+    }).catch(() => {});
+  }
+
+  function getCurrentVideoPlatformName() {
+    const host = String(location.hostname || "").toLowerCase();
+    if (host.includes("doubao.com")) return "豆包 AI (视频生成)";
+    if (host.includes("dola.com")) return "Dola AI";
+    if (host.includes("jimeng.jianying.com")) return "即梦 AI (国内版)";
+    if (host.includes("dreamina.capcut.com")) return "Dreamina (即梦国际版)";
+    if (host.includes("pixverse.ai")) return "PixVerse AI";
+    if (host.includes("labs.google") || host.includes("flow")) return "Google Flow";
+    if (host.includes("gemini.google.com")) return "Google Gemini";
+    return host || "当前网页";
+  }
+
+  function isSupportedVideoPlatform() {
+    const host = String(location.hostname || "").toLowerCase();
+    return host.includes("doubao.com") || host.includes("dola.com")
+      || host.includes("jimeng.jianying.com") || host.includes("dreamina.capcut.com")
+      || host.includes("pixverse.ai") || host.includes("labs.google")
+      || host.includes("gemini.google.com") || host === "flow.google" || host.endsWith(".flow.google");
+  }
+
+  function initializeDoubaoCaptureBaseline() {
+    if (!isDoubaoPage()) return;
+    const bridgeData = getCapturedDataFromBridge();
+    (Array.isArray(bridgeData.videos) ? bridgeData.videos : []).forEach((item) => {
+      const key = captureKey(item);
+      if (key) capturedVideoKeys.add(key);
+    });
+  }
+
+  initializeDoubaoCaptureBaseline();
 
   window.addEventListener("AIDE_DOUBAO_MEDIA_CAPTURED", (e) => {
     if (e && e.detail && e.detail.type === "video" && e.detail.vid) {
-      const vid = String(e.detail.vid);
-      if (!doubaoCapturedVids.includes(vid)) {
-        doubaoCapturedVids.push(vid);
-        console.log("[AideLink] 收到豆包视频捕获事件 vid:", vid);
-      }
+      const detail = { ...e.detail };
+      const vid = String(detail.vid);
+      if (capturedVideoKeys.has(vid)) return;
+      capturedVideoKeys.add(vid);
+      doubaoCapturedVids.push(vid);
+      console.log("[AideLink] 收到豆包视频捕获事件 vid:", vid);
+      // 豆包页面里的 video 常常只是 blob/带水印播放流；先按当前会话
+      // 换取 aispace 的 main_url，再交给后台自动入库。
+      void fetchDoubaoWatermarkFreeUrl(vid).then((cleanUrl) => {
+        if (cleanUrl) notifyCapturedVideo({ ...detail, vid, video_url: cleanUrl, clean_url: cleanUrl, source: "doubao_aispace_raw" });
+      }).catch(() => {});
     }
   });
 
-  async function fetchDoubaoWatermarkFreeUrl(vid) {
-    if (!vid) return null;
-    const strVid = String(vid);
-    if (doubaoResolvedVideos.has(strVid)) {
-      return doubaoResolvedVideos.get(strVid);
-    }
+    async function fetchLatestDoubaoCreationVideo() {
     const API_PARAMS = "aid=497858&device_platform=web&samantha_web=1&use-olympus-account=1&version_code=20800&pkg_type=release_version";
     const post = async (path, body = {}) => {
       const res = await fetch(path + "?" + API_PARAMS, {
@@ -1395,7 +2008,65 @@
         size: 50,
         sort_param: { need_sort_config: true, sort_order: 1, sort_type: 0 },
       });
-      const videoItem = nodeData && nodeData.data && nodeData.data.children && nodeData.data.children.find((item) => String(item.key) === strVid);
+      const children = (nodeData && nodeData.data && nodeData.data.children) || [];
+      for (const item of children) {
+        if (!item || !item.id) continue;
+        const itemKey = String(item.key || "");
+        if (doubaoResolvedVideos.has(itemKey)) {
+          return doubaoResolvedVideos.get(itemKey);
+        }
+        const downloadData = await post("/samantha/aispace/get_download_info", {
+          requests: [{ node_id: item.id }],
+        });
+        const mainUrl = downloadData && downloadData.data && downloadData.data.download_infos && downloadData.data.download_infos[0] && downloadData.data.download_infos[0].main_url;
+        if (mainUrl) {
+          doubaoResolvedVideos.set(itemKey || ("node_" + item.id), mainUrl);
+          console.log("[AideLink] 成功从豆包创作空间直取最新无水印视频:", mainUrl);
+          return mainUrl;
+        }
+      }
+    } catch (e) {
+      console.warn("[AideLink] 直取豆包最新创作视频失败:", e);
+    }
+    return null;
+  }
+
+  async function fetchDoubaoWatermarkFreeUrl(vid) {
+    if (!vid) return null;
+    const strVid = String(vid);
+    if (doubaoResolvedVideos.has(strVid)) {
+      return doubaoResolvedVideos.get(strVid);
+    }
+    const origin = location.origin || "https://www.doubao.com";
+    const API_PARAMS = "aid=497858&device_platform=web&samantha_web=1&use-olympus-account=1&version_code=20800&pkg_type=release_version";
+    const post = async (path, body = {}) => {
+      const fullUrl = (path.startsWith("http") ? path : (origin + path)) + "?" + API_PARAMS;
+      const res = await fetch(fullUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      if (data && data.code !== 0 && data.code !== undefined) {
+        throw new Error(data.message || "接口请求异常");
+      }
+      return data;
+    };
+
+    try {
+      const homeData = await post("/samantha/aispace/homepage");
+      const creationNode = homeData && homeData.data && homeData.data.children && homeData.data.children.find((item) => item.name === "我的创作");
+      if (!creationNode || !creationNode.id) return null;
+
+      const nodeData = await post("/samantha/aispace/node_info", {
+        node_id: creationNode.id,
+        need_full_path: true,
+        size: 50,
+        sort_param: { need_sort_config: true, sort_order: 1, sort_type: 0 },
+      });
+      const children = (nodeData && nodeData.data && nodeData.data.children) || [];
+      const videoItem = children.find((item) => String(item.key) === strVid);
       if (!videoItem || !videoItem.id) return null;
 
       const downloadData = await post("/samantha/aispace/get_download_info", {
@@ -1412,14 +2083,56 @@
     return null;
   }
 
+  function getCapturedDataFromBridge() {
+    try {
+      const bridgeEl = document.getElementById("__aide_doubao_bridge__");
+      if (bridgeEl && bridgeEl.dataset && bridgeEl.dataset.captured) {
+        return JSON.parse(bridgeEl.dataset.captured);
+      }
+    } catch (_) {}
+    return { videos: [], images: [] };
+  }
+
+  function getDoubaoCurrentConversationId() {
+    try {
+      const url = new URL(location.href);
+      const searchId = url.searchParams.get("conversation_id") || url.searchParams.get("id");
+      if (searchId) return searchId;
+      const pathParts = url.pathname.split("/").filter(Boolean);
+      const chatIdx = pathParts.indexOf("chat");
+      if (chatIdx !== -1 && pathParts[chatIdx + 1]) {
+        return pathParts[chatIdx + 1];
+      }
+      if (pathParts.length === 1 && pathParts[0] !== "chat") {
+        return pathParts[0];
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function getDoubaoCurrentVideos() {
+    const currentConvId = getDoubaoCurrentConversationId();
+    const bridgeData = getCapturedDataFromBridge();
+    const globalVideos = Array.isArray(bridgeData.videos) ? bridgeData.videos : [];
+    
+    // 优先匹配属于当前对话的视频
+    if (currentConvId) {
+      const matched = globalVideos.filter((v) => v.conversation_id === currentConvId);
+      if (matched.length > 0) {
+        return matched.sort((a, b) => Number(b.capturedAt || b.create_time || 0) - Number(a.capturedAt || a.create_time || 0));
+      }
+    }
+    
+    // 兜底返回全局最近的视频列表（按捕获时间倒序）
+    return globalVideos.slice().sort((a, b) => Number(b.capturedAt || b.create_time || 0) - Number(a.capturedAt || a.create_time || 0));
+  }
+
   async function resolvePendingDoubaoVideos() {
     if (!location.hostname.includes("doubao.com") && !location.hostname.includes("dola.com")) return;
-    const globalVids = (window.__DOUBAO_CAPTURED__ && Array.isArray(window.__DOUBAO_CAPTURED__.videos))
-      ? window.__DOUBAO_CAPTURED__.videos.map((v) => String(v.vid))
-      : [];
-    const allVids = Array.from(new Set([...doubaoCapturedVids, ...globalVids]));
-    for (const vid of allVids) {
-      if (!doubaoResolvedVideos.has(vid)) {
+    const currentVideos = getDoubaoCurrentVideos();
+    for (const item of currentVideos) {
+      const vid = String(item.vid || "");
+      if (vid && !doubaoResolvedVideos.has(vid)) {
         await fetchDoubaoWatermarkFreeUrl(vid);
       }
     }
@@ -1508,6 +2221,150 @@
     throw new Error(allowExisting ? "当前页面未发现可抓取的视频地址" : "等待新生成视频地址超时");
   }
 
+  function scanNewPageVideos() {
+    if (!autoHarvestEnabled || isDoubaoPage()) return;
+    document.querySelectorAll("video").forEach((video) => {
+      const src = video.currentSrc || video.src || (video.querySelector("source") && video.querySelector("source").src) || "";
+      if (!/^https?:\/\//i.test(src)) return;
+      const key = captureKey({ video_url: src });
+      if (!key || capturedVideoKeys.has(key)) return;
+      capturedVideoKeys.add(key);
+      const rect = video.getBoundingClientRect();
+      notifyCapturedVideo({
+        video_url: src,
+        src,
+        source: "dom",
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        duration: Number.isFinite(video.duration) ? Math.round(video.duration * 10) / 10 : 0,
+        isOri: /\/ori\/|original|raw/i.test(src),
+      });
+    });
+  }
+
+  function startAutoVideoObserver() {
+    if (!autoHarvestEnabled || !isSupportedVideoPlatform() || autoVideoObserver) return;
+    // 页面启动时已有的视频是基线，只处理监听开启后新出现的地址。
+    document.querySelectorAll("video").forEach((video) => {
+      const src = video.currentSrc || video.src || (video.querySelector("source") && video.querySelector("source").src) || "";
+      if (src) capturedVideoKeys.add(captureKey({ video_url: src }));
+    });
+    autoVideoObserver = new MutationObserver(() => scanNewPageVideos());
+    autoVideoObserver.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src"] });
+    autoVideoScanTimer = setInterval(scanNewPageVideos, 1200);
+    console.log("[AideLink] 自动视频监听已启用:", getCurrentVideoPlatformName());
+  }
+
+  function stopAutoVideoObserver() {
+    if (autoVideoObserver) autoVideoObserver.disconnect();
+    autoVideoObserver = null;
+    if (autoVideoScanTimer) clearInterval(autoVideoScanTimer);
+    autoVideoScanTimer = null;
+  }
+
+  async function getCurrentPageVideo() {
+    if (isDoubaoPage()) await resolvePendingDoubaoVideos();
+    const candidates = collectVideoCandidates({ video_selectors: ["video"], video_url_attribute: "currentSrc", mode: "video_src" });
+    const selected = candidates.find((item) => item.source === "doubao_aispace_raw") || candidates[0];
+    if (!selected || !selected.url) throw new Error("当前页面未发现可抓取的视频，请等待生成完成");
+    return selected;
+  }
+
+  let floatingLastVideoUrl = "";
+  let floatingWidget = null;
+
+  function setFloatingStatus(text, isError = false) {
+    if (!floatingWidget) return;
+    const status = floatingWidget.shadowRoot && floatingWidget.shadowRoot.getElementById("status");
+    if (!status) return;
+    status.textContent = text;
+    status.style.color = isError ? "#fca5a5" : "#86efac";
+  }
+
+  async function captureFromFloatingWidget() {
+    try {
+      setFloatingStatus("正在抓取…");
+      const selected = await getCurrentPageVideo();
+      floatingLastVideoUrl = selected.url;
+      openInPageTheaterPlayer(selected.url);
+      const panel = floatingWidget && floatingWidget.shadowRoot && floatingWidget.shadowRoot.getElementById("panel");
+      if (panel) panel.classList.add("open");
+      setFloatingStatus("视频已就绪");
+      showToast("🎞️ 已抓取当前页面视频并打开播放窗");
+    } catch (error) {
+      setFloatingStatus("未检测到视频", true);
+      showToast(String(error && error.message || error), true);
+    }
+  }
+
+  async function harvestFromFloatingWidget() {
+    try {
+      if (!floatingLastVideoUrl) {
+        const selected = await getCurrentPageVideo();
+        floatingLastVideoUrl = selected.url;
+      }
+      setFloatingStatus("正在导入…");
+      const response = await sendMessageToBackground({
+        type: "HARVEST_CAPTURED_VIDEO",
+        capture: {
+          video_url: floatingLastVideoUrl,
+          source: "floating_widget",
+          page_url: location.href,
+          platform: getCurrentVideoPlatformName(),
+        },
+      });
+      if (!response || !response.ok) throw new Error(response && response.error || "未能导入当前分镜");
+      setFloatingStatus("已导入当前分镜");
+      showToast("✅ " + (response.message || "视频已导入当前分镜"));
+    } catch (error) {
+      setFloatingStatus("导入失败", true);
+      showToast(String(error && error.message || error), true);
+    }
+  }
+
+  function createFloatingCaptureWidget() {
+    if (!isSupportedVideoPlatform() || document.getElementById("__aidelink_floating_capture__")) return;
+    const host = document.createElement("div");
+    host.id = "__aidelink_floating_capture__";
+    host.style.cssText = "position:fixed;right:18px;bottom:78px;z-index:2147483646;";
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = `
+      <style>
+        :host { all: initial; }
+        * { box-sizing: border-box; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
+        .root { position: relative; color: #e2e8f0; user-select: none; }
+        .pill, .action { border: 1px solid rgba(96,165,250,.55); color:#e0f2fe; background:rgba(15,23,42,.94); box-shadow:0 6px 22px rgba(0,0,0,.28); cursor:pointer; font-size:12px; font-weight:700; }
+        .pill { border-radius:999px; padding:8px 12px; }
+        .pill:hover, .action:hover { background:#1e3a8a; }
+        .panel { display:none; position:absolute; right:0; bottom:42px; width:178px; padding:8px; border:1px solid #334155; border-radius:10px; background:rgba(15,23,42,.98); box-shadow:0 12px 30px rgba(0,0,0,.4); }
+        .panel.open { display:flex; flex-direction:column; gap:6px; }
+        .action { width:100%; border-radius:7px; padding:7px 8px; text-align:left; }
+        .status { padding:2px 4px 5px; color:#94a3b8; font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+        .dot { display:inline-block; width:7px; height:7px; margin-right:4px; border-radius:50%; background:#64748b; }
+      </style>
+      <div class="root">
+        <div class="panel" id="panel">
+          <div class="status" id="status"><span class="dot"></span>就绪 · ${getCurrentVideoPlatformName()}</div>
+          <button class="action" id="capture">📥 抓取并全屏播放</button>
+          <button class="action" id="harvest">💾 导入当前分镜</button>
+        </div>
+        <button class="pill" id="toggle">🎞️ AideLink</button>
+      </div>`;
+    document.documentElement.appendChild(host);
+    floatingWidget = host;
+    // 主按钮单击即抓取并打开播放窗；抓取后展开操作面板，继续支持导入当前分镜。
+    shadow.getElementById("toggle").addEventListener("click", captureFromFloatingWidget);
+    shadow.getElementById("capture").addEventListener("click", captureFromFloatingWidget);
+    shadow.getElementById("harvest").addEventListener("click", harvestFromFloatingWidget);
+  }
+
+  function initializeAutoHarvestState() {
+    void sendMessageToBackground({ type: "GET_AUTO_HARVEST_STATE" }).then((response) => {
+      autoHarvestEnabled = response && response.enabled === true;
+      if (autoHarvestEnabled) startAutoVideoObserver();
+    }).catch(() => {});
+  }
+
   function isDoubaoPage() {
     const host = String(location.hostname || "").toLowerCase();
     return host === "doubao.com" || host.endsWith(".doubao.com")
@@ -1518,7 +2375,23 @@
     return String((button && (button.innerText || button.textContent)) || "").replace(/\s+/g, "").trim();
   }
 
-  function readPageOptionActiveSignal(button) {
+  function findDoubaoVideoModeButton() {
+    const exactSelectors = [
+      "button[data-component-type='skill-item'][data-skill-id='skill_bar_button_17']",
+      "button[data-component-type='skill-item'][data-input-engine-action-source='actionbar']",
+      "button.skill-bar-button[data-dbx-name='button']"
+    ];
+    for (const selector of exactSelectors) {
+      const button = querySelectorAllDeep(selector).find(el => {
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && visibleButtonText(el).includes("视频生成");
+      });
+      if (button) return { button, selector };
+    }
+    return null;
+  }
+
+  function readDoubaoModeSignal(button) {
     const cls = String(button.className || "");
     return button.getAttribute("aria-pressed") === "true"
       || button.getAttribute("data-selected") === "true"
@@ -1527,99 +2400,33 @@
       || /(^|\s)(active|selected)(\s|$)/i.test(cls);
   }
 
-  function findVisiblePageControl(label, selector, root) {
-    const scope = root || document;
-    const normalizedLabel = String(label || "").trim().replace(/\s+/g, " ");
-    if (selector) {
-      const selected = querySelectorAllDeep(selector).find(el => {
-        const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0
-          && (!normalizedLabel || visibleButtonText(el).replace(/\s+/g, " ").includes(normalizedLabel));
-      });
-      if (selected) return { control: selected, selector };
+  async function ensureDoubaoVideoMode(command) {
+    if (String(command.generation_type || "").toLowerCase() !== "video" || !isDoubaoPage()) {
+      return { requested: false };
     }
-    const candidates = scope === document
-      ? querySelectorAllDeep("button, [role='button'], [role='option'], option")
-      : Array.from(scope.querySelectorAll("button, [role='button'], [role='option'], option"));
-    const exact = candidates.find(el => {
-      const rect = el.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0
-        && visibleButtonText(el).trim().replace(/\s+/g, " ") === normalizedLabel;
-    });
-    return exact ? { control: exact, selector: "text:" + normalizedLabel } : null;
-  }
-
-  function setPageControlValue(control, seconds, displayText) {
-    if (!control) return false;
-    const value = String(seconds);
-    if (control.tagName === "SELECT") {
-      const options = Array.from(control.options || []);
-      const match = options.find(option => String(option.value) === value || String(option.textContent || "").trim() === displayText);
-      if (!match) return false;
-      control.value = match.value;
-    } else if (control.tagName === "INPUT") {
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-      if (setter) setter.call(control, value);
-      else control.value = value;
-    } else {
-      return false;
+    const match = findDoubaoVideoModeButton();
+    if (!match) {
+      throw new Error("豆包页面未找到“视频生成”模式按钮，已阻止派发，避免把视频提示词发送到普通对话");
     }
-    control.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-    control.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    return true;
-  }
-
-  async function preparePageBeforeDispatch(command) {
-    if (String(command.generation_type || "").toLowerCase() !== "video") return { requested: false };
-    const configured = command.page_prepare && typeof command.page_prepare === "object" ? command.page_prepare : {};
-    const legacyDoubao = isDoubaoPage() && configured.configured !== true;
-    if (configured.enabled !== true && !legacyDoubao) return { requested: false };
-
-    const modeLabel = String(configured.mode_label || (legacyDoubao ? "视频生成" : "")).trim();
-    const modeSelector = String(configured.mode_selector || "").trim();
-    const waitMs = Math.max(0, Math.min(30000, Number(configured.wait_ms ?? (legacyDoubao ? 800 : 500)) || 0));
-    const details = { requested: true, mode: null, duration: null };
-
-    if (modeLabel || modeSelector) {
-      const match = findVisiblePageControl(modeLabel, modeSelector);
-      if (!match) throw new Error(`页面未找到派发前模式入口“${modeLabel || modeSelector}”，已阻止派发`);
-      const alreadyActive = readPageOptionActiveSignal(match.control);
-      if (!alreadyActive) {
-        match.control.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
-        match.control.focus({ preventScroll: true });
-        match.control.click();
-        if (waitMs) await sleep(waitMs);
-      }
-      details.mode = { label: modeLabel, selector: match.selector, clicked: !alreadyActive, activeSignal: readPageOptionActiveSignal(match.control) };
+    const { button, selector } = match;
+    const alreadyActive = readDoubaoModeSignal(button);
+    if (!alreadyActive) {
+      button.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+      button.focus({ preventScroll: true });
+      button.click();
+      await sleep(800);
     }
-
-    const durationMode = String(configured.duration_mode || "none").toLowerCase();
-    const requestedSeconds = Number(command.requested_duration_sec || 0);
-    if (durationMode !== "none" && requestedSeconds > 0) {
-      const template = String(configured.duration_template || "{seconds}秒");
-      const displayText = template.replaceAll("{seconds}", String(requestedSeconds));
-      const durationSelector = String(configured.duration_selector || "").trim();
-      if (durationMode === "select") {
-        const control = durationSelector ? querySelectorAllDeep(durationSelector).find(el => {
-          const rect = el.getBoundingClientRect();
-          return rect.width > 0 && rect.height > 0;
-        }) : null;
-        if (!setPageControlValue(control, requestedSeconds, displayText)) {
-          throw new Error(`页面未找到可写入的秒数控件“${durationSelector || displayText}”，已阻止派发`);
-        }
-        details.duration = { mode: durationMode, seconds: requestedSeconds, selector: durationSelector };
-      } else {
-        const match = findVisiblePageControl(displayText, durationSelector);
-        if (!match) throw new Error(`页面未找到秒数选项“${displayText}”，已阻止派发`);
-        if (!readPageOptionActiveSignal(match.control)) {
-          match.control.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
-          match.control.click();
-          if (waitMs) await sleep(waitMs);
-        }
-        details.duration = { mode: durationMode, seconds: requestedSeconds, label: displayText, selector: match.selector };
-      }
+    const current = findDoubaoVideoModeButton();
+    if (!current || visibleButtonText(current.button) !== "视频生成") {
+      throw new Error("已点击豆包“视频生成”，但页面没有保留该模式入口，无法确认切换结果");
     }
-    return details;
+    return {
+      requested: true,
+      clicked: !alreadyActive,
+      label: "视频生成",
+      selector,
+      activeSignal: readDoubaoModeSignal(current.button),
+    };
   }
 
   async function executeWebCommand(command) {
@@ -1628,7 +2435,7 @@
     }
     // Video dispatch is explicitly marked by Aide Video.  Ordinary Doubao
     // conversations and focus tests do not switch modes.
-    const pagePreparation = await preparePageBeforeDispatch(command);
+    const videoMode = await ensureDoubaoVideoMode(command);
     const configuredSelectors = Array.isArray(command.prompt_selectors) ? command.prompt_selectors : [];
     const input = await waitForPromptInput(30000, configuredSelectors);
     if (!input) throw new Error("页面加载完成后仍未找到提示词输入框");
@@ -1654,7 +2461,7 @@
         parentClassName: el.parentElement && typeof el.parentElement.className === "string" ? el.parentElement.className : "",
         parentText: (el.parentElement && el.parentElement.innerText || "").trim().replace(/\s+/g, " ").slice(0, 160)
       }));
-      return { matched: describe(input), candidates, fileInputs, pagePreparation };
+      return { matched: describe(input), candidates, fileInputs, videoMode };
     }
     if (command.action === "focus") {
       const marker = command.focus_text || "聚焦成功";
@@ -1755,7 +2562,7 @@
       focused: true,
       promptInjected: !prompt || actual === prompt,
       image,
-      pagePreparation,
+      videoMode,
       tag: currentInput.tagName.toLowerCase(),
       placeholder: currentInput.getAttribute("placeholder") || ""
     };
@@ -1863,6 +2670,9 @@
       webCommandBusy = false;
     }
   }
+
+  createFloatingCaptureWidget();
+  initializeAutoHarvestState();
 
   setInterval(pollWebCommand, 900);
   setTimeout(pollWebCommand, 300);

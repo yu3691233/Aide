@@ -1,10 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "AideLink",
-  "version": "2.3.9",
-  "description": "Ctrl+Click 定位网页组件并生成 AI 修改指令；在 ChatGPT 网页自动捕获助手任务包，创建 AideLink 草稿",
+  "name": "Aide Video 创作助手",
+  "version": "2.4.1",
+  "description": "Aide Video AI 视频创作助手：分镜提示词一键顺序填入、网页平台适配标定、视频原片智能抓取",
   "permissions": [
     "activeTab",
+    "scripting",
+    "contextMenus",
     "storage",
     "sidePanel",
     "clipboardWrite",
@@ -44,7 +46,7 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "AideLink",
+    "default_title": "Aide Video 创作助手",
     "default_icon": "icon.png"
   },
   "side_panel": {

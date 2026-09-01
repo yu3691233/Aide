@@ -9,6 +9,9 @@ const LAST_ERROR_KEY = "aidelinkTaskLastError";
 const SETTINGS_KEY = "aidelinkSettings";
 const AUTO_LOG_KEY = "aidelinkAutoExecLog";
 const BROWSER_INSTANCE_KEY = "aidelinkBrowserInstanceId";
+const AUTO_HARVEST_DEDUPE_KEY = "aidelinkAutoHarvestDedupe";
+const ACTIVE_MEDIA_TASKS_KEY = "aidelinkActiveMediaTasks";
+const AUTO_HARVEST_MENU_ID = "toggle_auto_harvest";
 const WEB_PAGE_SESSION_ID = crypto.randomUUID();
 const MAX_RECORDS = 300;
 const MAX_AGE_MS = 180 * 24 * 3600 * 1000; // 去重记录保留 180 天
@@ -17,6 +20,7 @@ const DEFAULT_SETTINGS = {
   autoSendReceipt: false,
   autoSendOnSuccess: false,
   autoSendOnFailure: false,
+  autoHarvest: false,
 };
 
 console.log("[AideLink] background.js loaded");
@@ -89,6 +93,154 @@ async function appendAutoLog(entry) {
   const trimmed = log.slice(-50);
   await writeStorage({ [AUTO_LOG_KEY]: trimmed });
   return trimmed;
+}
+
+async function setAutoHarvestEnabled(enabled) {
+  const next = { ...(await readSettings()), autoHarvest: enabled === true };
+  await writeStorage({ [SETTINGS_KEY]: next });
+  updateAutoHarvestMenu(next.autoHarvest);
+  broadcast({ type: "AUTO_HARVEST_STATE", enabled: next.autoHarvest });
+  try {
+    const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    await Promise.all(tabs.filter((tab) => tab.id).map((tab) =>
+      chrome.tabs.sendMessage(tab.id, {
+        type: "AUTO_HARVEST_STATE",
+        enabled: next.autoHarvest,
+      }).catch(() => {})
+    ));
+  } catch (_) {}
+  return next.autoHarvest;
+}
+
+function updateAutoHarvestMenu(enabled) {
+  try {
+    chrome.contextMenus.update(AUTO_HARVEST_MENU_ID, { checked: enabled === true }, () => {
+      // Chrome reports an expected error when the service worker is waking up
+      // before the menu has been created. It is harmless and should not leak
+      // as an uncaught lastError in DevTools.
+      void chrome.runtime.lastError;
+    });
+  } catch (_) {}
+}
+
+async function createAutoHarvestMenu() {
+  if (!chrome.contextMenus) return;
+  const settings = await readSettings();
+  chrome.contextMenus.removeAll(() => {
+    void chrome.runtime.lastError;
+    try {
+      chrome.contextMenus.create({
+        id: AUTO_HARVEST_MENU_ID,
+        title: "⚡ 自动监听新视频并自动入库",
+        type: "checkbox",
+        checked: settings.autoHarvest === true,
+        contexts: ["action"],
+      }, () => { void chrome.runtime.lastError; });
+    } catch (_) {}
+  });
+}
+
+async function readActiveMediaTasks() {
+  return (await readStorage(ACTIVE_MEDIA_TASKS_KEY)) || {};
+}
+
+async function rememberActiveMediaTask(tabId, task) {
+  if (tabId == null || !task || typeof task !== "object") return;
+  const tasks = await readActiveMediaTasks();
+  tasks[String(tabId)] = { task, at: Date.now() };
+  const entries = Object.entries(tasks)
+    .sort((a, b) => Number(b[1]?.at || 0) - Number(a[1]?.at || 0))
+    .slice(0, 50);
+  await writeStorage({ [ACTIVE_MEDIA_TASKS_KEY]: Object.fromEntries(entries) });
+}
+
+function isOpenMediaShotTask(task) {
+  const meta = task && task.metadata || {};
+  const kind = task && (task.task_type || meta.task_type);
+  const status = String(task && task.status || "").toLowerCase();
+  return kind === "media_shot" && !["completed", "done", "failed", "cancelled"].includes(status);
+}
+
+function mediaTaskHarvestFields(task) {
+  const meta = task && task.metadata || {};
+  return {
+    project_id: meta.project_id || meta.projectId || task.project_id || "",
+    shot_id: meta.shot_id || meta.shotId || task.shot_id || "",
+    shot_index: meta.shot_index || task.shot_index || 1,
+    target_path: meta.video_target_path || meta.target_path || task.video_target_path || task.target_path || "",
+  };
+}
+
+async function findActiveMediaTask(tabId) {
+  const remembered = await readActiveMediaTasks();
+  const item = remembered[String(tabId)];
+  if (item && isOpenMediaShotTask(item.task)) return item.task;
+
+  // Do not guess among several shots. An automatic download must never be
+  // silently assigned to the wrong storyboard shot.
+  try {
+    const res = await fetch(`${SERVER}/api/floating-window/bootstrap?strict_project=0`, { cache: "no-store" });
+    const body = res.ok ? await res.json().catch(() => ({})) : {};
+    const candidates = (body.tasks || []).filter(isOpenMediaShotTask);
+    return candidates.length === 1 ? candidates[0] : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function handleCapturedVideo(tabId, capture, force = false) {
+  const settings = await readSettings();
+  if (!force && settings.autoHarvest !== true) return { ok: true, ignored: true, reason: "auto_harvest_off" };
+
+  const videoUrl = String(capture && (capture.video_url || capture.src || capture.clean_url) || "").trim();
+  if (!/^https?:\/\//i.test(videoUrl)) {
+    return { ok: false, skipped: true, error: "捕获的视频没有可下载的 HTTP 直链" };
+  }
+
+  const captureKey = String(capture && (capture.vid || capture.video_id || videoUrl) || videoUrl);
+  const dedupe = (await readStorage(AUTO_HARVEST_DEDUPE_KEY)) || {};
+  const previous = dedupe[captureKey];
+  if (previous && Date.now() - Number(previous.at || 0) < 24 * 3600 * 1000) {
+    return { ok: true, duplicate: true, target_path: previous.target_path || "" };
+  }
+
+  const task = await findActiveMediaTask(tabId);
+  if (!task) {
+    const message = "已捕获视频，但未绑定当前分镜；请先在插件中点击该分镜的“一键填入网页”";
+    try { await chrome.tabs.sendMessage(tabId, { type: "AUTO_HARVEST_RESULT", ok: false, skipped: true, error: message }); } catch (_) {}
+    return { ok: false, skipped: true, error: message };
+  }
+
+  const fields = mediaTaskHarvestFields(task);
+  try {
+    const res = await fetch(`${SERVER}/api/web-injection/harvest-now`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        video_url: videoUrl,
+        platform: capture.platform || "当前网页",
+        page_url: capture.page_url || "",
+        referer: capture.page_url || "",
+        ...fields,
+      }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || body.ok !== true) throw new Error(body.error || body.message || `HTTP ${res.status}`);
+
+    dedupe[captureKey] = { at: Date.now(), target_path: body.target_path || fields.target_path };
+    const kept = Object.entries(dedupe)
+      .sort((a, b) => Number(b[1]?.at || 0) - Number(a[1]?.at || 0))
+      .slice(0, 100);
+    await writeStorage({ [AUTO_HARVEST_DEDUPE_KEY]: Object.fromEntries(kept) });
+    const result = { ok: true, target_path: body.target_path || fields.target_path, message: body.message || "视频已自动导入当前分镜" };
+    try { await chrome.tabs.sendMessage(tabId, { type: "AUTO_HARVEST_RESULT", ...result }); } catch (_) {}
+    broadcast({ type: "AUTO_HARVEST_RESULT", ...result, tab_id: tabId });
+    return result;
+  } catch (error) {
+    const result = { ok: false, error: error && error.message ? error.message : String(error) };
+    try { await chrome.tabs.sendMessage(tabId, { type: "AUTO_HARVEST_RESULT", ...result }); } catch (_) {}
+    return result;
+  }
 }
 
 /**
@@ -290,6 +442,13 @@ function enqueueCreate(block) {
   return run;
 }
 
+try {
+  chrome.contextMenus.onClicked.addListener((info) => {
+    if (!info || info.menuItemId !== AUTO_HARVEST_MENU_ID) return;
+    void setAutoHarvestEnabled(info.checked === true);
+  });
+} catch (_) {}
+
 // Ctrl+Click 时保存数据并打开侧边栏
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "ELEMENT_COLLECTED") {
@@ -307,6 +466,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   } else if (msg.type === "CLEAR_COLLECTED") {
     chrome.storage.local.set({ collected: [] });
     sendResponse({ success: true });
+  } else if (msg.type === "GET_AUTO_HARVEST_STATE") {
+    readSettings()
+      .then((settings) => sendResponse({ ok: true, enabled: settings.autoHarvest === true }))
+      .catch((e) => sendResponse({ ok: false, error: e && e.message ? e.message : String(e) }));
+    return true;
+  } else if (msg.type === "SET_AUTO_HARVEST") {
+    setAutoHarvestEnabled(msg.enabled === true)
+      .then((enabled) => sendResponse({ ok: true, enabled }))
+      .catch((e) => sendResponse({ ok: false, error: e && e.message ? e.message : String(e) }));
+    return true;
+  } else if (msg.type === "SET_ACTIVE_MEDIA_TASK") {
+    rememberActiveMediaTask(sender.tab && sender.tab.id, msg.task)
+      .then(() => sendResponse({ ok: true }))
+      .catch((e) => sendResponse({ ok: false, error: e && e.message ? e.message : String(e) }));
+    return true;
+  } else if (msg.type === "VIDEO_CAPTURED" || msg.type === "HARVEST_CAPTURED_VIDEO") {
+    handleCapturedVideo(
+      sender.tab && sender.tab.id,
+      { ...(msg.capture || {}), page_url: msg.capture?.page_url || sender.tab?.url || "" },
+      msg.type === "HARVEST_CAPTURED_VIDEO"
+    )
+      .then((result) => sendResponse(result))
+      .catch((e) => sendResponse({ ok: false, error: e && e.message ? e.message : String(e) }));
+    return true;
   } else if (msg.type === "TASK_PACKAGE_READY") {
     enqueueCreate(String(msg.block || ""))
       .then((result) => sendResponse(result))
@@ -534,3 +717,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   return true;
 });
+
+
+// 在扩展加载/安装/更新时，自动为所有已有匹配标签页热注入 content script，无需用户刷新页面
+async function injectToExistingTabs() {
+  if (!chrome.scripting) return;
+  try {
+    const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
+    for (const tab of tabs) {
+      if (!tab.id || !tab.url || tab.url.startsWith("chrome://") || tab.url.startsWith("edge://")) continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ["aidelink-task-package-parser.js", "content.js"]
+        }).catch(() => {});
+        if (tab.url.includes("doubao.com") || tab.url.includes("dola.com")) {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            files: ["doubao-inject.js"],
+            world: "MAIN"
+          }).catch(() => {});
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  createAutoHarvestMenu();
+  injectToExistingTabs();
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  createAutoHarvestMenu();
+});
+
+createAutoHarvestMenu();
+injectToExistingTabs();
