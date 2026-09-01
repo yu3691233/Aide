@@ -2150,6 +2150,7 @@
       for (const [vid, rawUrl] of doubaoResolvedVideos.entries()) {
         if (rawUrl) {
           candidates.push({
+            vid,
             url: rawUrl,
             source: "doubao_aispace_raw",
             visible: true,
@@ -2262,12 +2263,26 @@
     autoVideoScanTimer = null;
   }
 
+  async function getCurrentPageVideos() {
+    const isDoubao = isDoubaoPage();
+    if (isDoubao) await resolvePendingDoubaoVideos();
+    let candidates = collectVideoCandidates({ video_selectors: ["video"], video_url_attribute: "currentSrc", mode: "video_src" });
+    if (isDoubao) {
+      // collectVideoCandidates 还维护着历史解析缓存；悬浮列表只允许
+      // 当前会话的 vid，避免再次显示旧对话中的视频。
+      const currentVids = new Set(getDoubaoCurrentVideos().map((item) => String(item.vid || "")));
+      const clean = candidates.filter((item) => item.source === "doubao_aispace_raw" && currentVids.has(String(item.vid || "")));
+      const dom = candidates.filter((item) => item.source !== "doubao_aispace_raw");
+      candidates = clean.length ? [...clean, ...dom] : dom;
+    }
+    const valid = candidates.filter((item) => item && /^https?:\/\//i.test(item.url || ""));
+    if (!valid.length) throw new Error("当前页面未发现可抓取的视频，请等待生成完成");
+    return valid;
+  }
+
   async function getCurrentPageVideo() {
-    if (isDoubaoPage()) await resolvePendingDoubaoVideos();
-    const candidates = collectVideoCandidates({ video_selectors: ["video"], video_url_attribute: "currentSrc", mode: "video_src" });
-    const selected = candidates.find((item) => item.source === "doubao_aispace_raw") || candidates[0];
-    if (!selected || !selected.url) throw new Error("当前页面未发现可抓取的视频，请等待生成完成");
-    return selected;
+    const videos = await getCurrentPageVideos();
+    return videos.find((item) => item.source === "doubao_aispace_raw") || videos[0];
   }
 
   let floatingLastVideoUrl = "";
@@ -2283,27 +2298,27 @@
 
   async function captureFromFloatingWidget() {
     try {
-      setFloatingStatus("正在抓取…");
-      const selected = await getCurrentPageVideo();
-      floatingLastVideoUrl = selected.url;
-      openInPageTheaterPlayer(selected.url);
+      setFloatingStatus("⏳");
+      const videos = await getCurrentPageVideos();
+      floatingLastVideoUrl = videos[0].url;
+      renderFloatingVideoList(videos);
       const panel = floatingWidget && floatingWidget.shadowRoot && floatingWidget.shadowRoot.getElementById("panel");
       if (panel) panel.classList.add("open");
-      setFloatingStatus("视频已就绪");
-      showToast("🎞️ 已抓取当前页面视频并打开播放窗");
+      setFloatingStatus("✅");
     } catch (error) {
-      setFloatingStatus("未检测到视频", true);
+      setFloatingStatus("⚠️", true);
       showToast(String(error && error.message || error), true);
     }
   }
 
-  async function harvestFromFloatingWidget() {
+  async function harvestFromFloatingWidget(videoUrl = "") {
     try {
+      if (videoUrl) floatingLastVideoUrl = videoUrl;
       if (!floatingLastVideoUrl) {
         const selected = await getCurrentPageVideo();
         floatingLastVideoUrl = selected.url;
       }
-      setFloatingStatus("正在导入…");
+      setFloatingStatus("⏳");
       const response = await sendMessageToBackground({
         type: "HARVEST_CAPTURED_VIDEO",
         capture: {
@@ -2314,12 +2329,46 @@
         },
       });
       if (!response || !response.ok) throw new Error(response && response.error || "未能导入当前分镜");
-      setFloatingStatus("已导入当前分镜");
-      showToast("✅ " + (response.message || "视频已导入当前分镜"));
+      setFloatingStatus("✅");
     } catch (error) {
-      setFloatingStatus("导入失败", true);
+      setFloatingStatus("⚠️", true);
       showToast(String(error && error.message || error), true);
     }
+  }
+
+  function renderFloatingVideoList(videos) {
+    if (!floatingWidget) return;
+    const shadow = floatingWidget.shadowRoot;
+    const list = shadow && shadow.getElementById("video-list");
+    if (!list) return;
+    list.innerHTML = "";
+    videos.forEach((item, index) => {
+      const row = document.createElement("div");
+      row.className = "video-row";
+      const preview = document.createElement("video");
+      preview.src = item.url;
+      preview.muted = true;
+      preview.playsInline = true;
+      preview.preload = "metadata";
+      preview.title = `视频 ${index + 1}`;
+      const actions = document.createElement("div");
+      actions.className = "row-actions";
+      const play = document.createElement("button");
+      play.className = "icon-action";
+      play.textContent = "▶";
+      play.title = "全屏播放";
+      play.setAttribute("aria-label", "全屏播放");
+      play.addEventListener("click", () => openInPageTheaterPlayer(item.url));
+      const save = document.createElement("button");
+      save.className = "icon-action";
+      save.textContent = "💾";
+      save.title = "导入当前分镜";
+      save.setAttribute("aria-label", "导入当前分镜");
+      save.addEventListener("click", () => harvestFromFloatingWidget(item.url));
+      actions.append(play, save);
+      row.append(preview, actions);
+      list.appendChild(row);
+    });
   }
 
   function createFloatingCaptureWidget() {
@@ -2334,27 +2383,81 @@
         * { box-sizing: border-box; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; }
         .root { position: relative; color: #e2e8f0; user-select: none; }
         .pill, .action { border: 1px solid rgba(96,165,250,.55); color:#e0f2fe; background:rgba(15,23,42,.94); box-shadow:0 6px 22px rgba(0,0,0,.28); cursor:pointer; font-size:12px; font-weight:700; }
-        .pill { border-radius:999px; padding:8px 12px; }
+        .pill { width:38px; height:38px; padding:0; border-radius:999px; font-size:18px; cursor:grab; touch-action:none; }
+        .pill:active { cursor:grabbing; }
         .pill:hover, .action:hover { background:#1e3a8a; }
-        .panel { display:none; position:absolute; right:0; bottom:42px; width:178px; padding:8px; border:1px solid #334155; border-radius:10px; background:rgba(15,23,42,.98); box-shadow:0 12px 30px rgba(0,0,0,.4); }
+        .panel { display:none; position:absolute; right:0; bottom:44px; width:220px; max-height:330px; padding:8px; border:1px solid #334155; border-radius:10px; background:rgba(15,23,42,.98); box-shadow:0 12px 30px rgba(0,0,0,.4); }
         .panel.open { display:flex; flex-direction:column; gap:6px; }
         .action { width:100%; border-radius:7px; padding:7px 8px; text-align:left; }
-        .status { padding:2px 4px 5px; color:#94a3b8; font-size:10px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-        .dot { display:inline-block; width:7px; height:7px; margin-right:4px; border-radius:50%; background:#64748b; }
+        .status { min-height:16px; padding:0 2px 2px; color:#94a3b8; font-size:13px; text-align:center; }
+        .video-list { display:flex; flex-direction:column; gap:6px; max-height:260px; overflow:auto; }
+        .video-row { display:flex; align-items:center; gap:6px; padding:4px; border:1px solid #334155; border-radius:7px; background:#0b1220; }
+        .video-row video { width:148px; height:84px; object-fit:contain; background:#000; border-radius:4px; }
+        .row-actions { display:flex; flex-direction:column; gap:5px; }
+        .icon-action { width:30px; height:30px; padding:0; border:1px solid #475569; border-radius:6px; color:#e2e8f0; background:#1e293b; cursor:pointer; font-size:15px; }
+        .icon-action:hover { background:#1e40af; }
       </style>
       <div class="root">
         <div class="panel" id="panel">
-          <div class="status" id="status"><span class="dot"></span>就绪 · ${getCurrentVideoPlatformName()}</div>
-          <button class="action" id="capture">📥 抓取并全屏播放</button>
-          <button class="action" id="harvest">💾 导入当前分镜</button>
-          <button class="action" id="collapse">收起面板</button>
+          <div class="status" id="status" aria-label="状态">🎞️</div>
+          <div class="video-list" id="video-list"></div>
+          <button class="action" id="capture" title="重新抓取" aria-label="重新抓取">🔄</button>
+          <button class="action" id="collapse" title="收起面板" aria-label="收起面板">✕</button>
         </div>
-        <button class="pill" id="toggle">🎞️ AideLink</button>
+        <button class="pill" id="toggle" title="抓取视频" aria-label="抓取视频">🎞️</button>
       </div>`;
     document.documentElement.appendChild(host);
     floatingWidget = host;
-    // 主按钮单击即抓取并打开播放窗；面板已打开时再次点击则收起。
-    shadow.getElementById("toggle").addEventListener("click", () => {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem("aidelink_floating_position") || "null");
+      if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) {
+        host.style.left = `${saved.left}px`;
+        host.style.top = `${saved.top}px`;
+        host.style.right = "auto";
+        host.style.bottom = "auto";
+      }
+    } catch (_) {}
+
+    let dragState = null;
+    let suppressToggleClick = false;
+    const toggle = shadow.getElementById("toggle");
+    toggle.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      const rect = host.getBoundingClientRect();
+      dragState = { startX: event.clientX, startY: event.clientY, left: rect.left, top: rect.top, moved: false };
+      toggle.setPointerCapture?.(event.pointerId);
+      event.preventDefault();
+    });
+    toggle.addEventListener("pointermove", (event) => {
+      if (!dragState) return;
+      const dx = event.clientX - dragState.startX;
+      const dy = event.clientY - dragState.startY;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) dragState.moved = true;
+      if (!dragState.moved) return;
+      const width = host.offsetWidth || 38;
+      const height = host.offsetHeight || 38;
+      const left = Math.max(4, Math.min(window.innerWidth - width - 4, dragState.left + dx));
+      const top = Math.max(4, Math.min(window.innerHeight - height - 4, dragState.top + dy));
+      host.style.left = `${left}px`;
+      host.style.top = `${top}px`;
+      host.style.right = "auto";
+      host.style.bottom = "auto";
+    });
+    toggle.addEventListener("pointerup", () => {
+      if (!dragState) return;
+      if (dragState.moved) {
+        suppressToggleClick = true;
+        try { sessionStorage.setItem("aidelink_floating_position", JSON.stringify({ left: host.offsetLeft, top: host.offsetTop })); } catch (_) {}
+      }
+      dragState = null;
+    });
+
+    // 主按钮单击只抓取并显示视频列表；列表中的 ▶ 图标才进入全屏播放。
+    toggle.addEventListener("click", () => {
+      if (suppressToggleClick) {
+        suppressToggleClick = false;
+        return;
+      }
       const panel = shadow.getElementById("panel");
       if (panel.classList.contains("open")) {
         panel.classList.remove("open");
@@ -2363,7 +2466,6 @@
       }
     });
     shadow.getElementById("capture").addEventListener("click", captureFromFloatingWidget);
-    shadow.getElementById("harvest").addEventListener("click", harvestFromFloatingWidget);
     shadow.getElementById("collapse").addEventListener("click", () => shadow.getElementById("panel").classList.remove("open"));
   }
 
