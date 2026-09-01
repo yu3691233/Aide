@@ -738,6 +738,23 @@ async function injectToExistingTabs() {
             world: "MAIN"
           }).catch(() => {});
         }
+        // 内容脚本有单例保护；扩展热重载后，旧页面可能仍保留旧版
+        // 悬浮窗。补一个无刷新兼容按钮，保证面板始终可以收起。
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => {
+            const host = document.getElementById("__aidelink_floating_capture__");
+            const shadow = host && host.shadowRoot;
+            const panel = shadow && shadow.getElementById("panel");
+            if (!panel || shadow.getElementById("collapse")) return;
+            const button = document.createElement("button");
+            button.id = "collapse";
+            button.className = "action";
+            button.textContent = "收起面板";
+            button.addEventListener("click", () => panel.classList.remove("open"));
+            panel.appendChild(button);
+          }
+        }).catch(() => {});
       } catch (_) {}
     }
   } catch (_) {}
