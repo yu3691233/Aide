@@ -518,3 +518,21 @@ def browse_folder():
         return jsonify({"ok": True, "path": path})
     except Exception as e:
         return jsonify({"ok": False, "message": f"打开对话框失败: {e}"}), 500
+
+
+@config_bp.route("/api/media/preview", methods=["GET"])
+def api_media_preview():
+    """提供本地媒体图片安全预览服务"""
+    path_str = request.args.get("path")
+    if not path_str:
+        return jsonify({"ok": False, "error": "缺少 path 参数"}), 400
+    try:
+        from pathlib import Path
+        p = Path(path_str).resolve()
+        if not p.is_file():
+            return jsonify({"ok": False, "error": "文件不存在"}), 404
+        import mimetypes
+        mime, _ = mimetypes.guess_type(str(p))
+        return send_file(str(p), mimetype=mime or "image/png")
+    except Exception as e:
+        return jsonify({"ok": False, "error": str(e)}), 500

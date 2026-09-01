@@ -1060,3 +1060,78 @@ def api_tasks_retry(task_id):
 
 # 兼容和工作流路由已迁移到 routes/task_routes_workflow.py
 
+
+
+@task_bp.route("/api/tasks/clear-media-shots", methods=["POST"])
+def api_tasks_clear_media_shots():
+    """清空所有分镜任务"""
+    from shared_runtime import runtime
+    try:
+        tasks = runtime.read_tasks()
+        remaining = []
+        for t in tasks:
+            meta = t.get("metadata") or {}
+            if str(t.get("task_type") or meta.get("task_type") or "") == "media_shot":
+                task_id = t.get("id") or t.get("task_id")
+                try:
+                    runtime.release_leases(task_id)
+                except Exception:
+                    pass
+            else:
+                remaining.append(t)
+        runtime.write_tasks(remaining)
+        return jsonify({"ok": True, "success": True, "message": "已清空全部待派发分镜任务"})
+    except Exception as e:
+        return jsonify({"ok": False, "success": False, "message": str(e)}), 500
+
+
+@task_bp.route("/api/tasks/push-media-shots", methods=["POST"])
+def api_tasks_push_media_shots():
+    """从创作控制台批量推入分镜任务包到 AideLink 悬浮窗 / 浏览器插件"""
+    data = request.get_json(force=True) or {}
+    shots = data.get("shots") or []
+    if not isinstance(shots, list) or not shots:
+        return jsonify({"ok": False, "message": "缺少必填参数 shots（列表）"}), 400
+
+    project_id = str(data.get("project_id") or "").strip()
+    from shared_runtime import runtime
+    created_tasks = []
+
+    for idx, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            continue
+        title = str(shot.get("title") or f"分镜 {idx + 1}").strip()
+        shot_id = str(shot.get("shot_id") or shot.get("id") or "").strip()
+        image_path = str(shot.get("image_path") or "").strip()
+        image_paths = shot.get("image_paths") if isinstance(shot.get("image_paths"), list) else ([image_path] if image_path else [])
+        prompt = str(shot.get("prompt") or "").strip()
+        dialogue = str(shot.get("dialogue") or "").strip()
+        shot_index = shot.get("shot_index") or (idx + 1)
+        target_path = str(shot.get("target_path") or shot.get("video_target_path") or "").strip()
+
+        metadata = {
+            "surface": "web",
+            "task_type": "media_shot",
+            "project_scope": "global",
+            "project_id": project_id,
+            "shot_id": shot_id,
+            "shot_index": shot_index,
+            "image_path": image_path,
+            "image_paths": image_paths,
+            "prompt": prompt,
+            "dialogue": dialogue,
+            "video_target_path": target_path,
+            "target_path": target_path,
+        }
+        task = runtime.create_task(
+            text=f"【镜头】{title} | 【台词】{dialogue} | 【Prompt】{prompt}",
+            title=title,
+            source="workbench",
+            target_ide=None,
+            priority="medium",
+            metadata=metadata,
+        )
+        if task:
+            created_tasks.append(task.get("id") or task.get("task_id"))
+
+    return jsonify({"ok": True, "created_count": len(created_tasks), "task_ids": created_tasks})
