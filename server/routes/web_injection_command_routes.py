@@ -358,20 +358,28 @@ def harvest_now_route():
 
     target_path = str(payload.get("target_path") or "").strip()
     shot_index = payload.get("shot_index")
+    project_id = str(payload.get("project_id") or "").strip()
+    shot_id = str(payload.get("shot_id") or "").strip()
+
+    from shared_runtime import runtime
+    all_tasks = runtime.read_tasks() if hasattr(runtime, "read_tasks") else []
+
+    matched_task = None
+    if shot_id:
+        matched_task = next((t for t in all_tasks if str((t.get("metadata") or {}).get("shot_id") or t.get("shot_id") or "") == shot_id), None)
+    if not matched_task and shot_index is not None:
+        matched_task = next((t for t in all_tasks if int((t.get("metadata") or {}).get("shot_index") or t.get("shot_index") or 0) == int(shot_index)), None)
+    if not matched_task:
+        matched_task = next((t for t in all_tasks if str(t.get("task_type") or (t.get("metadata") or {}).get("task_type") or "") == "media_shot" and str(t.get("status") or "") != "completed"), None)
 
     import media_watcher
+    if not target_path and matched_task:
+        target_path = str((matched_task.get("metadata") or {}).get("video_target_path") or (matched_task.get("metadata") or {}).get("target_path") or "")
+
     if not target_path:
         if shot_index is not None:
             try:
                 target_path = str(media_watcher.media_shot_video_path(int(shot_index)))
-            except Exception:
-                pass
-        if not target_path:
-            try:
-                tasks = getattr(media_watcher, "list_active_media_shot_tasks", lambda: [])()
-                pending = [t for t in tasks if str(t.get("status") or "") in {"draft", "dispatched", "running", "needs_attention"}]
-                if pending:
-                    target_path = str(pending[0].get("target_path") or "")
             except Exception:
                 pass
         if not target_path:
@@ -386,12 +394,23 @@ def harvest_now_route():
         timeout=60.0,
     )
     if res.get("ok"):
+        if matched_task and hasattr(runtime, "update_task"):
+            task_id = matched_task.get("id") or matched_task.get("task_id")
+            meta = dict(matched_task.get("metadata") or {})
+            meta["video_path"] = target_path
+            meta["video_url"] = video_url
+            try:
+                runtime.update_task(task_id, status="completed", metadata=meta)
+            except Exception:
+                pass
+
         try:
             sync_fn = getattr(media_watcher, "sync_completed_media_shot_tasks", None)
             if callable(sync_fn):
-                sync_fn()
+                sync_fn(runtime=runtime, tasks=all_tasks)
         except Exception:
             pass
+
         return jsonify({
             "ok": True,
             "target_path": target_path,
