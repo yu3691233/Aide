@@ -2347,15 +2347,24 @@
           <div class="status" id="status"><span class="dot"></span>就绪 · ${getCurrentVideoPlatformName()}</div>
           <button class="action" id="capture">📥 抓取并全屏播放</button>
           <button class="action" id="harvest">💾 导入当前分镜</button>
+          <button class="action" id="collapse">收起面板</button>
         </div>
         <button class="pill" id="toggle">🎞️ AideLink</button>
       </div>`;
     document.documentElement.appendChild(host);
     floatingWidget = host;
-    // 主按钮单击即抓取并打开播放窗；抓取后展开操作面板，继续支持导入当前分镜。
-    shadow.getElementById("toggle").addEventListener("click", captureFromFloatingWidget);
+    // 主按钮单击即抓取并打开播放窗；面板已打开时再次点击则收起。
+    shadow.getElementById("toggle").addEventListener("click", () => {
+      const panel = shadow.getElementById("panel");
+      if (panel.classList.contains("open")) {
+        panel.classList.remove("open");
+      } else {
+        captureFromFloatingWidget();
+      }
+    });
     shadow.getElementById("capture").addEventListener("click", captureFromFloatingWidget);
     shadow.getElementById("harvest").addEventListener("click", harvestFromFloatingWidget);
+    shadow.getElementById("collapse").addEventListener("click", () => shadow.getElementById("panel").classList.remove("open"));
   }
 
   function initializeAutoHarvestState() {
