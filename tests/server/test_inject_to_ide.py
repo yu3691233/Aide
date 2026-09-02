@@ -11,10 +11,14 @@ if str(SERVER_DIR) not in sys.path:
 
 from inject_to_ide import (
     _bring_window_to_foreground,
+    _is_codex_window,
     _is_trae_target,
     _refresh_window_focus,
     _send_key_combination,
+    _wait_for_foreground,
+    activate_window,
     focus_calibrated_input,
+    inject,
 )
 
 
@@ -88,6 +92,102 @@ class ForegroundActivationTests(unittest.TestCase):
         user32.SendInput.return_value = 0
         with patch("inject_to_ide.ctypes.windll.user32", user32):
             self.assertFalse(_send_key_combination(0x11, 0x56))
+
+    def test_waits_for_asynchronous_foreground_switch(self):
+        user32 = MagicMock()
+        user32.GetForegroundWindow.side_effect = [456, 456, 123]
+
+        with patch("inject_to_ide.time.sleep") as sleep:
+            self.assertTrue(_wait_for_foreground(123, user32=user32))
+
+        self.assertEqual(sleep.call_count, 2)
+
+    @patch("inject_to_ide.time.sleep")
+    @patch("inject_to_ide._send_key_combination", return_value=True)
+    @patch("inject_to_ide._bring_window_to_foreground", return_value=True)
+    @patch("inject_to_ide._wait_for_foreground")
+    @patch("inject_to_ide._is_aidelink_floating_window", return_value=True)
+    @patch("inject_to_ide._is_codex_window", return_value=True)
+    def test_codex_prepares_foreground_before_first_activation(
+        self, _is_codex, _is_floating, wait_foreground, bring, send_keys, sleep
+    ):
+        user32 = MagicMock()
+        user32.IsIconic.return_value = False
+        user32.GetForegroundWindow.side_effect = [456, 123]
+        win = MagicMock(_hWnd=123, title="ChatGPT")
+
+        with patch("inject_to_ide.ctypes.windll.user32", user32):
+            self.assertTrue(activate_window(win))
+
+        bring.assert_called_once_with(123, user32=user32)
+        wait_foreground.assert_not_called()
+        send_keys.assert_called_once_with(0x12)
+        self.assertIn(0.15, [call.args[0] for call in sleep.call_args_list])
+
+    @patch("inject_to_ide.time.sleep")
+    @patch("inject_to_ide._send_key_combination")
+    @patch("inject_to_ide._bring_window_to_foreground", return_value=False)
+    @patch("inject_to_ide._is_aidelink_floating_window", return_value=True)
+    @patch("inject_to_ide._is_codex_window", return_value=False)
+    def test_other_ides_do_not_use_alt_activation_fallback(
+        self, _is_codex, _is_floating, bring, send_keys, _sleep
+    ):
+        user32 = MagicMock()
+        user32.IsIconic.return_value = False
+        user32.GetForegroundWindow.return_value = 456
+        user32.GetWindowTextLengthW.return_value = 0
+        win = MagicMock(_hWnd=123, title="TRAE")
+
+        with patch("inject_to_ide.ctypes.windll.user32", user32):
+            self.assertFalse(activate_window(win))
+
+        bring.assert_called_once_with(123, user32=user32)
+        send_keys.assert_not_called()
+
+
+class CodexWindowDetectionTests(unittest.TestCase):
+    @patch("inject_to_ide._window_process_name", return_value="unknown.exe")
+    def test_recognizes_chatgpt_title(self, _process_name):
+        self.assertTrue(_is_codex_window(MagicMock(title="ChatGPT")))
+
+    @patch("inject_to_ide._window_process_name", return_value="chatgpt.exe")
+    def test_recognizes_packaged_process(self, _process_name):
+        self.assertTrue(_is_codex_window(MagicMock(title="Current task")))
+
+    @patch("inject_to_ide._window_process_name", return_value="trae.exe")
+    def test_rejects_other_ides(self, _process_name):
+        self.assertFalse(_is_codex_window(MagicMock(title="TRAE Work CN")))
+
+
+class CodexTaskInjectionTests(unittest.TestCase):
+    @patch("inject_to_ide.time.sleep")
+    @patch("inject_to_ide._send_key_combination")
+    @patch("inject_to_ide._paste_and_enter", return_value=True)
+    @patch("inject_to_ide.focus_calibrated_input", return_value=None)
+    @patch("inject_to_ide.robust_copy", return_value=True)
+    @patch("inject_to_ide.activate_window", return_value=True)
+    @patch("inject_to_ide.find_saved_window")
+    def test_code_task_does_not_switch_into_chatgpt_mode(
+        self,
+        find_saved_window,
+        _activate,
+        _copy,
+        _focus,
+        paste_and_enter,
+        send_keys,
+        _sleep,
+    ):
+        find_saved_window.return_value = MagicMock(
+            _hWnd=123,
+            title="ChatGPT",
+            width=1200,
+            height=800,
+        )
+
+        self.assertTrue(inject("codex", "inspect the current repository"))
+
+        paste_and_enter.assert_called_once_with()
+        send_keys.assert_not_called()
 
 
 class TraeFocusPolicyTests(unittest.TestCase):

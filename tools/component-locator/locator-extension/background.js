@@ -13,6 +13,7 @@ const AUTO_HARVEST_DEDUPE_KEY = "aidelinkAutoHarvestDedupe";
 const ACTIVE_MEDIA_TASKS_KEY = "aidelinkActiveMediaTasks";
 const AUTO_HARVEST_MENU_ID = "toggle_auto_harvest";
 const WEB_PAGE_SESSION_ID = crypto.randomUUID();
+const EXTENSION_UPDATE_TARGET_KEY = "aidelinkExtensionUpdateTarget";
 const MAX_RECORDS = 300;
 const MAX_AGE_MS = 180 * 24 * 3600 * 1000; // 去重记录保留 180 天
 const DEFAULT_SETTINGS = {
@@ -93,6 +94,19 @@ async function appendAutoLog(entry) {
   const trimmed = log.slice(-50);
   await writeStorage({ [AUTO_LOG_KEY]: trimmed });
   return trimmed;
+}
+
+async function getChromeProfileIdentity() {
+  try {
+    const info = await chrome.identity.getProfileUserInfo({ accountStatus: "ANY" });
+    const email = String((info && info.email) || "").trim();
+    return {
+      account_email: email,
+      account_name: email.includes("@") ? email.split("@", 1)[0] : "",
+    };
+  } catch (_) {
+    return { account_email: "", account_name: "" };
+  }
 }
 
 async function setAutoHarvestEnabled(enabled) {
@@ -205,13 +219,7 @@ async function handleCapturedVideo(tabId, capture, force = false) {
   }
 
   const task = await findActiveMediaTask(tabId);
-  if (!task) {
-    const message = "已捕获视频，但未绑定当前分镜；请先在插件中点击该分镜的“一键填入网页”";
-    try { await chrome.tabs.sendMessage(tabId, { type: "AUTO_HARVEST_RESULT", ok: false, skipped: true, error: message }); } catch (_) {}
-    return { ok: false, skipped: true, error: message };
-  }
-
-  const fields = mediaTaskHarvestFields(task);
+  const fields = task ? mediaTaskHarvestFields(task) : { project_id: "", shot_id: "", shot_index: undefined, target_path: "" };
   try {
     const res = await fetch(`${SERVER}/api/web-injection/harvest-now`, {
       method: "POST",
@@ -222,6 +230,9 @@ async function handleCapturedVideo(tabId, capture, force = false) {
         page_url: capture.page_url || "",
         referer: capture.page_url || "",
         ...fields,
+        project_id: capture.project_id || fields.project_id || "",
+        shot_id: capture.import_scope === "unassigned" ? "" : (fields.shot_id || ""),
+        import_scope: capture.import_scope || (fields.shot_id ? "shot" : "unassigned"),
       }),
     });
     const body = await res.json().catch(() => ({}));
@@ -232,7 +243,8 @@ async function handleCapturedVideo(tabId, capture, force = false) {
       .sort((a, b) => Number(b[1]?.at || 0) - Number(a[1]?.at || 0))
       .slice(0, 100);
     await writeStorage({ [AUTO_HARVEST_DEDUPE_KEY]: Object.fromEntries(kept) });
-    const result = { ok: true, target_path: body.target_path || fields.target_path, message: body.message || "视频已自动导入当前分镜" };
+    const defaultMsg = task ? "视频已自动导入当前分镜" : "视频已成功导入素材中心！可在创作控制台待分配素材池中手动绑定";
+    const result = { ok: true, target_path: body.target_path || fields.target_path, message: body.message || defaultMsg };
     try { await chrome.tabs.sendMessage(tabId, { type: "AUTO_HARVEST_RESULT", ...result }); } catch (_) {}
     broadcast({ type: "AUTO_HARVEST_RESULT", ...result, tab_id: tabId });
     return result;
@@ -618,21 +630,27 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     Promise.resolve()
       .then(async () => {
         const browserInstanceId = await getBrowserInstanceId();
+        const profileIdentity = await getChromeProfileIdentity();
         const source = { ...(msg.target || {}) };
         let hostname = "unknown";
         try {
-          hostname = new URL(source.launch_url || source.url || sender.tab?.url || "").hostname.toLowerCase() || "unknown";
+          hostname = (new URL(source.launch_url || source.url || sender.tab?.url || "").hostname.toLowerCase() || "unknown").replace(/^www\./, "");
         } catch (_) {}
         const browserInstanceLabel = `Chrome ${browserInstanceId.slice(0, 8)}`;
         const target = {
           ...source,
-          account_key: source.account_key || `extension:${browserInstanceId}:${hostname}`,
+          account_key: source.account_key || `extension:${browserInstanceId}:${hostname}:window:${sender.tab?.windowId ?? "unknown"}:tab:${sender.tab?.id ?? "unknown"}`,
           browser_instance_id: browserInstanceId,
           browser_instance_label: source.browser_instance_label || browserInstanceLabel,
           browser_window_id: sender.tab && sender.tab.windowId != null ? sender.tab.windowId : undefined,
           browser_tab_id: sender.tab && sender.tab.id != null ? sender.tab.id : undefined,
           browser_user_agent: navigator.userAgent || "",
+          account_email: source.account_email || (source.preserve_existing_account ? "" : profileIdentity.account_email),
+          account_name: source.account_name || (source.preserve_existing_account ? "" : profileIdentity.account_name),
         };
+        if (target.account_name && hostname && hostname !== "unknown") {
+          target.name = `${hostname}（${target.account_name}-Chrome）`;
+        }
         if (!target.account_email && !target.account_name && target.name && !target.name.includes(browserInstanceLabel)) {
           target.name = `${target.name} (${browserInstanceLabel})`;
         }
@@ -662,6 +680,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           body: JSON.stringify({
             browser_instance_id: browserInstanceId,
             url: String(msg.url || sender.tab.url || ""),
+            browser_window_id: sender.tab.windowId,
+            browser_tab_id: sender.tab.id,
           }),
         });
         const body = await res.json().catch(() => ({}));
@@ -769,5 +789,22 @@ chrome.runtime.onStartup.addListener(() => {
   createAutoHarvestMenu();
 });
 
+async function checkBundledExtensionUpdate() {
+  try {
+    const response = await fetch(`${SERVER}/api/web-extension/version`, { cache: "no-store" });
+    if (!response.ok) return;
+    const data = await response.json();
+    const currentVersion = chrome.runtime.getManifest().version;
+    const bundledVersion = String(data.version || "").trim();
+    if (!bundledVersion || bundledVersion === currentVersion) return;
+    const lastTarget = String((await readStorage(EXTENSION_UPDATE_TARGET_KEY)) || "");
+    if (lastTarget === bundledVersion) return;
+    await writeStorage({ [EXTENSION_UPDATE_TARGET_KEY]: bundledVersion });
+    chrome.runtime.reload();
+  } catch (_) {}
+}
+
 createAutoHarvestMenu();
 injectToExistingTabs();
+void checkBundledExtensionUpdate();
+setInterval(checkBundledExtensionUpdate, 30000);

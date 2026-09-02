@@ -1,8 +1,11 @@
 (function () {
   "use strict";
 
-  if (window.__AIDE_CONTENT_SCRIPT_LOADED__) return;
-  window.__AIDE_CONTENT_SCRIPT_LOADED__ = true;
+  const CONTENT_SCRIPT_VERSION = chrome.runtime.getManifest().version;
+  if (window.__AIDE_CONTENT_SCRIPT_LOADED__ === CONTENT_SCRIPT_VERSION) return;
+  // A boolean was used by older releases. Version the sentinel so a runtime
+  // reload can hot-inject the new content script into an already-open tab.
+  window.__AIDE_CONTENT_SCRIPT_LOADED__ = CONTENT_SCRIPT_VERSION;
 
   let hoveredEl = null;
 
@@ -1187,6 +1190,9 @@
     if (!step) return { ok: true };
     const type = step.type || "click";
     const waitMs = Number.isFinite(step.wait_ms) ? Number(step.wait_ms) : 500;
+    const missingResult = (error) => step.optional === true
+      ? { ok: true, skipped: true, message: "已跳过可选步骤：" + error }
+      : { ok: false, error };
 
     if (type === "wait") {
       await sleep(waitMs);
@@ -1208,7 +1214,7 @@
         await sleep(waitMs);
         return { ok: true, message: "已同步秒数选项「" + targetStr + "」" };
       }
-      return { ok: false, error: "未找到秒数选项「" + targetStr + "」" };
+      return missingResult("未找到秒数选项「" + targetStr + "」");
     }
 
     if (type === "sync_ratio") {
@@ -1225,7 +1231,7 @@
         await sleep(waitMs);
         return { ok: true, message: "已同步画幅选项「" + targetRatio + "」" };
       }
-      return { ok: false, error: "未找到画幅选项「" + targetRatio + "」" };
+      return missingResult("未找到画幅选项「" + targetRatio + "」");
     }
 
     // click or select_option
@@ -1243,7 +1249,7 @@
       return { ok: true, message: "已执行「" + btnName + "」" };
     }
 
-    return { ok: false, error: "页面未找到匹配「" + (step.text_match || step.selector || step.label) + "」的元素" };
+    return missingResult("页面未找到匹配「" + (step.text_match || step.selector || step.label) + "」的元素");
   }
 
     function openInPageTheaterPlayer(videoSrc) {
@@ -1891,7 +1897,7 @@
       })
       .sort((a, b) => b.area - a.area)[0]?.el;
     if (!input) {
-      throw new Error("页面尚未提供图片上传控件，未派发图片");
+      throw new Error("IMAGE_UPLOAD_CONTROL_UNAVAILABLE");
     }
     const transfer = new DataTransfer();
     for (let i = 0; i < urls.length; i++) {
@@ -2273,7 +2279,9 @@
       const currentVids = new Set(getDoubaoCurrentVideos().map((item) => String(item.vid || "")));
       const clean = candidates.filter((item) => item.source === "doubao_aispace_raw" && currentVids.has(String(item.vid || "")));
       const dom = candidates.filter((item) => item.source !== "doubao_aispace_raw");
-      candidates = clean.length ? [...clean, ...dom] : dom;
+      // 同一豆包作品通常同时暴露无水印母版和页面播放流。只要已经
+      // 解析到当前会话的母版，就不要把同一作品的播放流重复列出。
+      candidates = clean.length ? clean : dom;
     }
     const valid = candidates.filter((item) => item && /^https?:\/\//i.test(item.url || ""));
     if (!valid.length) throw new Error("当前页面未发现可抓取的视频，请等待生成完成");
@@ -2286,6 +2294,7 @@
   }
 
   let floatingLastVideoUrl = "";
+  let materialImportProjectId = sessionStorage.getItem("aidelink_material_project_id") || "";
   let floatingWidget = null;
 
   function setFloatingStatus(text, isError = false) {
@@ -2326,6 +2335,8 @@
           source: "floating_widget",
           page_url: location.href,
           platform: getCurrentVideoPlatformName(),
+          project_id: materialImportProjectId,
+          import_scope: "unassigned",
         },
       });
       if (!response || !response.ok) throw new Error(response && response.error || "未能导入当前分镜");
@@ -2513,11 +2524,20 @@
 
   async function ensureDoubaoVideoMode(command) {
     if (String(command.generation_type || "").toLowerCase() !== "video" || !isDoubaoPage()) {
-      return { requested: false };
+      return { requested: false, sendSafe: true };
     }
+    const modeRequired = command.page_prepare && command.page_prepare.mode_required === true;
     const match = findDoubaoVideoModeButton();
     if (!match) {
-      throw new Error("豆包页面未找到“视频生成”模式按钮，已阻止派发，避免把视频提示词发送到普通对话");
+      return {
+        requested: true,
+        required: false,
+        clicked: false,
+        skipped: true,
+        label: "视频生成",
+        reason: "video_mode_button_unavailable",
+        sendSafe: false,
+      };
     }
     const { button, selector } = match;
     const alreadyActive = readDoubaoModeSignal(button);
@@ -2529,14 +2549,59 @@
     }
     const current = findDoubaoVideoModeButton();
     if (!current || visibleButtonText(current.button) !== "视频生成") {
-      throw new Error("已点击豆包“视频生成”，但页面没有保留该模式入口，无法确认切换结果");
+      return {
+        requested: true,
+        required: false,
+        clicked: !alreadyActive,
+        skipped: true,
+        label: "视频生成",
+        selector,
+        reason: "video_mode_unconfirmed",
+        sendSafe: false,
+      };
     }
     return {
       requested: true,
+      required: modeRequired,
       clicked: !alreadyActive,
       label: "视频生成",
       selector,
       activeSignal: readDoubaoModeSignal(current.button),
+      sendSafe: true,
+    };
+  }
+
+  async function ensureConfiguredPagePreparation(command) {
+    const doubaoMode = await ensureDoubaoVideoMode(command);
+    if (doubaoMode.requested) return doubaoMode;
+
+    const prep = command.page_prepare && typeof command.page_prepare === "object"
+      ? command.page_prepare
+      : {};
+    const modeLabel = String(prep.mode_label || "").trim();
+    const modeSelector = String(prep.mode_selector || "").trim();
+    if (prep.enabled !== true || (!modeLabel && !modeSelector)) {
+      return { requested: false, sendSafe: true };
+    }
+
+    const result = await executePrepStep({
+      type: "click",
+      label: modeLabel || "页面模式切换",
+      text_match: modeLabel,
+      selector: modeSelector,
+      wait_ms: Number.isFinite(prep.wait_ms) ? Number(prep.wait_ms) : 500,
+      optional: true,
+    });
+    return {
+      requested: true,
+      required: prep.mode_required === true,
+      clicked: result.ok === true && result.skipped !== true,
+      skipped: result.skipped === true,
+      label: modeLabel,
+      selector: modeSelector,
+      reason: result.skipped === true ? "configured_mode_button_unavailable" : "",
+      sendSafe: result.skipped !== true,
+      message: result.message || "",
     };
   }
 
@@ -2544,9 +2609,17 @@
     if (command.action === "harvest_video") {
       return harvestVideoCommand(command);
     }
+    if (command.project_id) {
+      materialImportProjectId = String(command.project_id);
+      sessionStorage.setItem("aidelink_material_project_id", materialImportProjectId);
+    }
+    // A command claimed by this profile must activate its own tab/window.
+    // Otherwise focusing the DOM succeeds invisibly while the user remains in
+    // whichever Chrome account happened to be foreground.
+    await sendMessageToBackground({ type: "FOCUS_OWN_TAB" });
     // Video dispatch is explicitly marked by Aide Video.  Ordinary Doubao
     // conversations and focus tests do not switch modes.
-    const videoMode = await ensureDoubaoVideoMode(command);
+    const videoMode = await ensureConfiguredPagePreparation(command);
     const configuredSelectors = Array.isArray(command.prompt_selectors) ? command.prompt_selectors : [];
     const input = await waitForPromptInput(30000, configuredSelectors);
     if (!input) throw new Error("页面加载完成后仍未找到提示词输入框");
@@ -2572,6 +2645,7 @@
         parentClassName: el.parentElement && typeof el.parentElement.className === "string" ? el.parentElement.className : "",
         parentText: (el.parentElement && el.parentElement.innerText || "").trim().replace(/\s+/g, " ").slice(0, 160)
       }));
+      await focusPromptInput(input);
       return { matched: describe(input), candidates, fileInputs, videoMode };
     }
     if (command.action === "focus") {
@@ -2594,7 +2668,23 @@
       const cleared = input.isContentEditable
         ? (input.innerText || input.textContent || "")
         : (input.value || "");
-      if (cleared !== "") {
+      if (cleared.trim() !== "" && input.isContentEditable) {
+        input.focus();
+        try {
+          document.execCommand("selectAll", false, null);
+          document.execCommand("delete", false, null);
+        } catch (_) {}
+        if ((input.innerText || input.textContent || "").trim() !== "") {
+          input.innerHTML = "<p><br></p>";
+          input.dispatchEvent(new InputEvent("input", { bubbles: true, composed: true, inputType: "deleteContentBackward" }));
+          input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+        }
+        await sleep(120);
+      }
+      const finallyCleared = input.isContentEditable
+        ? (input.innerText || input.textContent || "").trim()
+        : (input.value || "");
+      if (finallyCleared !== "") {
         throw new Error("聚焦验证成功，但输入框仍残留测试文字");
       }
       return {
@@ -2618,6 +2708,7 @@
     if (image.requested) await sleep(3200);
     let currentInput = await waitForPromptInput(10000, configuredSelectors) || input;
     let actual = "";
+    let promptVerified = !prompt;
     for (let attempt = 0; attempt < 3; attempt++) {
       currentInput = (configuredSelectors.length
         ? detectConfiguredPromptInput(configuredSelectors)
@@ -2632,6 +2723,7 @@
       const cleanPrompt = (prompt || "").replace(/[\r\n\s\u200B-\u200D\uFEFF]/g, "");
 
       if (!prompt || cleanActual === cleanPrompt || (cleanPrompt.length >= 20 && cleanActual.includes(cleanPrompt.slice(0, 30)))) {
+        promptVerified = true;
         break;
       }
 
@@ -2645,11 +2737,16 @@
 
       const verifyActual = actual.replace(/[\r\n\s\u200B-\u200D\uFEFF]/g, "");
       if (!prompt || verifyActual === cleanPrompt || (cleanPrompt.length >= 20 && verifyActual.includes(cleanPrompt.slice(0, 30)))) {
+        promptVerified = true;
         break;
       }
       await sleep(600);
     }
-    if (command.action === "inject_and_send") {
+    const sendSuppressed = (
+      videoMode.sendSafe === false
+      || (image.requested === true && image.injected !== true)
+    );
+    if (command.action === "inject_and_send" && !sendSuppressed) {
       currentInput.focus();
       const enterAccepted = currentInput.dispatchEvent(new KeyboardEvent("keydown", {
         key: "Enter", code: "Enter", keyCode: 13, which: 13,
@@ -2671,9 +2768,18 @@
     }
     return {
       focused: true,
-      promptInjected: !prompt || actual === prompt,
+      promptInjected: promptVerified,
       image,
       videoMode,
+      pagePreparation: videoMode,
+      sendSuppressed,
+      sendSuppressedReason: sendSuppressed
+        ? (
+            image.requested === true && image.injected !== true
+              ? "图片上传控件不可用，提示词已注入但未自动发送"
+              : "页面准备条件未满足，内容已注入但未自动发送"
+          )
+        : "",
       tag: currentInput.tagName.toLowerCase(),
       placeholder: currentInput.getAttribute("placeholder") || ""
     };
@@ -2721,6 +2827,7 @@
   }
 
   let webCommandPageId = "";
+  let targetIdentitySynced = "";
 
   async function getWebCommandPageId() {
     if (webCommandPageId) return webCommandPageId;
@@ -2735,6 +2842,22 @@
 
   async function pollWebCommand() {
     const targetId = await ensureAideLinkTargetId();
+    if (targetId && targetIdentitySynced !== targetId) {
+      try {
+        const synced = await sendMessageToBackground({
+          type: "WEB_TARGET_REGISTER",
+          target: {
+            id: targetId,
+            preserve_existing_account: true,
+            name: "",
+            window_title: document.title || "",
+            launch_url: location.href,
+            url: location.href,
+          },
+        });
+        if (synced && synced.ok) targetIdentitySynced = targetId;
+      } catch (_) {}
+    }
     if (webCommandBusy) return;
     const pageId = await getWebCommandPageId();
     if (!targetId && !pageId) return;
@@ -2743,6 +2866,7 @@
     try {
       const params = {
         protocol: "5",
+        extension_version: CONTENT_SCRIPT_VERSION,
         target_id: targetId,
         page_id: pageId,
         page_url: location.href,

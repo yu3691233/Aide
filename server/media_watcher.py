@@ -125,10 +125,6 @@ def _disambiguate_target_name(base_name: str, hwnd: int, proc_name: str, win_tit
     - Dreamina (360)
     - Dreamina (Edge)
     """
-    for t in existing_targets:
-        if t.get("hwnd") == hwnd:
-            return t.get("name") or base_name
-
     browser_badge = _get_browser_and_account_badge(hwnd, proc_name, win_title)
     prefix = f"{base_name} ({browser_badge})" if browser_badge else base_name
 
@@ -197,6 +193,23 @@ def _browser_identity(pid: int) -> Dict[str, Any]:
     except Exception:
         pass
     return result
+
+
+def _browser_target_name(url: str, proc_name: str, identity: Dict[str, Any], fallback: str) -> str:
+    """Name a captured browser target from confirmed identity only."""
+    try:
+        from urllib.parse import urlparse
+        host = str(urlparse(url).hostname or "").lower()
+    except Exception:
+        host = ""
+    if not host or not any(x in proc_name.lower() for x in ("chrome", "edge", "brave")):
+        return fallback
+    browser = "Edge" if "edge" in proc_name.lower() else ("Brave" if "brave" in proc_name.lower() else "Chrome")
+    email = str(identity.get("account_email") or "").strip()
+    prefix = email.split("@", 1)[0].strip() if "@" in email else ""
+    if not prefix:
+        return fallback
+    return f"{host}（{prefix}-{browser}）"
 
 
 def _capture_browser_url(hwnd: int) -> str:
@@ -306,34 +319,30 @@ def _launch_target_browser(target: Dict[str, Any], target_id: Optional[str] = No
     if not url:
         return False
     executable = target.get("browser_executable") or target.get("process_name") or "chrome.exe"
-    is_360 = "360" in str(executable).lower() or "360" in str(target.get("process_name") or "").lower()
     args = [str(executable), "--new-window"]
-    if not is_360:
-        cdp_port = target.get("cdp_port")
-        if cdp_port:
-            try:
-                args.append(f"--remote-debugging-port={int(cdp_port)}")
-            except (TypeError, ValueError):
-                pass
-        extension_dir = Path(__file__).resolve().parent.parent / "tools" / "component-locator" / "locator-extension"
-        if extension_dir.is_dir():
-            args.append(f"--load-extension={extension_dir}")
-        user_data = str(target.get("browser_user_data_dir") or "").strip()
-        profile = str(target.get("browser_profile_directory") or "").strip()
-        if user_data:
-            args.append(f"--user-data-dir={user_data}")
-        if profile:
-            args.append(f"--profile-directory={profile}")
+    cdp_port = target.get("cdp_port")
+    if cdp_port:
+        try:
+            args.append(f"--remote-debugging-port={int(cdp_port)}")
+        except (TypeError, ValueError):
+            pass
+    extension_dir = Path(__file__).resolve().parent.parent / "tools" / "component-locator" / "locator-extension"
+    if extension_dir.is_dir():
+        args.append(f"--load-extension={extension_dir}")
+    user_data = str(target.get("browser_user_data_dir") or "").strip()
+    profile = str(target.get("browser_profile_directory") or "").strip()
+    if user_data:
+        args.append(f"--user-data-dir={user_data}")
+    if profile:
+        args.append(f"--profile-directory={profile}")
     args.append(url)
     try:
         subprocess.Popen(args)
         return True
     except (OSError, FileNotFoundError):
-        try:
-            os.startfile(url)
-            return True
-        except OSError:
-            return False
+        # Never fall back to the OS default browser: it loses account/profile
+        # identity and silently opens the wrong logged-in session.
+        return False
 
 
 def _web_command_request(path: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 4.0) -> Dict[str, Any]:
@@ -356,32 +365,45 @@ def dispatch_via_web_extension(
     target: Dict[str, Any],
     prompt: str = "",
     image_path: Optional[str] = None,
+    image_paths: Optional[List[str]] = None,
     action: str = "inject",
     timeout_sec: float = 50.0,
     allow_auto_open: bool = True,
     focus_text: str = "聚焦成功",
     generation_type: str = "",
     requested_duration_sec: float = 0,
+    project_id: str = "",
+    shot_id: str = "",
 ) -> Dict[str, Any]:
     """Dispatch through the exact profile's extension and wait for a DOM-level acknowledgement."""
     target_id = str(target.get("id") or "").strip()
     if not target_id:
         return {"ok": False, "error": "目标缺少 target_id"}
     try:
+        ordered_image_paths = []
+        for candidate in list(image_paths or []) + ([image_path] if image_path else []):
+            value = str(candidate or "").strip()
+            if value and value not in ordered_image_paths:
+                ordered_image_paths.append(value)
         queued = _web_command_request("/api/web-injection/enqueue", {
             "target_id": target_id,
+            "page_id": str(target.get("web_page_id") or ""),
             "action": action,
             "prompt": prompt or "",
             "image_path": str(image_path or ""),
+            "image_paths": ordered_image_paths,
             "prompt_selectors": target.get("prompt_selectors") or ([target.get("selector")] if target.get("selector") else []),
             "focus_text": focus_text if action == "focus" else "",
             "generation_type": str(generation_type or "").strip().lower(),
             "requested_duration_sec": max(0.0, float(requested_duration_sec or 0)),
+            "project_id": str(project_id or "").strip(),
+            "shot_id": str(shot_id or "").strip(),
             "page_prepare": {
                 "configured": "page_prepare_enabled" in target,
                 "enabled": bool(target.get("page_prepare_enabled", False)),
                 "mode_label": str(target.get("page_prepare_mode_label") or ""),
                 "mode_selector": str(target.get("page_prepare_mode_selector") or ""),
+                "mode_required": bool(target.get("page_prepare_mode_required", False)),
                 "wait_ms": int(target.get("page_prepare_wait_ms") or 0),
                 "duration_mode": str(target.get("page_prepare_duration_mode") or "none"),
                 "duration_selector": str(target.get("page_prepare_duration_selector") or ""),
@@ -403,21 +425,112 @@ def dispatch_via_web_extension(
             return {"ok": False, "error": f"读取网页派发状态失败: {exc}"}
         state = status.get("status")
         if state == "done":
+            details = status.get("details") or {}
+            image_details = details.get("image") if isinstance(details, dict) else None
+            image_skipped = bool(
+                isinstance(image_details, dict)
+                and image_details.get("requested")
+                and not image_details.get("injected")
+                and (image_details.get("skipped") or image_details.get("reason") == "image_upload_control_unavailable")
+            )
+            prompt_injected = bool(details.get("promptInjected"))
+            send_suppressed = bool(details.get("sendSuppressed") or (image_skipped and prompt_injected))
+            if image_skipped and prompt_injected:
+                details["sendSuppressed"] = True
+                details["sendSuppressedReason"] = "图片上传控件不可用，提示词已注入但未自动发送"
             count = target.get("daily_count", 0)
-            if action in {"inject", "inject_and_send"} and not (prompt == "聚焦成功" and not image_path):
+            if (
+                action in {"inject", "inject_and_send"}
+                and (bool(str(prompt or "").strip()) or bool(ordered_image_paths))
+                and not (prompt == "聚焦成功" and not ordered_image_paths)
+            ):
                 count = _increment_target_daily_count(target_id)
             return {
                 "ok": True,
                 "message": (
                     "浏览器页面已确认输入框聚焦完成"
                     if action == "focus"
-                    else "浏览器页面已确认输入框派发完成"
+                    else (
+                        "页面准备条件未满足，内容已注入但未自动发送，请手动调整后发送"
+                        if send_suppressed
+                        else "浏览器页面已确认输入框派发完成"
+                    )
                 ),
                 "daily_count": count,
-                "details": status.get("details") or {},
+                "details": details,
             }
         if state == "failed":
-            return {"ok": False, "error": status.get("error") or "浏览器页面执行失败"}
+            error = status.get("error") or "浏览器页面执行失败"
+            # Older content scripts aborted before writing the prompt when a
+            # page had no file input. Preserve the user's work by retrying the
+            # exact same account as prompt-only injection, never auto-send.
+            if (
+                action in {"inject", "inject_and_send"}
+                and ordered_image_paths
+                and (
+                    "页面尚未提供图片上传控件" in str(error)
+                    or "IMAGE_UPLOAD_CONTROL_UNAVAILABLE" in str(error)
+                )
+            ):
+                inspected = dispatch_via_web_extension(
+                    target,
+                    prompt="",
+                    image_path=None,
+                    image_paths=[],
+                    action="inspect",
+                    timeout_sec=max(4.0, min(float(timeout_sec), 10.0)),
+                    allow_auto_open=False,
+                    generation_type="",
+                    requested_duration_sec=0,
+                )
+                if not inspected.get("ok"):
+                    return inspected
+                try:
+                    from inject_to_ide import _send_key_combination
+                    for current_image_path in ordered_image_paths:
+                        if not set_image_to_clipboard(current_image_path):
+                            return {"ok": False, "error": f"参考图写入剪贴板失败: {current_image_path}"}
+                        if not _send_key_combination(0x11, 0x56):
+                            return {"ok": False, "error": "已激活目标账号输入框，但 Ctrl+V 图片粘贴失败"}
+                        time.sleep(1.2)
+                except Exception as exc:
+                    return {"ok": False, "error": f"向目标账号输入框粘贴参考图失败: {exc}"}
+
+                retry = dispatch_via_web_extension(
+                    target,
+                    prompt=prompt,
+                    image_path=None,
+                    image_paths=[],
+                    action="inject",
+                    timeout_sec=max(4.0, min(float(timeout_sec), 15.0)),
+                    allow_auto_open=False,
+                    generation_type=generation_type,
+                    requested_duration_sec=requested_duration_sec,
+                )
+                if retry.get("ok"):
+                    retry_details = dict(retry.get("details") or {})
+                    if prompt and not retry_details.get("promptInjected"):
+                        return {
+                            "ok": False,
+                            "error": "参考图已粘贴，但网页扩展未确认提示词写入",
+                            "details": retry_details,
+                        }
+                    retry_details.update({
+                        "sendSuppressed": True,
+                        "sendSuppressedReason": "参考图已通过剪贴板粘贴，提示词已注入但未自动发送",
+                        "image": {
+                            "requested": True,
+                            "injected": True,
+                            "skipped": False,
+                            "count": len(ordered_image_paths),
+                            "method": "clipboard_paste",
+                            "verified": False,
+                        },
+                    })
+                    retry["details"] = retry_details
+                    retry["message"] = "参考图已通过剪贴板粘贴，提示词已注入但未自动发送，请确认页面附件后手动发送"
+                return retry
+            return {"ok": False, "error": error}
         # 已经打开并绑定过的页面会直接领取命令；首次使用时再打开精确账号页。
         if allow_auto_open and not launched and time.time() >= deadline - timeout_sec + 1.2:
             if not _launch_target_browser(target, target_id):
@@ -680,6 +793,41 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
     # and harvest commands.  Opening the raw platform URL left the page unable
     # to receive either kind of account-scoped command.
     url = _extension_launch_url(base_url, str(target.get("id") or "").strip())
+    # Only wait for an extension command when this exact target has polled
+    # recently. Saved extension/account metadata outlives the tab and used to
+    # add a fixed four-second timeout whenever that tab was no longer online.
+    extension_live = False
+    if target.get("browser_instance_id") or str(target.get("account_key") or "").startswith("extension:"):
+        try:
+            from routes.web_injection_command_routes import is_web_target_extension_live
+            extension_live = bool(
+                is_web_target_extension_live(str(target.get("id") or ""), min_protocol=2)
+            )
+        except Exception:
+            extension_live = False
+    if extension_live:
+        inspected = dispatch_via_web_extension(
+            target,
+            prompt="",
+            action="inspect",
+            timeout_sec=2.0,
+            allow_auto_open=False,
+        )
+        if inspected.get("ok"):
+            return {
+                "ok": True,
+                "message": "已激活对应 Google 账号的豆包页面",
+                "url": url,
+            }
+
+    # A complete Chrome profile mapping is the authoritative account identity.
+    # Starting Chrome with that user-data/profile pair is immediate and routes
+    # the URL to the correct Google account even when its old extension tab,
+    # CDP port, or HWND is stale.
+    has_exact_profile = bool(target.get("browser_user_data_dir") and target.get("browser_profile_directory"))
+    if has_exact_profile and _launch_target_browser(target, str(target.get("id") or "").strip() or None):
+        return {"ok": True, "message": "已打开对应浏览器账号和目标页面，请等待页面加载完成", "url": url}
+
     try:
         if target.get("cdp_port"):
             from cdp_browser import navigate_to_url
@@ -689,7 +837,19 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
         pass
 
     hwnd = int(target.get("hwnd") or 0)
-    if not (hwnd and os.name == "nt" and _target_window_matches_profile(target, hwnd)):
+    saved_hwnd_valid = False
+    if hwnd and os.name == "nt":
+        try:
+            user32 = ctypes.windll.user32
+            pid = ctypes.c_ulong()
+            if user32.IsWindow(hwnd):
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                actual_process = psutil.Process(pid.value).name().lower() if pid.value else ""
+                expected_process = str(target.get("process_name") or Path(str(target.get("browser_executable") or "")).name).lower()
+                saved_hwnd_valid = bool(actual_process and (not expected_process or actual_process == expected_process))
+        except Exception:
+            saved_hwnd_valid = False
+    if not saved_hwnd_valid:
         try:
             import pygetwindow as gw
             matching_win = _find_target_focus_window(target, gw.getAllWindows())
@@ -697,7 +857,7 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
                 hwnd = int(getattr(matching_win, "_hWnd", 0) or 0)
         except Exception:
             pass
-    if hwnd and os.name == "nt" and _target_window_matches_profile(target, hwnd):
+    if hwnd and os.name == "nt" and (saved_hwnd_valid or _target_window_matches_profile(target, hwnd)):
         try:
             import pyautogui
             import pyperclip
@@ -738,9 +898,7 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:
             pass
 
-    if _launch_target_browser(target, str(target.get("id") or "").strip() or None):
-        return {"ok": True, "message": "已打开对应浏览器账号和目标页面，请等待页面加载完成", "url": url}
-    return {"ok": False, "error": "无法打开对应浏览器账号的目标页面"}
+    return {"ok": False, "error": "绑定的浏览器窗口已失效且账号插件未连接；已阻止在最近使用的浏览器中打开"}
 
 
 def _uia_browser_windows(target: Dict[str, Any]) -> Dict[int, Any]:
@@ -1689,6 +1847,29 @@ def capture_target_at_point(click_pt: POINT) -> Dict[str, Any]:
     platform_name = _disambiguate_target_name(platform_name, root_hwnd, proc_name, win_title, current_existing)
 
     browser_identity = _browser_identity(int(pid.value)) if pid.value else {}
+    # PixVerse targets are the user's existing ground-truth map of Chrome
+    # windows to Google accounts. Reuse that map when the same window is used
+    # to capture a Doubao input; never infer the account from a shared Chrome
+    # process or from the page title.
+    known_browser = next(
+        (
+            item for item in current_existing
+            if int(item.get("hwnd") or 0) == int(root_hwnd)
+            and str(item.get("account_email") or "").strip()
+            and str(item.get("platform_id") or item.get("platform_config_id") or "").lower() == "pixverse"
+        ),
+        None,
+    )
+    if known_browser:
+        for key in (
+            "account_email", "account_name", "browser_instance_id", "browser_instance_label",
+            "browser_user_data_dir", "browser_profile_directory", "cdp_port",
+        ):
+            value = known_browser.get(key)
+            if value not in (None, ""):
+                browser_identity[key] = value
+    launch_url = _capture_browser_url(root_hwnd)
+    platform_name = _browser_target_name(launch_url, proc_name, browser_identity, platform_name)
     default_download_dir = str(Path.home() / "Downloads")
 
     target_id = f"target_{int(time.time() * 1000) % 100000}"
@@ -1698,9 +1879,8 @@ def capture_target_at_point(click_pt: POINT) -> Dict[str, Any]:
         "window_title": win_title,
         "process_name": proc_name,
         "hwnd": root_hwnd,
-        "cdp_port": 9222 + (int(target_id.split("_")[-1]) % 100),
         **browser_identity,
-        "launch_url": _capture_browser_url(root_hwnd),
+        "launch_url": launch_url,
         "download_dir": default_download_dir,
         "rel_x": rel_x,
         "rel_y": rel_y,
@@ -1875,6 +2055,8 @@ def inject_to_native_target(
     allow_native_fallback: bool = True,
     generation_type: str = "",
     requested_duration_sec: float = 0,
+    project_id: str = "",
+    shot_id: str = "",
 ) -> Dict[str, Any]:
     """
     向已标定的目标窗口与输入框位置执行图文注入。
@@ -1939,21 +2121,26 @@ def inject_to_native_target(
         try:
             from routes.web_injection_command_routes import is_web_target_extension_live
             extension_live = bool(
-                is_web_target_extension_live(str(target.get("id") or ""), min_protocol=4)
+                is_web_target_extension_live(
+                    str(target.get("id") or ""), min_protocol=4, max_age_sec=12.0
+                )
             )
         except Exception:
             extension_live = False
 
-    if platform_target and (is_360 or physical_mode) and extension_live:
+    if platform_target and (is_360 or physical_mode) and (extension_live or not allow_native_fallback):
         result = dispatch_via_web_extension(
             target,
             prompt=prompt,
             image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
+            image_paths=ordered_image_paths,
             action="inject_and_send" if auto_send else "inject",
             allow_auto_open=False,
-            timeout_sec=12.0,
+            timeout_sec=15.0,
             generation_type=generation_type,
             requested_duration_sec=requested_duration_sec,
+            project_id=project_id,
+            shot_id=shot_id,
         )
         if result.get("ok"):
             details = result.get("details") or {}
@@ -1961,7 +2148,20 @@ def inject_to_native_target(
             if ordered_image_paths and not (
                 isinstance(image_details, dict) and image_details.get("injected")
             ):
+                image_skipped = bool(
+                    isinstance(image_details, dict)
+                    and (image_details.get("skipped") or image_details.get("reason") == "image_upload_control_unavailable")
+                )
+                if details.get("promptInjected") and (details.get("sendSuppressed") or image_skipped):
+                    return result
                 return {"ok": False, "error": "网页扩展未确认参考图已上传，已阻止发送", "details": details}
+            return result
+
+        # The exact target queue is the authoritative account check. A
+        # heartbeat snapshot may be stale while Chrome throttles a background
+        # tab, so return the queue result instead of replacing it with a
+        # misleading generic "offline" error.
+        if not allow_native_fallback:
             return result
 
     if platform_target and (is_360 or physical_mode) and not allow_native_fallback:
@@ -1978,35 +2178,50 @@ def inject_to_native_target(
     # 实际派发必须遵守平台设置里的聚焦策略：语义模式复用测试聚焦的
     # 扩展/UIA 语义路径；物理模式以及 auto 的物理回退则继续走下方统一坐标路径。
     if platform_target and not physical_mode:
-        # 优先尝试通过浏览器扩展执行 DOM 级免坐标注入（免疫所有分辨率、缩放比与重启漂移）
-        result = dispatch_via_web_extension(
-            target,
-            prompt=prompt,
-            image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
-            action="inject_and_send" if auto_send else "inject",
-            allow_auto_open=allow_native_fallback,
-            timeout_sec=4.0,
-            generation_type=generation_type,
-            requested_duration_sec=requested_duration_sec,
-        )
-        if not result.get("ok") and not is_360 and allow_native_fallback:
-            # 扩展未连接时回退 Windows UIA 无障碍语义聚焦
-            result = dispatch_via_web_accessibility(
+        extension_live = False
+        try:
+            from routes.web_injection_command_routes import is_web_target_extension_live
+            extension_live = bool(
+                is_web_target_extension_live(
+                    str(target.get("id") or ""), min_protocol=2, max_age_sec=12.0
+                )
+            )
+        except Exception:
+            extension_live = False
+
+        if extension_live or not allow_native_fallback:
+            # 优先尝试通过在线浏览器扩展执行 DOM 级免坐标注入
+            result = dispatch_via_web_extension(
                 target,
                 prompt=prompt,
                 image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
-                action="inject",
-                allow_auto_open=True,
-                auto_send=auto_send,
+                image_paths=ordered_image_paths,
+                action="inject_and_send" if auto_send else "inject",
+                allow_auto_open=False,
+                timeout_sec=15.0,
+                generation_type=generation_type,
+                requested_duration_sec=requested_duration_sec,
             )
-        if result.get("ok") or focus_strategy == "semantic":
-            return result
-        if not allow_native_fallback:
-            return {
-                "ok": False,
-                "error": "视频派发已阻断：AideLink 网页扩展未确认输入框操作，未执行坐标点击",
-            }
-        # auto 模式语义路径失败后，按测试聚焦的顺序回退到物理坐标。
+            if result.get("ok") or focus_strategy == "semantic" or not allow_native_fallback:
+                return result
+        elif focus_strategy == "semantic":
+            if not is_360 and allow_native_fallback:
+                result = dispatch_via_web_accessibility(
+                    target,
+                    prompt=prompt,
+                    image_path=ordered_image_paths[0] if ordered_image_paths else image_path,
+                    action="inject",
+                    allow_auto_open=False,
+                    auto_send=auto_send,
+                )
+                if result.get("ok"):
+                    return result
+            if not allow_native_fallback:
+                return {
+                    "ok": False,
+                    "error": "视频派发已阻断：AideLink 网页扩展未连接，未执行坐标点击",
+                }
+        # auto 模式扩展未在线时，无缝走物理坐标派发，绝不在派发期间刷地址栏重载页面
         physical_mode = True
 
     win_title = target.get("window_title") or target.get("name") or ""

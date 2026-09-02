@@ -1,6 +1,9 @@
 """Local command queue between the floating window and browser extension."""
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 import threading
 import time
 import uuid
@@ -19,6 +22,44 @@ _CLAIM_TIMEOUT_SEC = 45.0
 _ALLOWED_ACTIONS = {"focus", "inject", "inject_and_send", "inspect", "harvest_video"}
 _TARGET_POLLS = {}
 _PAGE_POLLS = {}
+
+
+def _register_aide_video_asset(project_id, file_path, shot_id=""):
+    """Register a downloaded file through Aide Video's own asset manager."""
+    configured_root = str(os.environ.get("AIDE_VIDEO_ROOT") or "").strip()
+    aide_video_root = Path(configured_root) if configured_root else Path(__file__).resolve().parents[3] / "aide-video"
+    agent_script = aide_video_root / "scripts" / "aide-video-agent.cjs"
+    if not agent_script.is_file():
+        return {"ok": False, "error": f"未找到 Aide Video 素材导入程序: {agent_script}"}
+
+    command = [
+        "node", str(agent_script), "register-asset",
+        "--project", str(project_id),
+        "--file", str(file_path),
+        "--role", "video_candidate",
+        "--source", "aidelink_harvest",
+    ]
+    if shot_id:
+        command.extend(["--shot", str(shot_id)])
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=str(aide_video_root),
+            capture_output=True,
+            text=True,
+            timeout=45,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:
+        return {"ok": False, "error": f"调用 Aide Video 素材导入失败: {exc}"}
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "未知错误").strip()
+        return {"ok": False, "error": f"Aide Video 素材入库失败: {detail[-1000:]}"}
+    try:
+        result = json.loads((completed.stdout or "").strip())
+    except Exception:
+        return {"ok": False, "error": "Aide Video 素材导入程序未返回有效结果"}
+    return result if isinstance(result, dict) else {"ok": False, "error": "Aide Video 素材导入结果格式无效"}
 
 
 def _command_lane(action):
@@ -49,6 +90,8 @@ def enqueue_web_command(
     generation_type="",
     page_prepare=None,
     requested_duration_sec=0,
+    project_id="",
+    shot_id="",
 ):
     action = str(action or "inject").strip().lower()
     if action not in _ALLOWED_ACTIONS:
@@ -73,6 +116,8 @@ def enqueue_web_command(
         "generation_type": str(generation_type or "").strip().lower(),
         "page_prepare": dict(page_prepare or {}) if isinstance(page_prepare, dict) else {},
         "requested_duration_sec": max(0, float(requested_duration_sec or 0)),
+        "project_id": str(project_id or "").strip(),
+        "shot_id": str(shot_id or "").strip(),
         "min_protocol": 5 if page_id else (4 if action == "harvest_video" else (2 if prompt_selectors else 1)),
         "status": "pending",
         "created_at": time.time(),
@@ -187,6 +232,7 @@ def list_open_extension_pages(min_protocol=5, max_age_sec=6.0):
                 "target_id": str(state.get("target_id") or ""),
                 "platform_id": str(profile.get("id") or ""),
                 "protocol": int(state.get("protocol") or 0),
+                "extension_version": str(state.get("extension_version") or ""),
                 "seen_at": float(state.get("seen_at") or 0),
             })
     return sorted(pages, key=lambda page: page.get("seen_at") or 0, reverse=True)
@@ -225,6 +271,8 @@ def enqueue_command_route():
         generation_type=payload.get("generation_type") or "",
         page_prepare=payload.get("page_prepare") or {},
         requested_duration_sec=payload.get("requested_duration_sec") or 0,
+        project_id=payload.get("project_id") or "",
+        shot_id=payload.get("shot_id") or "",
     )
     return jsonify({"ok": True, "command_id": command["id"]})
 
@@ -249,13 +297,18 @@ def next_command():
     page_id = str(request.args.get("page_id") or "").strip()
     page_url = str(request.args.get("page_url") or "")[:4096]
     page_title = str(request.args.get("page_title") or "")[:512]
+    extension_version = str(request.args.get("extension_version") or "")[:64]
     try:
         protocol = int(request.args.get("protocol") or 1)
     except (TypeError, ValueError):
         protocol = 1
     with _LOCK:
         if target_id:
-            _TARGET_POLLS[target_id] = {"seen_at": time.time(), "protocol": protocol}
+            _TARGET_POLLS[target_id] = {
+                "seen_at": time.time(),
+                "protocol": protocol,
+                "extension_version": extension_version,
+            }
         if page_id:
             _PAGE_POLLS[page_id] = {
                 "seen_at": time.time(),
@@ -263,6 +316,7 @@ def next_command():
                 "target_id": target_id,
                 "page_url": page_url,
                 "page_title": page_title,
+                "extension_version": extension_version,
             }
         items = _read()
         now = time.time()
@@ -360,6 +414,9 @@ def harvest_now_route():
     shot_index = payload.get("shot_index")
     project_id = str(payload.get("project_id") or "").strip()
     shot_id = str(payload.get("shot_id") or "").strip()
+    import_scope = str(payload.get("import_scope") or ("shot" if shot_id else "unassigned")).strip().lower()
+    if import_scope not in {"shot", "unassigned"}:
+        return jsonify({"ok": False, "error": "import_scope 只支持 shot 或 unassigned"}), 400
 
     from shared_runtime import runtime
     all_tasks = runtime.read_tasks() if hasattr(runtime, "read_tasks") else []
@@ -372,8 +429,25 @@ def harvest_now_route():
     if not matched_task:
         matched_task = next((t for t in all_tasks if str(t.get("task_type") or (t.get("metadata") or {}).get("task_type") or "") == "media_shot" and str(t.get("status") or "") != "completed"), None)
 
+    if matched_task:
+        matched_meta = matched_task.get("metadata") or {}
+        if not project_id:
+            project_id = str(matched_meta.get("project_id") or matched_task.get("project_id") or "").strip()
+        if import_scope == "shot" and not shot_id:
+            shot_id = str(matched_meta.get("shot_id") or matched_task.get("shot_id") or "").strip()
+
+    if not project_id:
+        return jsonify({
+            "ok": False,
+            "error": "当前网页没有 Aide Video 项目上下文，请从创作控制台向该账号注入一次提示词后重试",
+        }), 409
+
+    if import_scope == "unassigned":
+        shot_id = ""
+        target_path = ""
+
     import media_watcher
-    if not target_path and matched_task:
+    if import_scope == "shot" and not target_path and matched_task:
         target_path = str((matched_task.get("metadata") or {}).get("video_target_path") or (matched_task.get("metadata") or {}).get("target_path") or "")
 
     if not target_path:
@@ -383,7 +457,8 @@ def harvest_now_route():
             except Exception:
                 pass
         if not target_path:
-            target_path = str(media_watcher.media_shot_video_path(1))
+            default_path = Path(media_watcher.media_shot_video_path(1))
+            target_path = str(default_path.with_name(f"captured_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}.mp4"))
 
     from cdp_browser import download_video_url
     res = download_video_url(
@@ -394,7 +469,16 @@ def harvest_now_route():
         timeout=60.0,
     )
     if res.get("ok"):
-        if matched_task and hasattr(runtime, "update_task"):
+        import_result = _register_aide_video_asset(project_id, target_path, shot_id if import_scope == "shot" else "")
+        if not import_result.get("ok"):
+            return jsonify({
+                "ok": False,
+                "downloaded": True,
+                "target_path": target_path,
+                "error": import_result.get("error") or "视频已下载，但写入素材中心失败",
+            }), 500
+
+        if import_scope == "shot" and matched_task and hasattr(runtime, "update_task"):
             task_id = matched_task.get("id") or matched_task.get("task_id")
             meta = dict(matched_task.get("metadata") or {})
             meta["video_path"] = target_path
@@ -406,7 +490,7 @@ def harvest_now_route():
 
         try:
             sync_fn = getattr(media_watcher, "sync_completed_media_shot_tasks", None)
-            if callable(sync_fn):
+            if import_scope == "shot" and callable(sync_fn):
                 sync_fn(runtime=runtime, tasks=all_tasks)
         except Exception:
             pass
@@ -414,7 +498,10 @@ def harvest_now_route():
         return jsonify({
             "ok": True,
             "target_path": target_path,
-            "message": "视频已成功下载并导入分镜素材库！",
+            "asset_id": import_result.get("asset_id"),
+            "relative_path": import_result.get("relative_path"),
+            "import_scope": import_scope,
+            "message": "视频已成功导入待分配素材池！" if import_scope == "unassigned" else "视频已成功下载并导入当前分镜！",
         })
     else:
         return jsonify({

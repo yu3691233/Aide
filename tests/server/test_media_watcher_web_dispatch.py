@@ -49,6 +49,62 @@ class EditControl:
 
 
 class MediaWatcherWebDispatchTests(unittest.TestCase):
+    def test_open_exact_profile_skips_stale_extension_and_cdp_waits(self):
+        target = {
+            "id": "target_doubao_profile_12",
+            "launch_url": "https://www.doubao.com/chat/",
+            "account_key": "extension:stale:www.doubao.com",
+            "browser_instance_id": "stale",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile 12",
+            "cdp_port": 9226,
+            "hwnd": 0,
+        }
+        fake_commands = SimpleNamespace(is_web_target_extension_live=lambda *_args, **_kwargs: False)
+        fake_cdp = SimpleNamespace(
+            navigate_to_url=Mock(side_effect=AssertionError("stale CDP must not delay exact-profile launch")),
+        )
+
+        with patch.dict(sys.modules, {
+            "routes.web_injection_command_routes": fake_commands,
+            "cdp_browser": fake_cdp,
+        }), patch.object(
+            media_watcher,
+            "dispatch_via_web_extension",
+            side_effect=AssertionError("offline extension must not be awaited"),
+        ), patch.object(media_watcher, "_launch_target_browser", return_value=True) as launch:
+            result = media_watcher.open_target_page(target)
+
+        self.assertTrue(result["ok"])
+        launch.assert_called_once_with(target, "target_doubao_profile_12")
+
+    def test_open_live_extension_inspects_existing_account_without_focus_marker(self):
+        target = {
+            "id": "target_doubao_profile_12",
+            "launch_url": "https://www.doubao.com/chat/",
+            "account_key": "extension:live:www.doubao.com",
+            "browser_instance_id": "live",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile 12",
+        }
+        fake_commands = SimpleNamespace(is_web_target_extension_live=lambda *_args, **_kwargs: True)
+
+        with patch.dict(sys.modules, {"routes.web_injection_command_routes": fake_commands}), patch.object(
+            media_watcher,
+            "dispatch_via_web_extension",
+            return_value={"ok": True, "details": {"focused": True}},
+        ) as dispatch, patch.object(
+            media_watcher,
+            "_launch_target_browser",
+            side_effect=AssertionError("live extension should focus the existing account tab"),
+        ):
+            result = media_watcher.open_target_page(target)
+
+        self.assertTrue(result["ok"])
+        dispatch.assert_called_once()
+        self.assertEqual("inspect", dispatch.call_args.kwargs["action"])
+        self.assertEqual("", dispatch.call_args.kwargs["prompt"])
+
     def test_extension_registered_short_chinese_title_matches_open_browser_page(self):
         target = {
             "id": "web_doubao",
@@ -127,6 +183,103 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
         self.assertIn("派发完成", result["message"])
         self.assertEqual(3, result["daily_count"])
         increment.assert_called_once_with("web_doubao")
+
+    def test_missing_page_mode_reports_injected_without_claiming_it_was_sent(self):
+        responses = [
+            {"ok": True, "command_id": "cmd-manual-send"},
+            {
+                "ok": True,
+                "status": "done",
+                "details": {
+                    "promptInjected": True,
+                    "sendSuppressed": True,
+                    "sendSuppressedReason": "页面准备条件未满足，内容已注入但未自动发送",
+                },
+            },
+        ]
+        target = {"id": "web_enterprise", "daily_count": 0}
+
+        with patch.object(
+            media_watcher,
+            "_web_command_request",
+            side_effect=responses,
+        ), patch.object(
+            media_watcher,
+            "_increment_target_daily_count",
+            return_value=1,
+        ):
+            result = media_watcher.dispatch_via_web_extension(
+                target,
+                prompt="shot prompt",
+                action="inject_and_send",
+                allow_auto_open=False,
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertIn("已注入但未自动发送", result["message"])
+        self.assertNotIn("派发完成", result["message"])
+        self.assertTrue(result["details"]["sendSuppressed"])
+
+    def test_missing_file_input_pastes_image_into_exact_page_then_injects_prompt(self):
+        responses = [
+            {"ok": True, "command_id": "cmd-with-image"},
+            {"ok": True, "status": "failed", "error": "IMAGE_UPLOAD_CONTROL_UNAVAILABLE"},
+            {"ok": True, "command_id": "cmd-inspect"},
+            {"ok": True, "status": "done", "details": {"matched": {"tag": "div"}}},
+            {"ok": True, "command_id": "cmd-prompt-only"},
+            {"ok": True, "status": "done", "details": {"promptInjected": True}},
+        ]
+        target = {
+            "id": "target_enterprise",
+            "web_page_id": "page_profile_10_v248",
+            "daily_count": 0,
+        }
+        send_key = Mock(return_value=True)
+        fake_inject = SimpleNamespace(_send_key_combination=send_key)
+
+        with patch.dict(sys.modules, {"inject_to_ide": fake_inject}), patch.object(
+            media_watcher,
+            "_web_command_request",
+            side_effect=responses,
+        ) as request, patch.object(
+            media_watcher,
+            "_increment_target_daily_count",
+            return_value=1,
+        ), patch.object(
+            media_watcher,
+            "set_image_to_clipboard",
+            return_value=True,
+        ) as clipboard, patch.object(
+            media_watcher.time,
+            "sleep",
+        ):
+            result = media_watcher.dispatch_via_web_extension(
+                target,
+                prompt="shot prompt",
+                image_path="C:/shot.png",
+                action="inject_and_send",
+                allow_auto_open=False,
+                generation_type="video",
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["details"]["sendSuppressed"])
+        self.assertTrue(result["details"]["image"]["injected"])
+        self.assertEqual("clipboard_paste", result["details"]["image"]["method"])
+        self.assertIn("提示词已注入但未自动发送", result["message"])
+        first_payload = request.call_args_list[0].args[1]
+        inspect_payload = request.call_args_list[2].args[1]
+        retry_payload = request.call_args_list[4].args[1]
+        self.assertEqual("inject_and_send", first_payload["action"])
+        self.assertEqual("page_profile_10_v248", first_payload["page_id"])
+        self.assertEqual(["C:/shot.png"], first_payload["image_paths"])
+        self.assertEqual("inspect", inspect_payload["action"])
+        self.assertEqual("page_profile_10_v248", inspect_payload["page_id"])
+        self.assertEqual("inject", retry_payload["action"])
+        self.assertEqual("page_profile_10_v248", retry_payload["page_id"])
+        self.assertEqual([], retry_payload["image_paths"])
+        clipboard.assert_called_once_with("C:/shot.png")
+        send_key.assert_called_once_with(0x11, 0x56)
 
     def test_video_generation_type_reaches_extension_queue(self):
         responses = [
@@ -217,7 +370,7 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
             self.assertTrue(media_watcher._target_window_matches_profile(target, 101))
             self.assertFalse(media_watcher._target_window_matches_profile(target, 202))
 
-    def test_formal_dispatch_blocks_when_extension_is_offline(self):
+    def test_formal_dispatch_queues_exact_target_during_transient_heartbeat_gap(self):
         fake_inject = SimpleNamespace(
             robust_copy=Mock(),
             _send_key_combination=Mock(),
@@ -237,7 +390,11 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
             "pyautogui": SimpleNamespace(),
             "inject_to_ide": fake_inject,
             "routes.web_injection_command_routes": fake_commands,
-        }):
+        }), patch.object(
+            media_watcher,
+            "dispatch_via_web_extension",
+            return_value={"ok": False, "error": "浏览器插件等待超时"},
+        ) as dispatch:
             result = media_watcher.inject_to_native_target(
                 target,
                 prompt="shot prompt",
@@ -245,7 +402,8 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
             )
 
         self.assertFalse(result["ok"])
-        self.assertIn("没有在线 AideLink 网页扩展通道", result["error"])
+        self.assertIn("浏览器插件等待超时", result["error"])
+        dispatch.assert_called_once()
 
     def test_extension_success_without_image_acknowledgement_is_rejected(self):
         fake_inject = SimpleNamespace(
@@ -281,6 +439,47 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertIn("未确认参考图已上传", result["error"])
+
+    def test_missing_image_control_keeps_prompt_injected_for_manual_send(self):
+        fake_inject = SimpleNamespace(
+            robust_copy=Mock(),
+            _send_key_combination=Mock(),
+            activate_window=Mock(),
+            find_window_by_aliases=Mock(),
+        )
+        target = {
+            "id": "doubao-enterprise",
+            "platform_config_id": "doubao",
+            "platform_id": "doubao",
+            "focus_strategy": "physical",
+            "process_name": "chrome.exe",
+        }
+        fake_commands = SimpleNamespace(is_web_target_extension_live=lambda *_args, **_kwargs: False)
+        details = {
+            "promptInjected": True,
+            "sendSuppressed": True,
+            "image": {"requested": True, "injected": False, "skipped": True},
+        }
+
+        with patch.dict(sys.modules, {
+            "pyautogui": SimpleNamespace(),
+            "inject_to_ide": fake_inject,
+            "routes.web_injection_command_routes": fake_commands,
+        }), patch.object(
+            media_watcher,
+            "dispatch_via_web_extension",
+            return_value={"ok": True, "message": "已注入", "details": details},
+        ):
+            result = media_watcher.inject_to_native_target(
+                target,
+                prompt="shot prompt",
+                image_path="C:/shot.png",
+                auto_send=True,
+                allow_native_fallback=False,
+            )
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["details"]["sendSuppressed"])
 
     def test_profile_match_fails_closed_for_another_dreamina_profile(self):
         def set_pid(_hwnd, pid_ptr):

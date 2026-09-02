@@ -23,10 +23,10 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | AI 协作层 | ✅ 可用，继续优化 | 支持任务派发、IDE 注入、模型调用、反馈通知等流程 |
 | 文档治理 | ✅ 基本完成 | `TECH_DEBT.md` 与 `PROGRESS.md` 已按职责分离；2026-07-24 完成 P0/P1/P2/P3 复核与状态更新 |
 
-### 当前版本：1.0.15（迁移前基线 / 2026-08-20 bump）
+### 当前版本：1.0.16（浏览器派发与 Codex 任务隔离 / 2026-09-03）
 
-- **版本号**：`version.json` / `server/version.json` / Android `versionName` = 1.0.15；Android `versionCode` = 84。
-- **本次基线**：纳入 Web Agent 动态标定、DOM 输入框验证、网页注入队列、媒体分镜工作流与浮窗 Web 注入能力，作为视频插件化迁移前的可回滚版本。
+- **版本号**：`version.json` / `server/version.json` / Android `versionName` = 1.0.16；Android `versionCode` = 85。
+- **本次基线**：浏览器账号/Profile 身份与扩展页面绑定收紧，视频抓取按项目进入待分配素材池；网页前置条件或图片上传不可用时保留提示词并禁止误发送；浮窗代码任务保持当前 Codex 会话，ChatGPT 模式切换仅由生图链路使用。
 - **Windows 安装方式**：Release 安装包优先；内置 Python 运行时、依赖锁定、安装/卸载自检和单一托盘互斥已纳入发布流程。
 - **基线 tag**：`v0.8.0-productization-baseline`
 - **用途**：产品化工作（见 `docs/productization/productization-plan.md`）的回滚锚点。任何阶段把功能改坏时，`git checkout v0.8.0-productization-baseline` 可精确回到此基线。
@@ -234,6 +234,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | 日期 | 更新 | 执行方 |
 |---|---|---|
+| 2026-09-03 | 浏览器账号/Profile 精确绑定、扩展版本热更新检测、视频抓取去重与项目待分配导入完成；网页条件不满足时安全抑制发送；修复浮窗向 Codex 派发时误切 ChatGPT，版本升级至 1.0.16（versionCode 85） | Codex |
 | 2026-08-18 | 手机端服务器添加弹窗支持类型选择（局域网 / 阿里云 FRP / Cloudflare 隧道 / 自定义），按类型智能适配端口（域名穿透默认无需填端口）；云服务器与 Cloudflare 隧道多通道容灾切换；版本升级至 1.0.14 | Codex |
 | 2026-08-04 | 浏览器插件新增自动化执行设置：侧栏「自动化执行」三开关（自动派发 / 成功回执 / 失败回执，默认关闭）；任务创建成功即自动派发（新增 `POST /api/tasks/<id>/dispatch`），回执按状态一致性与子开关自动发送到当前 ChatGPT 会话；自动执行失败记录 `aidelinkAutoExecLog` 并回退手动；parser 测试扩至 60 项，server 新增 5 项派发接口测试 | Codex |
 | 2026-08-04 | 优化 `<AIDE>` 指令解析时机：改为文本快照对比 + 稳定静默（800ms）后才解析，流式增量不再误判 `not_whole_message`；settle 读取最新文本替代旧快照重试，安全策略（基线/整条匹配/本地记录/服务端幂等）保持不变 | Codex |

@@ -31,3 +31,24 @@ def test_harvest_waits_for_complete_png(tmp_path, monkeypatch):
     assert harvest.harvest_image(str(output), 0, timeout_sec=1, poll_interval=0.01)
     assert output.read_bytes().startswith(harvest.PNG_MAGIC)
     assert output.read_bytes().endswith(harvest.IEND_MAGIC)
+
+
+def test_image_dispatch_keeps_chatgpt_mode_switch(monkeypatch):
+    import inject_to_ide
+
+    key_calls = []
+    win = type("Window", (), {"left": 0, "top": 0, "width": 1200, "height": 800})()
+    monkeypatch.setattr(inject_to_ide, "resolve_target_window", lambda _target: win)
+    monkeypatch.setattr(inject_to_ide, "activate_window", lambda _win: True)
+    monkeypatch.setattr(inject_to_ide, "robust_copy", lambda _text: True)
+    monkeypatch.setattr(
+        inject_to_ide,
+        "_send_key_combination",
+        lambda *keys: key_calls.append(keys) or True,
+    )
+    monkeypatch.setattr(harvest.time, "sleep", lambda _seconds: None)
+
+    ok, _detail = harvest.dispatch_i2i_to_chatgpt("draw a storyboard frame")
+
+    assert ok
+    assert key_calls[:2] == [(0x12, 0x31), (0x12, 0x31)]

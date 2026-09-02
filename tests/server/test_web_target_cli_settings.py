@@ -109,6 +109,9 @@ class WebTargetCliSettingsTests(unittest.TestCase):
             **base,
             "account_key": "extension:profile-a:www.doubao.com",
             "browser_instance_id": "profile-a",
+            "account_email": "profile-a@example.com",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile A",
             "browser_window_id": 11,
             "browser_tab_id": 101,
         }).get_json()["target"]
@@ -116,6 +119,9 @@ class WebTargetCliSettingsTests(unittest.TestCase):
             **base,
             "account_key": "extension:profile-b:www.doubao.com",
             "browser_instance_id": "profile-b",
+            "account_email": "profile-b@example.com",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile B",
             "browser_window_id": 22,
             "browser_tab_id": 202,
         }).get_json()["target"]
@@ -123,6 +129,9 @@ class WebTargetCliSettingsTests(unittest.TestCase):
             **base,
             "account_key": "extension:profile-a:www.doubao.com",
             "browser_instance_id": "profile-a",
+            "account_email": "profile-a@example.com",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile A",
             "browser_window_id": 33,
             "browser_tab_id": 303,
         }).get_json()["target"]
@@ -136,6 +145,8 @@ class WebTargetCliSettingsTests(unittest.TestCase):
 
         resolved = self.client.post("/api/web-targets/resolve-extension", json={
             "browser_instance_id": "profile-a",
+            "browser_window_id": 33,
+            "browser_tab_id": 303,
             "url": "https://www.doubao.com/chat/new-session",
         }).get_json()
         self.assertTrue(resolved["ok"])
@@ -173,6 +184,9 @@ class WebTargetCliSettingsTests(unittest.TestCase):
             "name": "豆包账号 2",
             "platform_id": "doubao",
             "platform_config_id": "doubao",
+            "account_email": "account-2@example.com",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile 2",
         }])
 
         response = self.client.post("/api/web-targets/register", json={
@@ -180,6 +194,9 @@ class WebTargetCliSettingsTests(unittest.TestCase):
             "name": "豆包账号 1",
             "platform_id": "doubao",
             "platform_config_id": "doubao",
+            "account_email": "account-1@example.com",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile 1",
             "page_prepare_enabled": True,
             "page_prepare_mode_label": "视频生成",
             "page_prepare_wait_ms": 1200,

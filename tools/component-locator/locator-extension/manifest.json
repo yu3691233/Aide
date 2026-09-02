@@ -1,13 +1,15 @@
 {
   "manifest_version": 3,
   "name": "Aide Video 创作助手",
-  "version": "2.4.1",
+  "version": "2.4.9",
   "description": "Aide Video AI 视频创作助手：分镜提示词一键顺序填入、网页平台适配标定、视频原片智能抓取",
   "permissions": [
     "activeTab",
     "scripting",
     "contextMenus",
     "storage",
+    "identity",
+    "identity.email",
     "sidePanel",
     "clipboardWrite",
     "downloads"

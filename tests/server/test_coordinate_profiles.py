@@ -79,6 +79,8 @@ class CoordinateProfileTests(unittest.TestCase):
         target = {
             "id": "target_dreamina_account_1",
             "launch_url": "https://dreamina.capcut.com/ai-tool/home?type=video&workspace=0",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile 1",
             "hwnd": 0,
         }
         with patch.object(media_watcher, "_launch_target_browser", return_value=True) as launch:

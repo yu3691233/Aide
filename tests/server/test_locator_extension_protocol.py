@@ -24,7 +24,7 @@ class LocatorExtensionProtocolTests(unittest.TestCase):
         self.assertIn('id: String(msg.command_id || msg.id || "")', background)
         self.assertIn('const BROWSER_INSTANCE_KEY = "aidelinkBrowserInstanceId"', background)
         self.assertIn("browser_instance_id: browserInstanceId", background)
-        self.assertIn("account_key: source.account_key || `extension:${browserInstanceId}:${hostname}`", background)
+        self.assertIn("account_key: source.account_key || `extension:${browserInstanceId}:${hostname}", background)
         self.assertIn("event.composedPath", content)
         self.assertIn("[contenteditable]:not([contenteditable='false'])", content)
         self.assertIn("[data-lexical-editor='true']", content)
@@ -33,7 +33,11 @@ class LocatorExtensionProtocolTests(unittest.TestCase):
         self.assertIn('msg.type === "WEB_TARGET_RESOLVE"', background)
         self.assertIn("async function ensureAideLinkTargetId()", content)
         self.assertIn('sessionStorage.setItem("aidelink_web_target_id", targetId)', content)
-        self.assertGreaterEqual(tuple(map(int, manifest["version"].split("."))), (2, 3, 6))
+        self.assertIn("candidates = clean.length ? clean : dom", content)
+        self.assertIn("project_id: materialImportProjectId", content)
+        self.assertIn('import_scope: "unassigned"', content)
+        self.assertIn("project_id: capture.project_id || fields.project_id", background)
+        self.assertGreaterEqual(tuple(map(int, manifest["version"].split("."))), (2, 4, 9))
 
 
 if __name__ == "__main__":

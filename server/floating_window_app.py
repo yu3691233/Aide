@@ -2609,12 +2609,11 @@ class FloatingWindowApp:
                 try:
                     proc = psutil.Process(int(pid_value.value))
                     process_name = proc.name() or process_name
-                    browser_identity["browser_executable"] = proc.exe() or ""
-                    for arg in proc.cmdline() or []:
-                        if arg.startswith("--user-data-dir="):
-                            browser_identity["browser_user_data_dir"] = arg.split("=", 1)[1].strip('"')
-                        elif arg.startswith("--profile-directory="):
-                            browser_identity["browser_profile_directory"] = arg.split("=", 1)[1].strip('"')
+                    # The top-level window is often a renderer child. Walk to
+                    # Chrome's browser process so normal Chrome Profiles are
+                    # persisted instead of being reopened as a new/default tab.
+                    from media_watcher import _browser_identity
+                    browser_identity = _browser_identity(int(pid_value.value))
                 except Exception:
                     pass
                 launch_url = self._capture_browser_url(hwnd_val) or self._web_target_url({"name": name_val})
@@ -2626,7 +2625,6 @@ class FloatingWindowApp:
                     "window_title": title_val,
                     "process_name": process_name,
                     "hwnd": hwnd_val,
-                    "cdp_port": 9222 + (int(target_id.split("_")[-1]) % 100),
                     **browser_identity,
                     # 记录当前浏览器地址栏中的完整 URL（包含 query string），
                     # 例如 /ai-tool/generate?type=video；失败时才回退到平台首页。

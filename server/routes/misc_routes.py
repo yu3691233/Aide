@@ -412,6 +412,14 @@ def api_get_web_targets():
     return jsonify({"ok": True, "targets": targets})
 
 
+@misc_bp.route('/api/web-extension/version', methods=['GET'])
+def api_get_web_extension_version():
+    """Expose the bundled unpacked-extension version for safe local hot reloads."""
+    manifest_path = Path(__file__).resolve().parents[2] / "tools" / "component-locator" / "locator-extension" / "manifest.json"
+    manifest = safe_read_json(manifest_path, default={})
+    return jsonify({"ok": True, "version": str(manifest.get("version") or "")})
+
+
 @misc_bp.route('/api/monitors', methods=['GET'])
 def api_get_monitors():
     try:
@@ -609,6 +617,33 @@ def api_register_web_target():
         "url": payload.get("url") or "",
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S")
     }
+    # Reuse the proven PixVerse account map. The same Google account must use
+    # the same Chrome User Data/Profile/CDP identity on every web platform.
+    account_email_key = str(target.get("account_email") or "").strip().lower()
+    if account_email_key:
+        identity_source = next((
+            item for item in all_existing
+            if str(item.get("account_email") or "").strip().lower() == account_email_key
+            and item.get("browser_user_data_dir")
+            and item.get("browser_profile_directory")
+        ), None)
+        if identity_source:
+            for identity_key in ("browser_executable", "browser_user_data_dir", "browser_profile_directory", "cdp_port"):
+                if identity_source.get(identity_key) not in (None, ""):
+                    target[identity_key] = identity_source.get(identity_key)
+    else:
+        user_data_key = str(target.get("browser_user_data_dir") or "").strip().lower().replace("\\", "/")
+        profile_key = str(target.get("browser_profile_directory") or "").strip().lower()
+        if user_data_key and profile_key:
+            identity_source = next((
+                item for item in all_existing
+                if str(item.get("browser_user_data_dir") or "").strip().lower().replace("\\", "/") == user_data_key
+                and str(item.get("browser_profile_directory") or "").strip().lower() == profile_key
+                and str(item.get("account_email") or "").strip()
+            ), None)
+            if identity_source:
+                target["account_email"] = identity_source.get("account_email") or ""
+                target["account_name"] = identity_source.get("account_name") or str(target["account_email"]).split("@", 1)[0]
     # Saving a target is also a safe opportunity to snapshot the current
     # monitor/window geometry. Re-saving it after moving to another display
     # adds that display's profile without invalidating the earlier one.
@@ -628,12 +663,43 @@ def api_register_web_target():
         platform_id = explicit_platform or existing.get("platform_id") or existing.get("platform_config_id") or profile.get("id") or inferred_platform or "custom"
         target["platform_id"] = platform_id
         target["platform_config_id"] = platform_id
+
+        # Doubao multi-account targets must have the same durable Chrome
+        # identity contract as the proven PixVerse accounts. Reject partial
+        # HWND-only records because they inevitably fall back to the most
+        # recently used Chrome profile after a restart.
+        if platform_id in {"doubao", "auto_doubao_com"}:
+            missing_identity = [
+                field for field in ("account_email", "browser_user_data_dir", "browser_profile_directory")
+                if not str(target.get(field) or "").strip()
+            ]
+            if missing_identity:
+                return jsonify({
+                    "ok": False,
+                    "error": "豆包账号未保存完整 Chrome 身份（缺少 " + ", ".join(missing_identity) + "）；已拒绝录入，避免串到最近浏览器",
+                }), 400
         # 修复历史记录：旧版曾把 360 浏览器中的 Gemini 页面命名成即梦。
         # 仅在 URL 明确是 Gemini 且名称明显是旧误判时改名，不覆盖用户自定义名称。
         if profile.get("id") == "gemini" and "即梦" in str(target.get("name") or ""):
             browser_hint = str(target.get("process_name") or "").lower()
             browser_name = "360" if "360" in browser_hint else ""
             target["name"] = f"Google Gemini{f' ({browser_name})' if browser_name else ''}"
+
+        # Extension-bound targets are named from the page that is actually
+        # registered now. Never retain a former site's name merely because
+        # Chrome reused the same native HWND.
+        if str(target.get("account_key") or "").startswith("extension:"):
+            current_host = (urlparse(str(target.get("launch_url") or target.get("url") or "")).hostname or "").lower()
+            current_host = re.sub(r"^www\.", "", current_host)
+            if current_host:
+                process_name = str(target.get("process_name") or "").lower()
+                browser_name = "Edge" if "edge" in process_name else ("Brave" if "brave" in process_name else "Chrome")
+                account_prefix = str(target.get("account_name") or "").strip()
+                if not account_prefix:
+                    email = str(target.get("account_email") or "").strip()
+                    account_prefix = email.split("@", 1)[0] if "@" in email else ""
+                suffix = f"{account_prefix}-{browser_name}" if account_prefix else browser_name
+                target["name"] = f"{current_host}（{suffix}）"
     except Exception:
         pass
 
@@ -690,13 +756,20 @@ def api_resolve_extension_web_target():
     payload = request.get_json(silent=True) or {}
     instance_id = str(payload.get("browser_instance_id") or "").strip()
     page_url = str(payload.get("url") or "").strip()
+    window_id = payload.get("browser_window_id")
+    tab_id = payload.get("browser_tab_id")
     host = (urlparse(page_url).hostname or "").lower()
     if not instance_id or not host:
         return jsonify({"ok": False, "error": "缺少浏览器实例或页面地址"}), 400
-    account_key = f"extension:{instance_id}:{host}".lower()
+    account_key = f"extension:{instance_id}:{host}:window:{window_id}:tab:{tab_id}".lower()
     matches = [
         target for target in _read_web_targets()
         if str(target.get("account_key") or "").strip().lower() == account_key
+        or (
+            str(target.get("browser_instance_id") or "").strip() == instance_id
+            and target.get("browser_window_id") == window_id
+            and target.get("browser_tab_id") == tab_id
+        )
     ]
     target = matches[0] if matches else None
     if not target:
@@ -794,6 +867,8 @@ def api_inject_to_target():
         image_paths.insert(0, str(image_path))
     auto_send = bool(payload.get("auto_send", False))
     generation_type = str(payload.get("generation_type") or "").strip().lower()
+    project_id = str(payload.get("project_id") or "").strip()
+    shot_id = str(payload.get("shot_id") or "").strip()
     try:
         requested_duration_sec = max(0.0, float(payload.get("requested_duration_sec") or 0))
     except (TypeError, ValueError):
@@ -825,6 +900,8 @@ def api_inject_to_target():
             allow_native_fallback=allow_native_fallback,
             generation_type=generation_type,
             requested_duration_sec=requested_duration_sec,
+            project_id=project_id,
+            shot_id=shot_id,
         )
         # 与测试聚焦保持一致：若派发期间按账号配置找到并使用了新窗口，
         # 立即持久化 HWND，避免下一次按同标题在多个 Dreamina 窗口间串台。

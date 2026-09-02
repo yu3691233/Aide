@@ -52,6 +52,7 @@
           '<div style="display:flex; align-items:center; gap:6px; overflow:hidden;">' +
             '<span style="font-weight:700; color:#58a6ff;">#' + (idx + 1) + '</span>' +
             '<span style="padding:1px 4px; border-radius:3px; background:#21262d; color:#a5d6ff; font-size:10px;">' + icon + '</span>' +
+            (s.optional === true ? '<span style="padding:1px 4px; border-radius:3px; background:#3b2f14; color:#fbbf24; font-size:10px;">可选</span>' : '') +
             '<span style="color:#e6edf3; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="' + esc(detail) + '">' + esc(s.label || detail) + '</span>' +
           '</div>' +
           '<div style="display:flex; gap:4px; flex-shrink:0;">' +
@@ -235,7 +236,8 @@
               label: "点击「" + matched.page_prepare_mode_label + "」",
               text_match: matched.page_prepare_mode_label,
               selector: matched.page_prepare_mode_selector || "",
-              wait_ms: matched.page_prepare_wait_ms || 800
+              wait_ms: matched.page_prepare_wait_ms || 800,
+              optional: currentPlatformId === "doubao" || currentPlatformId === "dola"
             }];
           } else if (currentPlatformId === "doubao" || currentPlatformId === "dola") {
             prepSteps = [{
@@ -244,7 +246,8 @@
               label: "点击「视频生成」",
               text_match: "视频生成",
               selector: "button[data-skill-id='skill_bar_button_17']",
-              wait_ms: 800
+              wait_ms: 800,
+              optional: true
             }];
           }
           renderPrepSteps();
@@ -255,7 +258,8 @@
             label: "点击「视频生成」",
             text_match: "视频生成",
             selector: "button[data-skill-id='skill_bar_button_17']",
-            wait_ms: 800
+            wait_ms: 800,
+            optional: true
           }];
           renderPrepSteps();
         }

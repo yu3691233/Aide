@@ -206,6 +206,16 @@ def _bring_window_to_foreground(hwnd, user32=None, kernel32=None):
     return user32.GetForegroundWindow() == hwnd
 
 
+def _wait_for_foreground(hwnd, user32=None, attempts=6, interval=0.05):
+    """Wait briefly for Windows to complete an asynchronous foreground switch."""
+    user32 = user32 or ctypes.windll.user32
+    for _ in range(attempts):
+        if user32.GetForegroundWindow() == hwnd:
+            return True
+        time.sleep(interval)
+    return user32.GetForegroundWindow() == hwnd
+
+
 def activate_window(win):
     user32 = ctypes.windll.user32
     hwnd = win._hWnd
@@ -226,7 +236,27 @@ def activate_window(win):
         # 这样 SetForegroundWindow 能直接成功，不需要 Alt 键模拟。
         # Alt 键会激活 Electron/VSCode 内核 IDE（如 Trae）的菜单栏，
         # 导致后续 Ctrl+V 被菜单拦截。Trae 近期更新后对此更敏感。
+        foreground_before = user32.GetForegroundWindow()
+        prepared_codex_foreground = False
+        if _is_codex_window(win) and _is_aidelink_floating_window(
+            foreground_before, user32=user32
+        ):
+            # Codex 26.831+ can reject SetForegroundWindow when AideLink's
+            # always-on-top floating window owns the foreground.  Grant the
+            # foreground change before the first activation attempt: once
+            # Windows rejects that attempt, a later Alt fallback is unreliable.
+            print("[INFO] Preparing Codex activation from the AideLink floating window.")
+            if _send_key_combination(0x12):  # VK_MENU / Alt
+                # Let Windows finish processing the key-up before retrying;
+                # without this gap the foreground permission is intermittent.
+                time.sleep(0.15)
+                prepared_codex_foreground = True
+            else:
+                print("[WARN] Alt foreground preparation was rejected by SendInput.")
+
         activated = _bring_window_to_foreground(hwnd, user32=user32)
+        if not activated and prepared_codex_foreground:
+            activated = _wait_for_foreground(hwnd, user32=user32)
         actual_fore = user32.GetForegroundWindow()
         if not activated:
             actual_title = ""
@@ -348,6 +378,44 @@ def _window_process_name(win):
         return psutil.Process(pid.value).name().lower()
     except Exception:
         return ""
+
+
+def _is_codex_window(win):
+    """Identify the packaged Codex/ChatGPT desktop window conservatively."""
+    title = str(getattr(win, "title", "") or "").strip().lower()
+    process_name = _window_process_name(win)
+    return title in {"chatgpt", "codex"} or process_name in {
+        "chatgpt.exe",
+        "codex.exe",
+    }
+
+
+def _is_aidelink_floating_window(hwnd, user32=None):
+    """Recognize AideLink's topmost Tk floating window without matching other apps."""
+    if not hwnd:
+        return False
+    user32 = user32 or ctypes.windll.user32
+    try:
+        length = user32.GetWindowTextLengthW(hwnd) + 1
+        title_buffer = ctypes.create_unicode_buffer(length)
+        user32.GetWindowTextW(hwnd, title_buffer, length)
+        title = title_buffer.value or ""
+
+        class_buffer = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, class_buffer, len(class_buffer))
+
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        process_name = psutil.Process(pid.value).name().lower()
+        ex_style = int(user32.GetWindowLongW(hwnd, -20))  # GWL_EXSTYLE
+        return (
+            process_name == "pythonw.exe"
+            and class_buffer.value.lower().startswith("tk")
+            and bool(ex_style & 0x00000008)  # WS_EX_TOPMOST
+            and any(badge in title for badge in ("📱", "🌐", "🖥"))
+        )
+    except Exception:
+        return False
 
 def find_window_by_aliases(title_aliases=None, process_names=None):
     """按窗口标题别名或进程名查找可见窗口。"""
@@ -651,12 +719,9 @@ def inject(target, text, worktree_path=None):
             return False
         time.sleep(0.3)
 
-        # 优先通过快捷键聚焦聊天输入框（Alt+1）
-        VK_MENU = 0x12
-        VK_1 = 0x31
-        print("[INFO] Focusing chat input via Alt+1 in ChatGPT/Codex desktop")
-        _send_key_combination(VK_MENU, VK_1)
-        time.sleep(0.2)
+        # Do not press Alt+1 here.  In Codex Desktop that shortcut switches
+        # from the current code task into ChatGPT mode.  Only the dedicated
+        # image-generation flow in chatgpt_image_harvest.py owns that switch.
 
         if not robust_copy(text):
             print("Error: Clipboard copy failed completely!")
