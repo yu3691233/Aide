@@ -135,7 +135,11 @@ def _capture_video_via_bound_extension(
         completed = wait_web_command(
             command["id"],
             timeout=timeout_sec + 5.0,
-            claim_timeout=min(8.0, max(2.0, timeout_sec / 4.0)),
+            # The same tab first uploads references and sends the prompt.
+            # A five-image video dispatch can occupy its command lane for
+            # roughly a minute, so the collector must stay queued until the
+            # content script can claim it after submission.
+            claim_timeout=min(90.0, max(20.0, timeout_sec / 6.0)),
         )
         if cancel_event.is_set():
             return {"ok": False, "error": "cancelled"}

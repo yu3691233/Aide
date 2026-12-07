@@ -1884,7 +1884,7 @@ class FloatingWindowAppModelTests(unittest.TestCase):
             ready.set()
             conn, _addr = sock.accept()
             with conn:
-                received.append(conn.recv(32))
+                received.append(conn.recv(128))
             sock.close()
 
         thread = threading.Thread(target=server, daemon=True)
@@ -1893,7 +1893,8 @@ class FloatingWindowAppModelTests(unittest.TestCase):
         with patch("floating_window_app.SHOW_SIGNAL_PORT", test_port):
             self.assertTrue(fwa.send_window_signal("close", timeout=1))
         thread.join(timeout=1)
-        self.assertEqual([b"close"], received)
+        from floating_ipc import encode_signal
+        self.assertEqual([encode_signal(fwa.BRIDGE_DIR, "close")], received)
 
     def test_duplicate_instance_main_exits_after_signal(self):
         instance = Mock()

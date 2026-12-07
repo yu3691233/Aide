@@ -226,6 +226,9 @@ def api_version_bump():
 @service_bp.route("/api/git/commit", methods=["POST"])
 def api_git_commit():
     """快捷提交 Git"""
+    from pairing_auth import is_local_admin_request
+    if not is_local_admin_request():
+        return jsonify({"success": False, "message": "Git 管理接口仅限电脑端本机执行"}), 403
     data = request.get_json(force=True)
     msg = data.get("message", "").strip()
     if not msg:
@@ -250,6 +253,9 @@ def api_git_commit():
 @service_bp.route("/api/git/generate-commit-msg", methods=["POST"])
 def api_git_generate_commit_msg():
     """使用 Aide 根据当前的 git diff 自动生成提交日志"""
+    from pairing_auth import is_local_admin_request
+    if not is_local_admin_request():
+        return jsonify({"success": False, "message": "Git 管理接口仅限电脑端本机执行"}), 403
     try:
         # 获取当前未提交的变更（使用 --name-status 获取完整文件列表）
         diff_proc = subprocess.run(["git", "diff", "--name-status", "HEAD"], capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(BASE_DIR))

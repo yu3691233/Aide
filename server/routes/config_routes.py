@@ -56,14 +56,20 @@ def api_chat_history():
 
 @config_bp.route("/api/config", methods=["GET"])
 def api_config_get():
-    """返回当前配置"""
+    """返回当前配置（核心管理配置仅限电脑端本机查看）"""
+    from pairing_auth import is_local_admin_request
+    if not is_local_admin_request():
+        return jsonify({"success": False, "message": "核心网络与服务配置仅限电脑端本机查看"}), 403
     load_config, _, _, _ = _import_manager_utils()
     return jsonify({"config": load_config()})
 
 
 @config_bp.route("/api/config", methods=["POST"])
 def api_config_post():
-    """更新配置"""
+    """更新配置（核心服务仅限电脑端修改）"""
+    from pairing_auth import is_local_admin_request
+    if not is_local_admin_request():
+        return jsonify({"success": False, "message": "核心网络与服务配置仅限电脑端修改"}), 403
     _, save_config, _, _ = _import_manager_utils()
     data = request.get_json(force=True)
     success, message = save_config(data)
@@ -74,21 +80,57 @@ def api_config_post():
 # Settings
 # ============================================================
 
+ADMIN_ONLY_SETTINGS_KEYS = {
+    "trusted_extension_ids",
+    "desktop_ide_path",
+    "project_dir",
+    "server_url",
+    "opencode_web_username",
+    "opencode_web_port",
+}
+
+
 @config_bp.route('/settings', methods=['GET'])
 def get_settings():
-    return jsonify({"settings": _load_settings(), "schema": SETTINGS_SCHEMA})
+    from pairing_auth import is_local_admin_request
+    settings = _load_settings()
+    if not is_local_admin_request():
+        if settings.get("opencode_web_password"):
+            settings["opencode_web_password"] = "******"
+    return jsonify({"settings": settings, "schema": SETTINGS_SCHEMA})
 
 @config_bp.route('/settings', methods=['PUT'])
 def update_settings():
+    from pairing_auth import is_local_admin_request
     data = request.json or {}
+    if not is_local_admin_request():
+        for k in ADMIN_ONLY_SETTINGS_KEYS:
+            if k in data:
+                return jsonify({"ok": False, "message": f"管理敏感配置 {k} 仅限电脑端修改"}), 403
+        current = _load_settings()
+        if data.get("opencode_web_password") == "******":
+            data["opencode_web_password"] = current.get("opencode_web_password", "")
+        elif "opencode_web_password" in data and data["opencode_web_password"] != current.get("opencode_web_password"):
+            return jsonify({"ok": False, "message": "密码配置仅限电脑端修改"}), 403
     if _save_settings(data):
         return jsonify({"ok": True, "message": "Settings saved"})
     return jsonify({"ok": False, "message": "Failed to save settings"}), 500
 
 @config_bp.route('/settings', methods=['POST'])
 def patch_settings():
+    from pairing_auth import is_local_admin_request
     data = request.json or {}
-    current = _load_settings()
+    if not is_local_admin_request():
+        for k in ADMIN_ONLY_SETTINGS_KEYS:
+            if k in data:
+                return jsonify({"ok": False, "message": f"管理敏感配置 {k} 仅限电脑端修改"}), 403
+        current = _load_settings()
+        if data.get("opencode_web_password") == "******":
+            data["opencode_web_password"] = current.get("opencode_web_password", "")
+        elif "opencode_web_password" in data and data["opencode_web_password"] != current.get("opencode_web_password"):
+            return jsonify({"ok": False, "message": "密码配置仅限电脑端修改"}), 403
+    else:
+        current = _load_settings()
     current.update(data)
     if _save_settings(current):
         return jsonify({"ok": True, "message": "Settings patched"})
@@ -96,6 +138,10 @@ def patch_settings():
 
 @config_bp.route('/settings.html', methods=['GET'])
 def settings_page():
+    from pairing_auth import is_local_admin_request
+    from flask import redirect
+    if not is_local_admin_request():
+        return redirect('/mobile/')
     return send_from_directory(os.path.join(BASE_DIR, "static"), "settings.html")
 
 
@@ -227,6 +273,9 @@ def get_manual_ides():
 
 @config_bp.route('/api/manual-ides', methods=['POST'])
 def add_manual_ide():
+    from pairing_auth import is_local_admin_request
+    if not is_local_admin_request():
+        return jsonify({"ok": False, "message": "登记可执行文件路径仅限电脑端本机执行"}), 403
     import ide_scanner
     data = request.json or {}
     key = data.get("key", "").strip()
@@ -241,6 +290,9 @@ def add_manual_ide():
 
 @config_bp.route('/api/manual-ides', methods=['DELETE'])
 def delete_manual_ide():
+    from pairing_auth import is_local_admin_request
+    if not is_local_admin_request():
+        return jsonify({"ok": False, "message": "登记可执行文件路径仅限电脑端本机执行"}), 403
     import ide_scanner
     data = request.json or {}
     key = data.get("key", "").strip()
@@ -522,7 +574,7 @@ def browse_folder():
 
 @config_bp.route("/api/media/preview", methods=["GET"])
 def api_media_preview():
-    """提供本地媒体图片安全预览服务"""
+    """提供本地媒体图片安全预览服务（限制受支持媒体与已授权目录）"""
     path_str = request.args.get("path")
     if not path_str:
         return jsonify({"ok": False, "error": "缺少 path 参数"}), 400
@@ -531,8 +583,67 @@ def api_media_preview():
         p = Path(path_str).resolve()
         if not p.is_file():
             return jsonify({"ok": False, "error": "文件不存在"}), 404
+
+        allowed_suffixes = {
+            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico",
+            ".mp3", ".wav", ".m4a", ".ogg", ".mp4", ".webm", ".mov",
+        }
+        if p.suffix.lower() not in allowed_suffixes:
+            return jsonify({"ok": False, "error": "非受支持的媒体预览类型"}), 403
+
+        import paths
+        from pairing_auth import is_local_admin_request
+        legacy_upload_roots = [Path(paths.BRIDGE_DIR / "static" / "uploads").resolve(),
+                               Path(paths.DATA_DIR / "static" / "uploads").resolve()]
+        if not is_local_admin_request() and any(p.is_relative_to(root) for root in legacy_upload_roots):
+            return jsonify({"ok": False, "error": "旧版上传文件仅限本机访问"}), 403
+        from config import load_settings
+        settings = load_settings()
+        allowed_roots = [
+            Path(paths.UPLOAD_FOLDER).resolve(),
+            Path(paths.ASSETS_DIR).resolve(),
+            Path(paths.BRIDGE_DIR / "static" / "img").resolve(),
+        ]
+        for prj in settings.get("projects", []):
+            if isinstance(prj, dict) and prj.get("path"):
+                try:
+                    allowed_roots.append(Path(prj["path"]).resolve())
+                except Exception:
+                    pass
+        cur = settings.get("current_project")
+        if cur:
+            try:
+                allowed_roots.append(Path(cur).resolve())
+            except Exception:
+                pass
+
+        if not any(p.is_relative_to(root) for root in allowed_roots):
+            return jsonify({"ok": False, "error": "禁止访问项目与素材目录之外的文件"}), 403
+
+        upload_folder = Path(paths.UPLOAD_FOLDER).resolve()
+        if p.is_relative_to(upload_folder):
+            if p.parent != upload_folder:
+                return jsonify({"ok": False, "error": "不支持嵌套上传文件预览"}), 403
+            import upload_store
+            from pairing_auth import authenticated_device_id, is_local_admin_request
+            metadata_dir = Path(paths.STATE_DIR) / "upload_metadata"
+            auth_file = upload_store.authorized_upload(
+                directory=upload_folder,
+                metadata_dir=metadata_dir,
+                filename=p.name,
+                owner=authenticated_device_id(),
+                local_admin=is_local_admin_request(),
+            )
+            if not auth_file:
+                return jsonify({"ok": False, "error": "无权访问此上传文件"}), 403
+            p = auth_file.resolve()
+
         import mimetypes
         mime, _ = mimetypes.guess_type(str(p))
-        return send_file(str(p), mimetype=mime or "image/png")
+        response = send_file(str(p), mimetype=mime or "application/octet-stream")
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'"
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500

@@ -18,12 +18,12 @@ AideLink may connect to a device on the local network, a user-configured desktop
 
 ## User controls
 
-Users can leave automatic startup disabled, choose whether to enable network or tunnel features, remove local state by uninstalling or deleting the AideLink data directory, and revoke credentials from the relevant third-party provider.
+Users can leave automatic startup disabled, choose whether to enable network or tunnel features, approve or revoke paired devices, and revoke credentials from the relevant third-party provider. The Windows installer keeps user data by default on uninstall. Explicitly choosing to clear data also removes attachments and task working copies in the managed data directory; configured external project folders remain untouched. Browser drafts and offline tasks are stored in that browser and must be removed there separately.
 
 ## Security note
 
-The local bridge can control configured development tools and interact with connected devices. Users should not expose it to an untrusted network and should configure a password whenever LAN access is enabled.
+The local bridge can control configured development tools and interact with connected devices. New configurations listen on loopback by default; enabling LAN access still requires each remote device to be approved on the computer. Pairing does not encrypt HTTP traffic. Users should use a trusted private network or HTTPS for remote access and should not expose the management service directly to the internet.
 
 ## Contact
 
-Security and privacy contact: security@aide6.com.
+See the repository's SECURITY.md for the private reporting process. The maintainer must verify and enable the reporting channel before the first public release.

@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #e6edf3; background: #0d1117; }
+button, textarea, select, input { font: inherit; }
+.nav-tabs { display: flex; background: #161b22; border-bottom: 1px solid #30363d; }
+.nav-tab { flex: 1; padding: 9px 12px; text-align: center; color: #8b949e; background: transparent; border: 0; cursor: pointer; font-weight: 600; }
+.nav-tab.active { color: #58a6ff; border-bottom: 2px solid #58a6ff; background: #0d1117; }
+.tab-pane { display: none; }
+.tab-pane.active { display: block; }
+.topbar { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 8px; padding: 10px 12px; background: #161b22; border-bottom: 1px solid #30363d; }
+.topbar h1 { flex: 1; margin: 0; font-size: 14px; }
+.count { padding: 2px 8px; border-radius: 10px; background: #7c3aed; }
+.ghost { border: 1px solid #30363d; background: #21262d; color: #e6edf3; border-radius: 6px; padding: 5px 9px; cursor: pointer; }
+.hint { padding: 8px 12px; color: #8b949e; border-bottom: 1px solid #21262d; }
+kbd { color: #58a6ff; background: #21262d; border-radius: 3px; padding: 1px 4px; }
+.collected { max-height: 150px; overflow-y: auto; border-bottom: 1px solid #30363d; }
+.item { padding: 8px 12px; cursor: pointer; border-bottom: 1px solid #21262d; }
+.item:hover, .item.selected { background: #1f2937; }
+.item-title { font-weight: 600; }
+.item-meta { margin-top: 3px; color: #8b949e; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.empty { padding: 18px; text-align: center; color: #8b949e; }
+.form { padding: 12px; display: grid; gap: 10px; }
+label { display: grid; gap: 5px; color: #c9d1d9; }
+textarea, select, input { width: 100%; color: #e6edf3; background: #0d1117; border: 1px solid #30363d; border-radius: 7px; padding: 8px; }
+textarea { min-height: 72px; resize: vertical; }
+.location { padding: 9px; border-radius: 7px; background: #161b22; color: #a5d6ff; line-height: 1.5; }
+.primary { border: 0; border-radius: 7px; padding: 9px 12px; color: white; background: #7c3aed; cursor: pointer; font-weight: 600; }
+.primary:disabled { opacity: .55; cursor: default; }
+.status { color: #8b949e; font-size: 11px; min-height: 14px; }
+.media-list { padding: 12px; display: grid; gap: 12px; }
+.media-card { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 10px; display: grid; gap: 8px; }
+.media-card-title { font-weight: 600; color: #58a6ff; display: flex; justify-content: space-between; }
+.media-card-dialogue { color: #8b949e; font-size: 12px; line-height: 1.4; }
+.media-card-prompt { background: #0d1117; border: 1px solid #21262d; border-radius: 6px; padding: 7px; color: #7ee787; font-size: 12px; line-height: 1.4; word-break: break-all; }
+.media-card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.btn-action { background: #21262d; border: 1px solid #30363d; color: #c9d1d9; border-radius: 6px; padding: 5px 8px; cursor: pointer; font-size: 11px; font-weight: 600; flex: 1; text-align: center; }
+.btn-action:hover { background: #30363d; color: #ffffff; }
+.btn-action.highlight { background: #238636; border-color: #2ea043; color: #ffffff; }
+.btn-action.highlight:hover { background: #2ea043; }
+.btn-action.blue { background: #1f6feb; border-color: #388bfd; color: #ffffff; }
+.btn-action.blue:hover { background: #388bfd; }
+.refresh-bar { display: flex; justify-content: space-between; align-items: center; padding: 10px 12px; background: #161b22; border-bottom: 1px solid #30363d; }
+.web-assistant-card { margin: 12px; padding: 12px; border: 1px solid #30363d; border-radius: 8px; background: #161b22; }
+.web-assistant-title { color: #58a6ff; font-weight: 700; margin-bottom: 5px; }
+.web-assistant-hint { color: #8b949e; font-size: 11px; line-height: 1.5; margin-bottom: 10px; }
+.switch-row { display: flex; align-items: center; justify-content: space-between; color: #c9d1d9; }
+.switch-row input { width: auto; }
+.coord-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin: 10px 0; }
+.coord-grid label { font-size: 11px; color: #8b949e; }
+.coord-grid select { padding: 5px; font-size: 11px; }
+</style>
+</head>
+<body>
+  <div class="nav-tabs">
+    <button class="nav-tab" id="tabLocatorBtn">🧩 组件助手</button>
+    <button class="nav-tab" id="tabWebBtn">🌐 网页助手</button>
+    <button class="nav-tab active" id="tabVideoBtn">🎬 视频助手</button>
+  </div>
+
+  <!-- 面板 1: 组件定位与 AI 提示词 -->
+  <div class="tab-pane active" id="paneLocator">
+    <div class="topbar">
+      <h1>AI 提示词</h1><span class="count" id="count">0</span><button class="ghost" id="clearBtn">清空</button>
+    </div>
+    <div class="hint"><button class="ghost" id="startComponentPickerBtn">🖱️ 开始拾取组件</button>　快捷键：<kbd>Ctrl</kbd> + <kbd>Alt</kbd> + 点击；拾取后可直接生成修改说明。</div>
+    <div class="collected" id="collectedList"></div>
+    <div class="form">
+      <div class="location" id="componentSummary">请先在网页中选择组件</div>
+      <button class="primary" id="detectPromptBtn">🎯 检测当前网页输入框</button>
+      <label>组件名称<input id="componentName" placeholder="例如：任务筛选输入框"></label>
+      <label>任务类型
+        <select id="taskType"><option value="auto">Aide 自动判断</option><option value="bug_fix">问题修复</option><option value="feature_change">功能调整</option><option value="test_plan">测试与计划</option></select>
+      </label>
+      <label>补充几个字<textarea id="userText" placeholder="例如：一段时间后会变红"></textarea></label>
+      <button class="primary" id="generateBtn">生成提示词</button>
+      <div class="status" id="status"></div>
+    </div>
+  </div>
+
+  <!-- 面板 2: 网页助手 -->
+  <div class="tab-pane" id="paneWeb">
+    <div class="web-assistant-card">
+      <div class="web-assistant-title">网页目标辅助</div>
+      <div class="web-assistant-hint">用于平台输入框拾取、聚焦测试和网页注入。按 <kbd>Shift</kbd> + <kbd>Alt</kbd> + 点击输入框进行标定；组件沟通请使用「组件助手」的 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + 点击。</div>
+      <label class="switch-row"><span>启用网页助手通信</span><input type="checkbox" id="webAssistantToggle"></label>
+      <div class="coord-grid">
+        <label>X 轴<select id="coordModeX"><option value="percent">百分比</option><option value="margin">边距</option></select></label>
+        <label>X 边缘<select id="marginEdgeX"><option value="left">左边距</option><option value="right">右边距</option></select></label>
+        <label>Y 轴<select id="coordModeY"><option value="percent">百分比</option><option value="margin">边距</option></select></label>
+        <label>Y 边缘<select id="marginEdgeY"><option value="top">上边距</option><option value="bottom">下边距</option></select></label>
+      </div>
+      <button class="primary" id="startWebPickerBtn">🎯 开始拾取输入框</button>
+      <div class="status" id="webAssistantStatus">网页助手默认关闭</div>
+    </div>
+  </div>
+
+  <!-- 面板 3: 视频助手 -->
+  <div class="tab-pane active" id="paneVideo">
+    <div class="refresh-bar">
+      <span style="font-weight:600; color:#c9d1d9;">分镜任务列表</span>
+      <button class="ghost" id="refreshMediaBtn">🔄 刷新</button>
+    </div>
+    <div class="media-list" id="mediaList">
+      <div class="empty">正在加载 AideLink 分镜任务...</div>
+    </div>
+    <div class="status" id="mediaStatus" style="padding:0 12px 10px;"></div>
+  </div>
+
+  <script src="sidepanel.js"></script>
+  <div id="extensionVersion" style="padding:6px 12px 10px;color:#6e7681;font-size:10px;text-align:right;"></div>
+</body>
+</html>

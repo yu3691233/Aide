@@ -12,6 +12,39 @@ from urllib.parse import urlparse
 
 
 PLATFORM_PROFILES: Dict[str, Dict[str, Any]] = {
+    "auto_chatgpt_com": {
+        "domains": ("chatgpt.com", "chat.openai.com"),
+        "prompt_selectors": (
+            "#prompt-textarea",
+            "[contenteditable='true'][role='textbox']",
+            "[role='textbox']",
+        ),
+        "model_selectors": ("[role='combobox']", "button"),
+        "mode_selectors": ("[role='tab']", "button"),
+        "load_markers": ("#prompt-textarea", "描述新图片", "与 ChatGPT 聊天", "Images"),
+        "uia_prompt_terms": (
+            "描述新图片",
+            "与 ChatGPT 聊天",
+            "问问 ChatGPT",
+            "Describe a new image",
+        ),
+        "duration_min_sec": 0,
+        "duration_max_sec": 0,
+        "duration_control": "unsupported",
+        # ChatGPT's Images workspace is an image composer.  Do not expose a
+        # video-download default here; image harvest requires its own explicit
+        # route and must not be mistaken for a completed video capture.
+        "harvest_defaults": {
+            "mode": "manual",
+            "video_selectors": (),
+            "video_url_attribute": "currentSrc",
+            "fetch_mode": "server",
+            "download_selectors": (),
+            "resource_url_patterns": (),
+            "wait_timeout_sec": 180,
+            "settle_ms": 1200,
+        },
+    },
     "gemini": {
         "domains": ("gemini.google.com",),
         "prompt_selectors": (

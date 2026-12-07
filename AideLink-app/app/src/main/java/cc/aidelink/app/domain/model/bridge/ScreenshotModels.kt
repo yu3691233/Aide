@@ -83,3 +83,35 @@ data class WindowInfo(
     val width: Int = 0,
     val height: Int = 0,
 )
+
+@Serializable
+data class AutoCalibrateDialogSuggestion(
+    val left: Int? = null,
+    val top: Int? = null,
+    val right: Int? = null,
+    val bottom: Int? = null,
+    val dialog_position: String? = null,
+    val confidence: Float = 0f,
+    val source: String = "none",
+    val notes: List<String> = emptyList(),
+)
+
+@Serializable
+data class AutoCalibrateInputSuggestion(
+    val input_region: InputPoint? = null,
+    val confidence: Float = 0f,
+    val source: String = "none",
+    val notes: List<String> = emptyList(),
+)
+
+@Serializable
+data class AutoCalibrateSuggestionResponse(
+    val ok: Boolean = false,
+    val ide_key: String = "",
+    val monitor_name: String = "",
+    val client_width: Int = 0,
+    val client_height: Int = 0,
+    val dialog: AutoCalibrateDialogSuggestion? = null,
+    val input_box: AutoCalibrateInputSuggestion? = null,
+    val error: String? = null,
+)

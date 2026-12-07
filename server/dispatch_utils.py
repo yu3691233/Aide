@@ -9,9 +9,10 @@ import socket
 import threading
 import subprocess
 import base64
+import struct
 from datetime import datetime
 
-from paths import BRIDGE_DIR, IN_FILE, UPLOAD_FOLDER
+from paths import BRIDGE_DIR, DATA_DIR, IN_FILE, UPLOAD_FOLDER
 from config import load_settings
 
 
@@ -19,14 +20,13 @@ def focus_floating_window_after_dispatch(delay_sec=10):
     """派发成功后延迟把浮窗置顶并聚焦输入框，让目标 IDE 转后台。
 
     目标 IDE 失去前台（仍可见、不最小化）→ 完成时弹 Windows toast（watcher→pending_test），
-    同时 App 端 HWND 截图监控不受影响。通过浮窗信号服务（端口 51231）发送 activate_focus。
+    同时 App 端 HWND 截图监控不受影响。只向本安装的浮窗发送 activate_focus。
     """
     def _worker():
         try:
             time.sleep(delay_sec)
-            port = int(os.environ.get("AIDELINK_FLOATING_WINDOW_PORT", "51231"))
-            with socket.create_connection(("127.0.0.1", port), timeout=0.5) as client:
-                client.sendall(b"activate_focus")
+            from floating_ipc import send_signal
+            send_signal(BRIDGE_DIR, "activate_focus")
         except Exception:
             pass
 
@@ -172,47 +172,92 @@ def is_ide_reachable(ide):
     return False
 
 
+def _build_file_drop_payload(file_path):
+    """Build a Unicode CF_HDROP payload for one real file."""
+    names = (os.path.abspath(file_path) + "\0\0").encode("utf-16le")
+    return struct.pack("<IiiII", 20, 0, 0, 0, 1) + names
+
+
 def set_image_to_clipboard(image_path):
-    """通过 PowerShell 把图片写入 Windows 系统剪贴板（同时支持位图和文件拖放格式，保留真实文件名）"""
+    """把图片作为 CF_HDROP 文件写入 Windows 剪贴板，并重试短暂的剪贴板占用。"""
     if os.name != 'nt':
         return False
+    abs_path = os.path.abspath(image_path)
+    if not os.path.isfile(abs_path):
+        return False
+
+    memory = None
+    clipboard_open = False
+    clipboard_owns_memory = False
     try:
-        import base64
-        # 绝对路径
-        abs_path = os.path.abspath(image_path)
-        if not os.path.exists(abs_path):
-            return False
-        ps_script = f"""
-Add-Type -AssemblyName System.Windows.Forms
-$data = New-Object System.Windows.Forms.DataObject
-$files = New-Object System.Collections.Specialized.StringCollection
-$files.Add(@'
-{abs_path}
-'@)
-$data.SetFileDropList($files)
-[System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
-"""
-        encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-        creationflags = 0x08000000  # CREATE_NO_WINDOW
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-STA", "-EncodedCommand", encoded],
-            capture_output=True,
-            text=True, encoding='utf-8', errors='replace',
-            creationflags=creationflags,
-            timeout=10,
-        )
-        if result.returncode != 0:
-            print(f"[ERROR] set_image_to_clipboard PowerShell failed: {result.stderr}", flush=True)
-            return False
+        import ctypes
+        from ctypes import wintypes
+
+        payload = _build_file_drop_payload(abs_path)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        kernel32.GlobalAlloc.restype = ctypes.c_void_p
+        kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalUnlock.restype = wintypes.BOOL
+        kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+        kernel32.GlobalFree.restype = ctypes.c_void_p
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.CloseClipboard.argtypes = []
+        user32.CloseClipboard.restype = wintypes.BOOL
+        user32.EmptyClipboard.argtypes = []
+        user32.EmptyClipboard.restype = wintypes.BOOL
+        user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+        user32.SetClipboardData.restype = ctypes.c_void_p
+
+        memory = kernel32.GlobalAlloc(0x0002 | 0x0040, len(payload))
+        if not memory:
+            raise OSError(ctypes.get_last_error(), "GlobalAlloc failed")
+        pointer = kernel32.GlobalLock(memory)
+        if not pointer:
+            raise OSError(ctypes.get_last_error(), "GlobalLock failed")
+        try:
+            ctypes.memmove(pointer, payload, len(payload))
+        finally:
+            kernel32.GlobalUnlock(memory)
+
+        for _attempt in range(40):
+            if user32.OpenClipboard(None):
+                clipboard_open = True
+                break
+            time.sleep(0.025)
+        if not clipboard_open:
+            raise OSError(ctypes.get_last_error(), "OpenClipboard remained busy")
+        if not user32.EmptyClipboard():
+            raise OSError(ctypes.get_last_error(), "EmptyClipboard failed")
+        if not user32.SetClipboardData(15, memory):  # CF_HDROP
+            raise OSError(ctypes.get_last_error(), "SetClipboardData(CF_HDROP) failed")
+        clipboard_owns_memory = True
         return True
     except Exception as e:
         print(f"[ERROR] set_image_to_clipboard failed: {e}", flush=True)
         return False
+    finally:
+        if os.name == 'nt':
+            try:
+                if clipboard_open:
+                    user32.CloseClipboard()
+            except Exception:
+                pass
+            try:
+                if memory and not clipboard_owns_memory:
+                    kernel32.GlobalFree(memory)
+            except Exception:
+                pass
 
 
 def inject_text_to_desktop(ide, message, task_id="", restore_image=None):
     """Single desktop injection path shared by App, MCP, and queue dispatch."""
-    log_file_path = os.path.join(BRIDGE_DIR, "inject.log")
+    log_file_path = os.path.join(str(DATA_DIR), "inject.log")
     injector_path = os.path.join(BRIDGE_DIR, "inject_to_ide.py")
     with open(log_file_path, "a", encoding="utf-8") as log_file:
         log_file.write(
@@ -327,7 +372,12 @@ def dispatch_task(task, runtime):
                 if img_rel.startswith("/uploads/"):
                     img_abs_for_restore = os.path.join(UPLOAD_FOLDER, os.path.basename(img_rel))
                 else:
-                    img_abs_for_restore = os.path.abspath(img_rel) if os.path.isabs(img_rel) else os.path.join(BRIDGE_DIR, img_rel)
+                    if os.path.isabs(img_rel):
+                        img_abs_for_restore = os.path.abspath(img_rel)
+                    else:
+                        # 上传目录随安装版迁到数据目录，程序目录仅作旧路径兜底。
+                        data_candidate = os.path.join(str(DATA_DIR), img_rel)
+                        img_abs_for_restore = data_candidate if os.path.exists(data_candidate) else os.path.join(BRIDGE_DIR, img_rel)
                 if not os.path.exists(img_abs_for_restore):
                     img_abs_for_restore = None
 

@@ -15,6 +15,8 @@ from pystray import Icon, MenuItem, Menu
 from PIL import Image, ImageDraw
 
 from manager_utils import BASE_DIR, load_config, save_config, logger, kill_existing_processes, acquire_tray_single_instance
+from paths import STATE_DIR
+from startup_tasks import startup_task_name, startup_is_enabled, remove_owned_startup_tasks, remove_owned_legacy_run_value
 from manager_process import (
     is_flask_running, start_flask_service, stop_flask_service,
     get_service_status, PID_FILE,
@@ -338,7 +340,7 @@ def _project_select_handler(path):
 
 
 STARTUP_VALUE_NAME = "AideLink"
-STARTUP_TASK_NAME = "AideLink"
+STARTUP_TASK_NAME = startup_task_name(BASE_DIR)
 
 
 def _startup_command():
@@ -349,16 +351,7 @@ def _startup_command():
 
 def _remove_legacy_startup_value():
     """Remove the old Run-key entry created by releases before task migration."""
-    try:
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            0,
-            winreg.KEY_SET_VALUE,
-        ) as key:
-            winreg.DeleteValue(key, STARTUP_VALUE_NAME)
-    except FileNotFoundError:
-        pass
+    remove_owned_legacy_run_value(BASE_DIR)
 
 
 def _run_schtasks(*args):
@@ -375,7 +368,7 @@ def _is_auto_start_enabled(_item=None):
     if os.name != "nt":
         return False
     try:
-        return _run_schtasks("/Query", "/TN", STARTUP_TASK_NAME).returncode == 0
+        return startup_is_enabled(BASE_DIR, run=_run_schtasks)
     except OSError:
         return False
 
@@ -391,11 +384,10 @@ def _set_auto_start(enabled):
             )
             if result.returncode != 0:
                 raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "创建登录任务失败")
+            remove_owned_startup_tasks(BASE_DIR, run=_run_schtasks, legacy_only=True)
             _remove_legacy_startup_value()
         else:
-            result = _run_schtasks("/Delete", "/TN", STARTUP_TASK_NAME, "/F")
-            if result.returncode != 0 and _is_auto_start_enabled():
-                raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "删除登录任务失败")
+            remove_owned_startup_tasks(BASE_DIR, run=_run_schtasks)
             _remove_legacy_startup_value()
         refresh_tray_menu()
     except Exception as e:
@@ -442,7 +434,7 @@ def get_device_list():
 
     # 兜底从本地配置文件读取，保证离线设备可见且可以点击连接
     try:
-        aliases_path = BASE_DIR / "state" / "device_aliases.json"
+        aliases_path = STATE_DIR / "device_aliases.json"
         if aliases_path.exists():
             with open(aliases_path, "r", encoding="utf-8") as f:
                 aliases = json.load(f)
@@ -532,7 +524,7 @@ def _try_adb_connect(ip, ips=None):
     known_port = None
     try:
         import json
-        aliases_path = BASE_DIR / "state" / "device_aliases.json"
+        aliases_path = STATE_DIR / "device_aliases.json"
         if aliases_path.exists():
             with open(aliases_path, "r", encoding="utf-8") as f:
                 aliases = json.load(f)

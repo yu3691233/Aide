@@ -8,7 +8,7 @@ from datetime import datetime
 
 from flask import jsonify, request
 
-from paths import BRIDGE_DIR as BASE_DIR
+from paths import DATA_DIR
 from .task_routes import task_bp
 from json_utils import safe_write_json
 
@@ -25,7 +25,7 @@ logger = logging.getLogger("manager")
 def api_tasks_merge_same_targets():
     """将多个同一目标位置且同一组件的待处理任务，合并到一起"""
     safe_load_tasks, _ = _import_manager_utils()
-    task_file = BASE_DIR / "task_context.json"
+    task_file = DATA_DIR / "task_context.json"
     task_data = safe_load_tasks(task_file)
     contexts = task_data.setdefault("contexts", {})
 
@@ -144,7 +144,7 @@ def api_commit_hook():
 
         from task_runtime import TaskRuntime
 
-        runtime = TaskRuntime(str(BASE_DIR))
+        runtime = TaskRuntime(str(DATA_DIR))
         ide_status = runtime.read_ide_status()
         completed = []
         for ide, status in ide_status.items():
@@ -185,7 +185,7 @@ def api_monitor_stuck():
     try:
         from task_runtime import TaskRuntime
 
-        runtime = TaskRuntime(str(BASE_DIR))
+        runtime = TaskRuntime(str(DATA_DIR))
         ide_status = runtime.read_ide_status()
         stuck_tasks = []
         for ide, status in ide_status.items():

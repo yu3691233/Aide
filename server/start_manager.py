@@ -20,6 +20,8 @@ import time
 import subprocess
 from pathlib import Path
 from manager_utils import kill_existing_processes
+from paths import MANAGER_PID_FILE
+from process_scope import is_aidelink_child
 
 # ============================================================
 # 常量
@@ -27,7 +29,7 @@ from manager_utils import kill_existing_processes
 BASE_DIR = Path(__file__).parent.resolve()
 MANAGER_SCRIPT = BASE_DIR / "manager.py"
 TRAY_SCRIPT = BASE_DIR / "tray_app.py"
-PID_FILE = BASE_DIR / "manager.pid"
+PID_FILE = MANAGER_PID_FILE
 MANAGER_PORT = 5001
 
 
@@ -54,7 +56,7 @@ def check_already_running():
         if proc.is_running():
             # 验证是否是 manager 进程
             cmdline = " ".join(proc.cmdline())
-            if "manager.py" in cmdline or "tray_app.py" in cmdline:
+            if is_aidelink_child(proc, BASE_DIR, {"manager.py", "tray_app.py", "manager_tray.py"}):
                 return True
             else:
                 # PID 被其他进程占用，清理

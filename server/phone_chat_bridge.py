@@ -31,7 +31,7 @@ if os.path.exists(_env_path):
                         os.environ[_k] = _v
     except Exception:
         pass
-from flask import Flask, request, jsonify, Response, send_from_directory, render_template
+from flask import Flask, request, jsonify, Response, send_from_directory, render_template, redirect
 from werkzeug.utils import secure_filename
 import gc
 # Werkzeug serving monkeypatch to prevent Windows socket abort OSError from spamming tracebacks
@@ -61,7 +61,7 @@ from notification_watcher import get_watcher
 import capture_window
 from routes import register_all_routes
 from json_utils import safe_read_json, safe_write_json, atomic_write_json
-from paths import BRIDGE_DIR, HISTORY_FILE, CLIPBOARD_FILE, IN_FILE, UPLOAD_FOLDER, SETTINGS_FILE, SCREEN_CONFIG_FILE
+from paths import BRIDGE_DIR, DATA_DIR, STATE_DIR, CONFIG_FILE, HISTORY_FILE, CLIPBOARD_FILE, IN_FILE, UPLOAD_FOLDER, SETTINGS_FILE, SCREEN_CONFIG_FILE
 from config import MINIMAX_API_KEY, MINIMAX_URL, SYSTEM_PROMPT, SETTINGS_SCHEMA, load_settings as _load_settings, save_settings as _save_settings, file_lock
 from frp_service import start_frp_client
 from mdns_service import register_mdns_service
@@ -72,19 +72,20 @@ app = Flask(__name__, template_folder=os.path.join(BRIDGE_DIR, "templates"))
 configure_upload_limits(app)
 register_all_routes(app)
 
-# 确保 adb-server 处于启动状态，彻底消除后续 adb 命令时因启动 daemon 产生终端黑框弹窗的问题
-try:
-    _cf = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    subprocess.run(["adb", "start-server"], capture_output=True, creationflags=_cf)
-except Exception:
-    pass
+if not os.environ.get("AIDELINK_TESTING"):
+    # 确保 adb-server 处于启动状态，彻底消除后续 adb 命令时因启动 daemon 产生终端黑框弹窗的问题
+    try:
+        _cf = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        subprocess.run(["adb", "start-server"], capture_output=True, creationflags=_cf)
+    except Exception:
+        pass
 
-print("[IDE-Scanner] Performing startup IDE scan...")
-try:
-    scanned = ide_scanner.scan_installed_ides()
-    print(f"[IDE-Scanner] Found {len(scanned)} installed IDE(s)")
-except Exception as e:
-    print(f"[IDE-Scanner] Scan failed: {e}")
+    print("[IDE-Scanner] Performing startup IDE scan...")
+    try:
+        scanned = ide_scanner.scan_installed_ides()
+        print(f"[IDE-Scanner] Found {len(scanned)} installed IDE(s)")
+    except Exception as e:
+        print(f"[IDE-Scanner] Scan failed: {e}")
 
 # OC Web 代理已迁移到 routes/oc_web_routes.py
 
@@ -95,28 +96,55 @@ from shared_runtime import runtime
 import time as _time
 from connected_devices import track_ip, update_device_alias, get_connected
 import connected_devices as _cd
-from pairing_auth import pair_device, require_pairing
+from pairing_auth import pair_device, require_pairing, is_local_admin_request, authenticated_device_id, get_pairing_devices_admin, approve_pairing_admin, reject_pairing_admin, revoke_pairing_admin
 
 @app.before_request
 def _track_device():
-    """记录访问服务器的设备 IP，自动更新设备别名"""
-    track_ip(request.remote_addr)
-    device_ip = request.headers.get("X-Device-IP", "").strip()
-    device_serial = request.headers.get("X-Device-Serial", "").strip()
-    if device_ip:
-        update_device_alias(device_ip, device_serial or None)
-    return require_pairing()
+    """先执行配对安全拦截；通过认证后仅对合法业务请求记录真实对端 IP 与设备"""
+    auth_resp = require_pairing()
+    if auth_resp is not None:
+        return auth_resp
+
+    if request.path.startswith("/api/") and not request.path.startswith("/api/pair"):
+        peer_ip = request.remote_addr
+        if peer_ip:
+            track_ip(peer_ip)
+            dev_id = authenticated_device_id()
+            if dev_id and not is_local_admin_request():
+                update_device_alias(peer_ip, dev_id)
+    return None
 
 
 @app.post("/api/pair")
 def pair_phone():
     return pair_device()
 
+
+@app.get("/api/pair/devices")
+def api_pair_devices():
+    return get_pairing_devices_admin()
+
+
+@app.post("/api/pair/approve")
+def api_pair_approve():
+    return approve_pairing_admin()
+
+
+@app.post("/api/pair/reject")
+def api_pair_reject():
+    return reject_pairing_admin()
+
+
+@app.post("/api/pair/revoke")
+def api_pair_revoke():
+    return revoke_pairing_admin()
+
 # /api/debug/connected 已迁移到 routes/misc_routes.py
 
-# 启动任务监控（Git hook + 文件监控 + 进程监控）
-from task_monitor import start_all_monitors
-start_all_monitors()
+if not os.environ.get("AIDELINK_TESTING"):
+    # 启动任务监控（Git hook + 文件监控 + 进程监控）
+    from task_monitor import start_all_monitors
+    start_all_monitors()
 
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
@@ -126,7 +154,9 @@ from shared_runtime import init_files, read_history, write_history, read_clipboa
 
 @app.route('/')
 def index():
-    """将 Web 控制面板直接挂载在 5000 端口服务"""
+    """将 Web 控制面板挂载在 5000 端口服务（非本机跳转移动端安全壳）"""
+    if not is_local_admin_request():
+        return redirect('/mobile/')
     return render_template("dashboard.html", mimo_workspace=os.environ.get("AIDELINK_WORKSPACE_DIR", str(BRIDGE_DIR)))
 
 def _normalize_owned_paths(value):
@@ -136,6 +166,8 @@ def _normalize_owned_paths(value):
 
 @app.route('/tasks.html', methods=['GET'])
 def tasks_page():
+    if not is_local_admin_request():
+        return redirect('/mobile/')
     return send_from_directory(os.path.join(BRIDGE_DIR, "static"), "tasks.html")
 
 
@@ -165,13 +197,17 @@ def tasks_page():
 
 
 if __name__ == '__main__':
+    host = os.environ.get("AIDELINK_FLASK_SERVICE_HOST", "127.0.0.1")
     port = int(os.environ.get("AIDELINK_FLASK_SERVICE_PORT", "5000"))
-    config_path = os.path.join(BRIDGE_DIR, 'config.json')
+    config_path = str(CONFIG_FILE) if os.path.exists(str(CONFIG_FILE)) else os.path.join(BRIDGE_DIR, 'config.json')
     if os.path.exists(config_path):
         try:
             cfg = safe_read_json(config_path, {})
-            if "AIDELINK_FLASK_SERVICE_PORT" not in os.environ:
-                port = cfg.get("flask_port", port) if isinstance(cfg, dict) else port
+            if isinstance(cfg, dict):
+                if "AIDELINK_FLASK_SERVICE_PORT" not in os.environ:
+                    port = cfg.get("flask_port", port)
+                if "AIDELINK_FLASK_SERVICE_HOST" not in os.environ:
+                    host = cfg.get("flask_host", host)
         except Exception:
             pass
             
@@ -198,8 +234,8 @@ if __name__ == '__main__':
         while True:
             try:
                 _time.sleep(15)  # 每 15 秒检查一次
-                ide_status_file = os.path.join(BRIDGE_DIR, "state", "ide_status.json")
-                tasks_file = os.path.join(BRIDGE_DIR, "state", "tasks.json")
+                ide_status_file = os.path.join(str(STATE_DIR), "ide_status.json")
+                tasks_file = os.path.join(str(STATE_DIR), "tasks.json")
                 if not os.path.exists(ide_status_file) or not os.path.exists(tasks_file):
                     continue
                 ide_status = safe_read_json(ide_status_file, {})
@@ -233,4 +269,4 @@ if __name__ == '__main__':
     threading.Thread(target=_cli_completion_loop, daemon=True, name="CLI-Completion-Check").start()
     print("[CLI-Check] Started background CLI completion checker", flush=True)
 
-    app.run(host='0.0.0.0', port=port, debug=False, threaded=True)
+    app.run(host=host, port=port, debug=False, threaded=True)

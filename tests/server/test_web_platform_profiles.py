@@ -8,6 +8,15 @@ sys.path.insert(0, str(SERVER_DIR))
 from web_platform_profiles import parse_prompt_element, profile_for_url
 
 
+def test_chatgpt_images_url_resolves_to_account_bound_chatgpt_profile():
+    profile = profile_for_url("https://chatgpt.com/images")
+
+    assert profile is not None
+    assert profile["id"] == "auto_chatgpt_com"
+    assert profile["prompt_selectors"][0] == "#prompt-textarea"
+    assert profile["harvest_defaults"]["mode"] == "manual"
+
+
 def test_gemini_url_resolves_to_gemini_platform():
     profile = profile_for_url("https://gemini.google.com/app")
 

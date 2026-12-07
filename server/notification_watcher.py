@@ -21,6 +21,7 @@ import xml.etree.ElementTree as ET
 from json_utils import safe_read_json, safe_write_json
 from datetime import datetime, timedelta
 from pathlib import Path
+from paths import DATA_DIR, STATE_DIR
 
 # 默认 IDE AUMID 映射表（可通过配置文件覆盖）
 # 注意：Trae 有多个系列（Trae Solo CN / Trae Solo / Trae 国际版），必须按系列区分到不同 ide_key，
@@ -111,9 +112,9 @@ def _get_wpndb_path():
         return None
     return Path(local_appdata) / "Microsoft" / "Windows" / "Notifications" / "wpndatabase.db"
 
-# 配置文件路径
-CONFIG_PATH = Path(__file__).parent / "notification_watcher_config.json"
-STATE_PATH = Path(__file__).parent / "notification_watcher_state.json"
+# 配置文件路径（安装版放在用户数据目录）
+CONFIG_PATH = DATA_DIR / "notification_watcher_config.json"
+STATE_PATH = DATA_DIR / "notification_watcher_state.json"
 
 
 def _load_config():
@@ -386,8 +387,8 @@ class NotificationWatcher:
         try:
             import os
             from pathlib import Path
-            base_dir = Path(__file__).parent
-            ide_status_file = base_dir / "state" / "ide_status.json"
+            base_dir = DATA_DIR
+            ide_status_file = STATE_DIR / "ide_status.json"
             ide_status = safe_read_json(ide_status_file, default={})
             if not ide_status:
                 return
@@ -421,7 +422,7 @@ class NotificationWatcher:
             import os
             from pathlib import Path
             from task_runtime import TaskRuntime
-            base_dir = Path(__file__).parent
+            base_dir = DATA_DIR
             rt = TaskRuntime(str(base_dir))
             ide_status = rt.read_ide_status()
             tasks = rt.read_tasks()
@@ -455,7 +456,7 @@ class NotificationWatcher:
         import requests
         from pathlib import Path
         from task_runtime import TaskRuntime
-        base_dir = Path(__file__).parent
+        base_dir = DATA_DIR
         
         # 获取当前运行的任务状态
         rt = TaskRuntime(str(base_dir))

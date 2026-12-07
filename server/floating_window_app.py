@@ -18,6 +18,9 @@ from urllib.request import Request, urlopen
 
 from floating_icons import IconFactory
 from floating_window_geometry import compute_window_geometry
+from paths import STATE_DIR, BRIDGE_DIR
+from data_paths import profile_id
+from floating_ipc import decode_signal, send_signal, signal_port
 
 import io
 
@@ -339,7 +342,7 @@ def _install_window_exception_logger():
     if os.name != "nt":
         return
     try:
-        log_path = _P(__file__).resolve().parent / "state" / "_fw_err.log"
+        log_path = _P(STATE_DIR) / "_fw_err.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.FileHandler(log_path, encoding="utf-8")
         handler.setLevel(logging.ERROR)
@@ -383,10 +386,10 @@ def _fetch_monitors():
     return monitors, None
 BRIDGE_URL = os.environ.get("AIDELINK_BRIDGE_URL", "http://127.0.0.1:5000")
 BOOTSTRAP_URL = f"{BRIDGE_URL.rstrip('/')}/api/floating-window/bootstrap"
-WINDOW_MUTEX_NAME = "Local\\AideLinkFloatingWindow"
+WINDOW_MUTEX_NAME = "Local\\AideLinkFloatingWindow_" + profile_id(BRIDGE_DIR)
 WINDOW_TITLE_FALLBACK = "暂无项目"
 WINDOW_WIDTH = 370
-SHOW_SIGNAL_PORT = int(os.environ.get("AIDELINK_FLOATING_WINDOW_PORT", "51231"))
+SHOW_SIGNAL_PORT = signal_port(BRIDGE_DIR)
 VISIBLE_TASK_ACTIONS = ("copy", "view", "more")
 DEFAULT_QUICK_REPLIES = ("继续", "安装到手机", "升级版本号并提交git")
 DEFAULT_COLLAPSED_GROUPS = frozenset({"待测试", "已完成"})
@@ -412,11 +415,11 @@ PROMPT_CATEGORY_TO_CLASSIFICATION_TYPE = {
     "ui": "optimization",
     "bug": "bug_fix",
 }
-QUICK_REPLIES_FILE = Path(__file__).resolve().parent / "state" / "floating_quick_replies.json"
-WINDOW_STATE_FILE = Path(__file__).resolve().parent / "state" / "floating_window_state.json"
-WEB_TARGETS_STATE_FILE = Path(__file__).resolve().parent / "state" / "web_targets.json"
+QUICK_REPLIES_FILE = STATE_DIR / "floating_quick_replies.json"
+WINDOW_STATE_FILE = STATE_DIR / "floating_window_state.json"
+WEB_TARGETS_STATE_FILE = STATE_DIR / "web_targets.json"
 # 记录浮窗启动时获取 Codex 额度的时间戳，10 分钟内重启不重复获取。
-QUOTA_LAST_FETCH_FILE = Path(__file__).resolve().parent / "state" / "floating_window_quota_last_fetch.json"
+QUOTA_LAST_FETCH_FILE = STATE_DIR / "floating_window_quota_last_fetch.json"
 QUOTA_STARTUP_FETCH_INTERVAL = 600
 # 选中 Codex 时浮窗顶部额度条定时刷新间隔（秒）。
 QUOTA_REFRESH_INTERVAL = 300
@@ -8093,16 +8096,19 @@ class FloatingWindowApp:
                 while True:
                     conn, _addr = server.accept()
                     with conn:
-                        data = conn.recv(32)
-                        command = data.strip()
-                        if command == b"close":
+                        conn.settimeout(1)
+                        try:
+                            command = decode_signal(BRIDGE_DIR, conn.recv(128))
+                        except OSError:
+                            continue
+                        if command == "close":
                             self._post_ui(self.close)
                             return
-                        if command == b"activate":
+                        if command == "activate":
                             self._post_ui(self.activate)
-                        if command == b"activate_focus":
+                        if command == "activate_focus":
                             self._post_ui(self.activate_focus)
-                        if command == b"reload_web_targets":
+                        if command == "reload_web_targets":
                             self._post_ui(self.reload_web_targets)
             except OSError:
                 return
@@ -8144,12 +8150,7 @@ def open_floating_window():
 
 
 def send_window_signal(command="activate", timeout=0.5):
-    try:
-        with socket.create_connection(("127.0.0.1", SHOW_SIGNAL_PORT), timeout=timeout) as client:
-            client.sendall(command.encode("ascii"))
-        return True
-    except OSError:
-        return False
+    return send_signal(BRIDGE_DIR, command, timeout, port=SHOW_SIGNAL_PORT)
 
 
 def close_floating_window(timeout=0.5):

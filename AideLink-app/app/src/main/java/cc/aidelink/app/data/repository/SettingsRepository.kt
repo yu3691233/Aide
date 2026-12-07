@@ -72,6 +72,10 @@ class SettingsRepository @Inject constructor(
         private fun monitorEnabledKey(target: String) =
             booleanPreferencesKey(MONITOR_ENABLED_PREFIX + target)
 
+        private const val AUTO_CALIBRATE_PROMPTED_PREFIX = "aidelink_auto_calibrate_prompted_"
+        private fun autoCalibratePromptedKey(target: String) =
+            booleanPreferencesKey(AUTO_CALIBRATE_PROMPTED_PREFIX + target.trim().lowercase())
+
         /** SharedPreferences key for desktop IDE list (multi-select) */
         private const val DESKTOP_IDE_LIST_PREFS = "desktop_ide_list_prefs"
         private const val DESKTOP_IDE_SINGLE_PREFS = "desktop_ide_single_prefs"
@@ -146,6 +150,13 @@ class SettingsRepository @Inject constructor(
 
     suspend fun setMonitorEnabled(target: String, enabled: Boolean) {
         dataStore.edit { it[monitorEnabledKey(target)] = enabled }
+    }
+
+    suspend fun hasAutoCalibratedPrompted(target: String): Boolean =
+        dataStore.data.first()[autoCalibratePromptedKey(target)] ?: false
+
+    suspend fun markAutoCalibratedPrompted(target: String) {
+        dataStore.edit { it[autoCalibratePromptedKey(target)] = true }
     }
 
     // ── Aide Model ──────────────────────────────────

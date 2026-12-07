@@ -2,20 +2,26 @@ import os
 import json
 import shutil
 import subprocess
-from paths import BRIDGE_DIR, CONFIG_FILE
+from paths import BRIDGE_DIR, DATA_DIR, CONFIG_FILE
 from json_utils import safe_read_json
 
 _frp_proc = None
 _frp_log_file = None
+
+# 生成的 frpc 配置与日志属于运行数据，安装版放在用户数据目录；
+# frpc 可执行文件本身仍然留在程序目录。
+FRP_CONFIG_NAMES = ("frpc_run.toml", "frpc_run.ini")
 
 
 def _find_running_frp_process():
     try:
         import psutil
 
+        # 安装版生成在数据目录；旧版本可能仍用程序目录，这里一并识别。
         aidelink_configs = tuple(
-            os.path.normcase(os.path.abspath(os.path.join(str(BRIDGE_DIR), name)))
-            for name in ("frpc_run.toml", "frpc_run.ini")
+            os.path.normcase(os.path.abspath(os.path.join(str(root), name)))
+            for root in (DATA_DIR, BRIDGE_DIR)
+            for name in FRP_CONFIG_NAMES
         )
         for proc in psutil.process_iter(attrs=["pid", "name", "cmdline"]):
             try:
@@ -111,7 +117,7 @@ def start_frp_client(force=False):
 
         print(f"[FRP] Starting frpc client using {frpc_bin}...", flush=True)
 
-        cmd = [frpc_bin, "-c", os.path.join(BRIDGE_DIR, "frpc_run.toml")]
+        cmd = [frpc_bin, "-c", os.path.join(str(DATA_DIR), "frpc_run.toml")]
         try:
             ver_output = subprocess.check_output(
                 [frpc_bin, "-v"],
@@ -121,11 +127,11 @@ def start_frp_client(force=False):
             ).decode().strip()
             print(f"[FRP] Detected frpc version: {ver_output}", flush=True)
             if any(ver_output.startswith(v) for v in ["0.4", "0.3", "0.2", "0.50", "0.51"]):
-                cmd = [frpc_bin, "-c", os.path.join(BRIDGE_DIR, "frpc_run.ini")]
+                cmd = [frpc_bin, "-c", os.path.join(str(DATA_DIR), "frpc_run.ini")]
         except Exception as e:
             print(f"[FRP] Version check failed: {e}, defaulting to TOML configuration.", flush=True)
 
-        log_path = os.path.join(BRIDGE_DIR, "frpc_run.log")
+        log_path = os.path.join(str(DATA_DIR), "frpc_run.log")
         try:
             if os.path.exists(log_path) and os.path.getsize(log_path) > 5 * 1024 * 1024:
                 bak_path = log_path + ".bak"
@@ -138,7 +144,7 @@ def start_frp_client(force=False):
         _frp_log_file = open(log_path, "a", encoding="utf-8")
         _frp_proc = subprocess.Popen(
             cmd,
-            cwd=BRIDGE_DIR,
+            cwd=str(DATA_DIR),
             stdout=_frp_log_file,
             stderr=_frp_log_file,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
@@ -193,7 +199,7 @@ def _download_frpc(frpc_exe_path):
         "https://mirror.ghproxy.com/https://github.com/fatedier/frp/releases/download/v0.54.0/frp_0.54.0_windows_amd64.zip",
         "https://github.com/fatedier/frp/releases/download/v0.54.0/frp_0.54.0_windows_amd64.zip"
     ]
-    zip_path = os.path.join(BRIDGE_DIR, "frp.zip")
+    zip_path = os.path.join(str(DATA_DIR), "frp.zip")
     for url in download_urls:
         try:
             print(f"[FRP] Downloading from {url}...", flush=True)
@@ -286,9 +292,10 @@ def _write_frp_configs(proxies, server_addr, server_port, token):
     toml_content = f'serverAddr = "{server_addr}"\nserverPort = {server_port}\nauth.method = "token"\nauth.token = "{token}"\n\n{proxy_toml}\n'
     ini_content = f'[common]\nserver_addr = {server_addr}\nserver_port = {server_port}\ntoken = {token}\n\n{proxy_ini}\n'
 
-    with open(os.path.join(BRIDGE_DIR, "frpc_run.toml"), "w", encoding="utf-8") as f:
+    os.makedirs(str(DATA_DIR), exist_ok=True)
+    with open(os.path.join(str(DATA_DIR), "frpc_run.toml"), "w", encoding="utf-8") as f:
         f.write(toml_content)
-    with open(os.path.join(BRIDGE_DIR, "frpc_run.ini"), "w", encoding="utf-8") as f:
+    with open(os.path.join(str(DATA_DIR), "frpc_run.ini"), "w", encoding="utf-8") as f:
         f.write(ini_content)
 
 

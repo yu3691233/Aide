@@ -6,7 +6,9 @@ import subprocess
 import logging
 import psutil
 from pathlib import Path
-from paths import BRIDGE_DIR as BASE_DIR, LOG_FILE
+from paths import BRIDGE_DIR as BASE_DIR, LOG_FILE, MANAGER_PID_FILE
+from process_scope import is_aidelink_child
+from defaults import DEFAULT_FLASK_SERVICE_PORT
 
 logger = logging.getLogger('manager')
 
@@ -14,10 +16,10 @@ logger = logging.getLogger('manager')
 # 全局常量
 # ============================================================
 FLASK_SERVICE_SCRIPT = "phone_chat_bridge.py"
-FLASK_SERVICE_PORT = 5000
+FLASK_SERVICE_PORT = DEFAULT_FLASK_SERVICE_PORT
 WATCHDOG_SCRIPT = "bridge_watchdog.py"
 MANAGER_PORT = 5001
-PID_FILE = BASE_DIR / "manager.pid"
+PID_FILE = MANAGER_PID_FILE
 
 # ============================================================
 # 进程管理辅助函数
@@ -31,7 +33,7 @@ def get_flask_process():
     for proc in psutil.process_iter(attrs=["pid", "name", "cmdline"]):
         try:
             cmdline = proc.info.get("cmdline") or []
-            if any(FLASK_SERVICE_SCRIPT in part for part in cmdline):
+            if is_aidelink_child(proc, BASE_DIR, {FLASK_SERVICE_SCRIPT}):
                 return psutil.Process(proc.info["pid"])
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -44,7 +46,7 @@ def get_watchdog_process():
         try:
             cmdline = proc.info.get("cmdline") or []
             cmd_str = " ".join(cmdline).lower()
-            if "bridge_watchdog.py" in cmd_str:
+            if is_aidelink_child(proc, BASE_DIR, {WATCHDOG_SCRIPT}):
                 return psutil.Process(proc.info["pid"])
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue

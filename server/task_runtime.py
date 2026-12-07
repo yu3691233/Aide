@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 
 from event_bus import bus
 from json_utils import safe_read_json, safe_write_json
-from paths import PROJECT_ROOT
+from paths import BRIDGE_DIR, DATA_DIR, PROJECT_ROOT
 
 
 TASK_TIMEOUT_SECONDS = 15 * 60
@@ -206,6 +206,7 @@ class TaskRuntime:
     _state_locks = {}
 
     def __init__(self, base_dir):
+        base_dir = self._resolve_base_dir(base_dir)
         self.base_dir = base_dir
         self.state_dir = os.path.join(base_dir, "state")
         self.queues_dir = os.path.join(base_dir, "queues")
@@ -220,6 +221,25 @@ class TaskRuntime:
         # 迁移旧版 task_context.json 到统一状态机
         self.migrate_from_task_context()
         self._ensure_timeout_scanner()
+
+    @staticmethod
+    def _resolve_base_dir(base_dir):
+        """把默认桥接目录重定向到安装版的数据目录。
+
+        安装版把运行状态放在当前用户的数据目录（paths.DATA_DIR），源码目录下
+        DATA_DIR 与 BRIDGE_DIR 相同，因此行为不变。显式传入的临时目录（测试
+        隔离用）保持原样，不做任何重定向。
+        """
+        if DATA_DIR == BRIDGE_DIR:
+            return base_dir
+        try:
+            given = os.path.normcase(os.path.realpath(os.path.abspath(str(base_dir))))
+            bridge = os.path.normcase(os.path.realpath(os.path.abspath(str(BRIDGE_DIR))))
+        except Exception:
+            return base_dir
+        if given != bridge:
+            return base_dir
+        return str(DATA_DIR)
 
     @classmethod
     def _get_state_lock(cls, base_dir):
@@ -257,6 +277,9 @@ class TaskRuntime:
         from config import load_settings
         settings = load_settings()
         project_dir = settings.get("project_dir", "")
+        return self._tasks_file_for_project(project_dir)
+
+    def _tasks_file_for_project(self, project_dir):
         if project_dir and os.path.isdir(project_dir):
             import hashlib
             h = hashlib.md5(os.path.normpath(project_dir).lower().encode('utf-8')).hexdigest()[:8]
@@ -443,9 +466,34 @@ class TaskRuntime:
         priority="medium",
         metadata=None,
         app_version=None,
+        project=None,
+        client_request_id=None,
     ):
         with self._lock:
+            # Mobile imports pin the storage path and project throughout the write.
+            # They remain unassigned drafts; a retry returns the existing receipt.
+            import_file = self._tasks_file_for_project(project) if project is not None else None
+            import_tasks = None
+            if import_file:
+                try:
+                    with open(import_file, "r", encoding="utf-8") as stream:
+                        import_tasks = json.load(stream)
+                    if not isinstance(import_tasks, list) or not all(isinstance(item, dict) for item in import_tasks):
+                        raise ValueError("invalid task storage")
+                except (OSError, ValueError) as error:
+                    raise OSError("电脑任务存储读取失败，请保留本机任务并检查存储") from error
+            if client_request_id:
+                if import_file is None or target_ide:
+                    raise ValueError("离线同步只能创建未派发草稿")
+                for previous in import_tasks:
+                    previous_meta = previous.get("metadata") or {}
+                    if previous_meta.get("mobile_import_id") == client_request_id:
+                        if previous_meta.get("mobile_import_hash") != (metadata or {}).get("mobile_import_hash"):
+                            raise ValueError("同一同步编号的内容已变化，请保留原记录")
+                        return previous
             task_id = self.new_task_id()
+            if client_request_id:
+                task_id = f"mobile-{client_request_id}"
             normalized_target = target_ide if target_ide in SUPPORTED_IDES else None
             status = "queued" if normalized_target else "draft"
             git_version = _detect_git_version()
@@ -456,7 +504,7 @@ class TaskRuntime:
                 "text": text,
                 "source": source,
                 "target_ide": normalized_target,
-                "project": self._get_current_project(),
+                "project": project if project is not None else self._get_current_project(),
                 "status": status,
                 "priority": priority,
                 "image": image,
@@ -475,9 +523,13 @@ class TaskRuntime:
                 "completed_at": None,
                 "retry_count": 0,
             }
-            tasks = self.read_tasks()
+            tasks = import_tasks if import_file else self.read_tasks()
             tasks.append(task)
-            self.write_tasks(tasks)
+            if import_file:
+                if not safe_write_json(import_file, tasks):
+                    raise OSError("电脑任务保存失败，请保留本机任务后重试")
+            else:
+                self.write_tasks(tasks)
             if normalized_target:
                 self.append_queue_event(normalized_target, "queued", {"task_id": task_id})
             bus.publish("task.created", {

@@ -26,6 +26,8 @@ import threading
 from pystray import Icon, MenuItem, Menu
 from PIL import Image, ImageDraw
 from manager_utils import acquire_tray_single_instance
+from paths import MANAGER_PID_FILE, LOG_FILE, STATE_DIR, SETTINGS_FILE
+from process_scope import is_aidelink_child
 
 # ============================================================
 # 全局常量
@@ -34,8 +36,7 @@ BASE_DIR = Path(__file__).parent.resolve()
 FLASK_SERVICE_NAME = "phone_chat_bridge.py"
 FLASK_SERVICE_PORT = 5000
 MANAGER_PORT = 5001
-PID_FILE = BASE_DIR / "manager.pid"
-LOG_FILE = BASE_DIR / "flask_new.log"
+PID_FILE = MANAGER_PID_FILE
 
 # ============================================================
 # 日志配置
@@ -57,7 +58,7 @@ def get_flask_process():
     for proc in psutil.process_iter(attrs=["pid", "name", "cmdline"]):
         try:
             cmdline = proc.info.get("cmdline") or []
-            if any(FLASK_SERVICE_NAME in part for part in cmdline):
+            if is_aidelink_child(proc, BASE_DIR, {FLASK_SERVICE_NAME}):
                 return psutil.Process(proc.info["pid"])
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -86,7 +87,7 @@ def get_status_text():
 
 def _get_current_project():
     """获取当前目标项目名称"""
-    settings_file = BASE_DIR / "aidelink_settings.json"
+    settings_file = SETTINGS_FILE
     settings = safe_read_json(settings_file, {})
     if isinstance(settings, dict):
         cp = settings.get("current_project", "")
@@ -100,7 +101,7 @@ def _get_current_project():
 
 def _load_settings_tray():
     """读取设置"""
-    settings_file = BASE_DIR / "aidelink_settings.json"
+    settings_file = SETTINGS_FILE
     data = safe_read_json(settings_file, {})
     return data if isinstance(data, dict) else {}
 
@@ -108,7 +109,7 @@ def _load_settings_tray():
 def _save_settings_tray(data):
     """保存设置"""
     from json_utils import atomic_write_json
-    settings_file = BASE_DIR / "aidelink_settings.json"
+    settings_file = SETTINGS_FILE
     atomic_write_json(settings_file, data)
 
 
@@ -161,7 +162,7 @@ def _browse_folder_tray():
 def _get_tasks_file():
     """获取当前项目的任务文件（按项目隔离）"""
     try:
-        settings_file = BASE_DIR / "aidelink_settings.json"
+        settings_file = SETTINGS_FILE
         settings = safe_read_json(settings_file, {})
         if not isinstance(settings, dict):
             settings = {}
@@ -172,13 +173,13 @@ def _get_tasks_file():
             import hashlib
             h = hashlib.md5(os.path.normcase(os.path.normpath(project_dir)).encode('utf-8')).hexdigest()[:8]
             folder = "".join(c for c in os.path.basename(project_dir) if c.isalnum()) or "proj"
-            state_dir = BASE_DIR / "state"
+            state_dir = STATE_DIR
             f = state_dir / f"tasks_{folder}_{h}.json"
             if f.exists():
                 return f
     except Exception:
         pass
-    return BASE_DIR / "state" / "tasks.json"
+    return STATE_DIR / "tasks.json"
 
 
 def get_active_tasks_count():

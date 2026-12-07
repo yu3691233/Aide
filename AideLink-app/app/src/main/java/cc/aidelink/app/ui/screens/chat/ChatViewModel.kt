@@ -230,6 +230,10 @@ class AideLinkChatViewModel @Inject constructor(
 
         val inputPoint: InputPoint? = null,
 
+        val autoCalibrating: Boolean = false,
+
+        val autoCalibrateHint: String? = null,
+
         val monitorCropMode: Boolean = true,
 
         val showLiveMonitorDialog: Boolean = false,
@@ -412,6 +416,26 @@ class AideLinkChatViewModel @Inject constructor(
 
     private var monitorJob: Job? = null
 
+    private val autoPromptedUncalibratedTargets = mutableSetOf<String>()
+
+    private fun isUncalibrated(calibWidth: Int, calibHeight: Int): Boolean =
+        calibWidth <= 0 && calibHeight <= 0
+
+    private fun maybePromptAutoCalibration(targetKey: String, calibWidth: Int, calibHeight: Int) {
+        val normKey = targetKey.trim().lowercase()
+        if (normKey.isEmpty() || !isUncalibrated(calibWidth, calibHeight)) return
+        if (!autoPromptedUncalibratedTargets.add(normKey)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            // 若历史已持久化引导过该 IDE，不再重复弹出（防止保存失败或主动跳过时死循环）
+            val alreadyPrompted = runCatching { settingsRepository.hasAutoCalibratedPrompted(normKey) }.getOrDefault(false)
+            if (alreadyPrompted) return@launch
+            runCatching { settingsRepository.markAutoCalibratedPrompted(normKey) }
+            withContext(Dispatchers.Main) {
+                setShowLiveMonitorDialog(true, autoCalibrateOnOpen = true)
+            }
+        }
+    }
+
     private var lastScreenshotHash: Long = 0L
 
     private var consecutiveNoChangeCount: Int = 0
@@ -574,6 +598,8 @@ class AideLinkChatViewModel @Inject constructor(
             if (_state.value.monitorActive) {
 
                 startMonitorPolling()
+
+                maybePromptAutoCalibration(targetEnum.key, _state.value.calibWidth, _state.value.calibHeight)
 
             }
 
@@ -840,8 +866,18 @@ class AideLinkChatViewModel @Inject constructor(
 
                         dialogPosition = activeConfig.dialog_position,
 
+                        focusInputEnabled = activeConfig.focus_input_enabled,
+
+                        inputPoint = activeConfig.input_region,
+
                     )
 
+                    if (enabled) {
+                        maybePromptAutoCalibration(target.key, activeConfig.calib_width, activeConfig.calib_height)
+                    }
+
+                } else if (enabled) {
+                    maybePromptAutoCalibration(target.key, 0, 0)
                 }
 
             }
@@ -1481,6 +1517,9 @@ class AideLinkChatViewModel @Inject constructor(
 
             wakeMonitor()
 
+            val cur = _state.value
+            maybePromptAutoCalibration(target.key, cur.calibWidth, cur.calibHeight)
+
         } else {
 
             _state.value = _state.value.copy(monitorSleeping = false)
@@ -1927,7 +1966,7 @@ class AideLinkChatViewModel @Inject constructor(
         setShowLiveMonitorDialog(true)
     }
 
-    fun setShowLiveMonitorDialog(show: Boolean) {
+    fun setShowLiveMonitorDialog(show: Boolean, autoCalibrateOnOpen: Boolean = false) {
 
         if (show) {
 
@@ -1943,7 +1982,9 @@ class AideLinkChatViewModel @Inject constructor(
 
                 manualMonitorOverride = false,
 
-                windowFound = true
+                windowFound = true,
+
+                autoCalibrateHint = null
 
             )
 
@@ -2033,6 +2074,10 @@ class AideLinkChatViewModel @Inject constructor(
                                 windowFound = winFound
 
                             )
+
+                            if (autoCalibrateOnOpen) {
+                                autoCalibrateWidthAndInput()
+                            }
 
                         }
 
@@ -3465,6 +3510,83 @@ class AideLinkChatViewModel @Inject constructor(
 
     fun setFocusInputEnabled(enabled: Boolean) {
         _state.value = _state.value.copy(focusInputEnabled = enabled)
+    }
+
+    fun autoCalibrateWidthAndInput() {
+        val snapshot = _state.value
+        if (snapshot.autoCalibrating) return
+        val targetKey = snapshot.target.key
+        _state.value = snapshot.copy(autoCalibrating = true, autoCalibrateHint = null)
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val resp = bridgeApi.autoSuggestCalibration(targetKey, mode = "both")
+                if (resp == null || !resp.ok) {
+                    _state.value = _state.value.copy(
+                        autoCalibrating = false,
+                        autoCalibrateHint = resp?.error ?: "自动识别失败，请手动调整",
+                    )
+                    return@launch
+                }
+
+                val cur = _state.value
+                val origW = if (cur.originalImageWidth > 0) cur.originalImageWidth else resp.client_width
+                val scaleX = if (resp.client_width > 0 && origW > 0) {
+                    origW.toFloat() / resp.client_width.toFloat()
+                } else {
+                    1f
+                }
+
+                var nextLeft = cur.cropLeft
+                var nextRight = cur.cropRight
+                var nextDialogPos = cur.dialogPosition
+                var widthUpdated = false
+
+                val dialog = resp.dialog
+                if (dialog != null && dialog.left != null && dialog.right != null && dialog.source != "none") {
+                    val l = (dialog.left * scaleX).toInt().coerceAtLeast(0)
+                    val r = (dialog.right * scaleX).toInt().coerceAtLeast(0)
+                    if (origW <= 0 || l + r < origW - 20) {
+                        nextLeft = l
+                        nextRight = r
+                        widthUpdated = true
+                        dialog.dialog_position?.let { nextDialogPos = it }
+                    }
+                }
+
+                var nextInputPoint = cur.inputPoint
+                var nextFocusEnabled = cur.focusInputEnabled
+                var inputUpdated = false
+
+                val inputSug = resp.input_box
+                if (inputSug?.input_region != null && inputSug.source != "none") {
+                    nextInputPoint = inputSug.input_region
+                    nextFocusEnabled = true
+                    inputUpdated = true
+                }
+
+                val hint = when {
+                    widthUpdated && inputUpdated -> "已按输入框自动定宽并校准输入框，请点「应用裁剪」保存"
+                    widthUpdated -> "已自动定宽，未识别到输入框请手动点选"
+                    inputUpdated -> "已校准输入框位置，左右边距请微调"
+                    else -> "未能识别输入框，请手动调整"
+                }
+
+                _state.value = _state.value.copy(
+                    cropLeft = nextLeft,
+                    cropRight = nextRight,
+                    dialogPosition = nextDialogPos,
+                    inputPoint = nextInputPoint,
+                    focusInputEnabled = nextFocusEnabled,
+                    autoCalibrating = false,
+                    autoCalibrateHint = hint,
+                )
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    autoCalibrating = false,
+                    autoCalibrateHint = "自动识别异常: ${e.message ?: "未知错误"}",
+                )
+            }
+        }
     }
 
     fun createOfflineTaskFromInput() {

@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import time
-from pathlib import Path
 from typing import Any, Dict
 
 from flask import Blueprint, jsonify, request
 
 from json_utils import safe_read_json, safe_write_json
+from paths import STATE_DIR
 from web_platform_profiles import PLATFORM_PROFILES
 
 
 web_platform_rule_bp = Blueprint("web_platform_rules", __name__)
-PLATFORM_RULES_FILE = Path(__file__).parent.parent / "state" / "web_platform_rules.json"
+PLATFORM_RULES_FILE = STATE_DIR / "web_platform_rules.json"
 ALLOWED_MODES = {"download_directory", "video_src", "download_button", "network_resource", "manual"}
 ALLOWED_URL_ATTRIBUTES = {"currentSrc", "src", "href"}
 ALLOWED_FETCH_MODES = {"server", "browser_download"}

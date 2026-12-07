@@ -11,6 +11,8 @@ import threading
 
 BRIDGE_DIR = os.path.dirname(os.path.abspath(__file__))
 BRIDGE_SCRIPT = os.path.join(BRIDGE_DIR, "phone_chat_bridge.py")
+# 日志属于运行数据，安装版写在用户数据目录而不是程序目录。
+from paths import LOG_FILE as BRIDGE_LOG_FILE
 
 # ── 内存阈值配置 ──
 MEMORY_WARN_MB = 800
@@ -23,7 +25,7 @@ try:
         import ctypes
         ctypes.windll.kernel32.SetConsoleTitleW("aidelink-watchdog-service")
         
-    log_path = os.path.join(BRIDGE_DIR, "flask_new.log")
+    log_path = str(BRIDGE_LOG_FILE)
     # 限制日志大小，超过 5MB 则重命名备份
     try:
         if os.path.exists(log_path) and os.path.getsize(log_path) > 5 * 1024 * 1024:
@@ -42,7 +44,7 @@ except Exception:
 
 # 打开供子进程输出使用的日志文件
 try:
-    log_path = os.path.join(BRIDGE_DIR, "flask_new.log")
+    log_path = str(BRIDGE_LOG_FILE)
     bridge_log = open(log_path, "a", encoding="utf-8")
 except Exception:
     bridge_log = subprocess.DEVNULL

@@ -1,11 +1,8 @@
 import sys
-from pathlib import Path
 from flask import Blueprint, request, jsonify
+from paths import PHONE_LOG_FILE
 
 log_bp = Blueprint('logs', __name__)
-
-BASE_DIR = Path(__file__).parent.parent
-
 
 @log_bp.route("/api/logs")
 def api_logs():
@@ -29,7 +26,7 @@ def api_logs_clear():
     from manager_utils import LOG_FILE
     data = request.get_json(force=True) if request.data else {}
     log_type = data.get("type", "desktop")
-    file_to_clear = BASE_DIR / "phone_app.log" if log_type == "phone" else LOG_FILE
+    file_to_clear = PHONE_LOG_FILE if log_type == "phone" else LOG_FILE
 
     try:
         with open(file_to_clear, "w", encoding="utf-8") as f:

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 
@@ -7,6 +8,62 @@ _ADB_DEFAULT_PATH = os.environ.get("AIDELINK_ADB_PATH", "")
 ADB_PATH = _ADB_DEFAULT_PATH if _ADB_DEFAULT_PATH and os.path.exists(_ADB_DEFAULT_PATH) else "adb"
 
 _POPEN_FLAGS = {"creationflags": 0x08000000} if sys.platform == "win32" else {}
+
+# 仅做路径判定，不启动 adb、不执行 adb 子命令。
+_ADB_EXECUTABLE_SUFFIXES = (".exe", ".bat", ".cmd", ".com")
+
+
+def _is_executable_file(path):
+    """判断一个路径是否是可执行的 adb 程序（只读文件属性，不执行）。"""
+    if not path:
+        return False
+    try:
+        if not os.path.isfile(path):
+            return False
+    except OSError:
+        return False
+    if os.name == "nt":
+        return os.path.splitext(path)[1].lower() in _ADB_EXECUTABLE_SUFFIXES
+    return os.access(path, os.X_OK)
+
+
+def resolve_adb_path():
+    """定位 adb 可执行文件，返回 (路径, 来源)。
+
+    来源取值：custom（AIDELINK_ADB_PATH 指定且存在）、path（PATH 中找到）、
+    missing（未找到）。不联网、不下载、不执行任何 adb 命令。
+    """
+    custom = (os.environ.get("AIDELINK_ADB_PATH") or "").strip()
+    if custom and _is_executable_file(custom):
+        return custom, "custom"
+    found = shutil.which("adb")
+    if found and _is_executable_file(found):
+        return found, "path"
+    return "", "missing"
+
+
+def adb_available():
+    """本机是否存在可用的 adb。纯路径判定，不启动 adb 服务。"""
+    return bool(resolve_adb_path()[0])
+
+
+def get_adb_status():
+    """给界面用的 ADB 依赖说明。
+
+    只返回布尔状态、来源标记和一段简短说明，不包含本机路径、内网地址或密钥。
+    """
+    path, source = resolve_adb_path()
+    if path:
+        return {
+            "available": True,
+            "source": source,
+            "detail": "已检测到 ADB 工具；无线调试、启动 App 与 APK 安装仍需设备连接及授权。手机网页与普通 App 的局域网连接不依赖 ADB。",
+        }
+    return {
+        "available": False,
+        "source": source,
+        "detail": "未检测到 ADB 工具：无线调试、启动 App 与 APK 安装不可用；手机网页与普通 App 的局域网连接仍可正常使用。",
+    }
 
 
 def get_local_ip():

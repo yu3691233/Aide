@@ -8,26 +8,31 @@
 > - 技术债统一维护到 `TECH_DEBT.md`。
 > - 长篇变更日志、历史过程和审计细节不再继续追加到本文件。
 >
-> 最近整理：2026-07-24，完成 TECH_DEBT.md P0/P1/P2/P3 复核与 PROGRESS.md 进行中任务同步（Codex）。
+> 最近整理：2026-10-05，补齐单条任务查询与测试覆盖，修复扩展启动路径和目标标记，同步回归结果与文档入口。
 
 ---
 
 ## 1. 当前项目状态
 
-AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成：
+### 公开发布准备（2026-10-25，尚未发布）
+
+本轮正在补齐安全接入、安装版独立数据目录、保留数据卸载、按安装识别进程、私有附件及可重复构建。新建首次使用检查、可选 ADB 提示和公开贡献 / 安全说明。实施范围与未完成验收统一见 [公开发布计划](docs/release/PUBLIC_RELEASE_PLAN.md)。此前 1.0.16 的本机安装结果不能替代当前改动的构建和验收。
+
+AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，包含以下模块：
 
 | 模块 | 当前状态 | 说明 |
 |---|---|---|
 | Android 客户端 | ✅ 可用，持续重构中 | Kotlin + Compose，通过局域网 / FRP 连接 PC 服务 |
+| 手机 Web / PWA | ✅ 五批实施与剩余能力核对完成 | 任务闭环 / 多选批量操作、输入工具 / 本机随记、IDE / 裁剪与电脑屏幕控制；新增自定义快捷回复、手机显示设置、原项目离线任务手动同步与重试去重；OpenCode 扩展按用户要求暂缓；原生功能等剩余边界见对齐计划 |
 | PC 桥接服务 | ✅ 可用，模块化大部分完成 | Flask 服务，提供消息、截图、任务、IDE 管理等接口 |
 | AI 协作层 | ✅ 可用，继续优化 | 支持任务派发、IDE 注入、模型调用、反馈通知等流程 |
-| 文档治理 | ✅ 基本完成 | `TECH_DEBT.md` 与 `PROGRESS.md` 已按职责分离；2026-07-24 完成 P0/P1/P2/P3 复核与状态更新 |
+| 文档治理 | ✅ 本轮入口已核查 | 修正文档索引、扩展目录和测试基线；历史架构文档保留为设计参考 |
 
 ### 当前版本：1.0.16（浏览器派发与 Codex 任务隔离 / 2026-09-03）
 
 - **版本号**：`version.json` / `server/version.json` / Android `versionName` = 1.0.16；Android `versionCode` = 85。
 - **本次基线**：浏览器账号/Profile 身份与扩展页面绑定收紧，视频抓取按项目进入待分配素材池；网页前置条件或图片上传不可用时保留提示词并禁止误发送；浮窗代码任务保持当前 Codex 会话，ChatGPT 模式切换仅由生图链路使用。
-- **Windows 安装方式**：Release 安装包优先；内置 Python 运行时、依赖锁定、安装/卸载自检和单一托盘互斥已纳入发布流程。
+- **Windows 安装方式**：此前 1.0.16 EXE 通过本机隔离安装验证。当前源码已补安装版独立数据、默认保留数据卸载与按安装范围清理；新包、干净 Windows 10、防火墙及真实手机仍需验收，尚未发布本轮 GitHub Release。详见 `installer/README.md`。
 - **基线 tag**：`v0.8.0-productization-baseline`
 - **用途**：产品化工作（见 `docs/productization/productization-plan.md`）的回滚锚点。任何阶段把功能改坏时，`git checkout v0.8.0-productization-baseline` 可精确回到此基线。
 - **基线建立时间**：2026-07-12
@@ -68,7 +73,8 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 | IDE 激活后输入框聚焦 | `inject_to_ide.py`、输入框校准配置 | ✅ Trae / AGY 优先直接最大化恢复原生焦点；失败时才按已有校准点点击兜底 |
 | 管理员 IDE 自动控制 | `windows_privilege.py`、`ide_process_control.py`、`dispatch_utils.py`、IDE 启停路由 | ✅ 检测窗口完整性级别；派发、启动、关闭按需走受限 RunAs 操作，普通权限 IDE 保持原路径 |
 | 上传请求前置限流 | `upload_policy.py`、`routes/phone_routes.py` | ✅ 50 MB 文件上限，请求体解析前拒绝超限请求 |
-| Server 分层测试入口 | `tests/server/`、`scripts/test.ps1` | ✅ 410 个单元测试（2026-07-24 核查实际跑到），支持 fast / standard / full |
+| 分层测试入口 | `tests/server/`、`tests/`、扩展 `tests/`、`scripts/test.ps1` | ✅ fast 覆盖 Python 两种测试风格、根目录路由回归与 Node 扩展测试；standard 加语法和 Android JVM，full 加 APK 构建；依赖见 `requirements-dev.txt`，本轮结果见 §4 |
+| 单条任务查询与扩展回填 | `routes/task_routes.py`、扩展 `background.js` | ✅ `GET /api/tasks/<task_id>` 复用字段映射与可见性规则；扩展按未回填任务查询，旧服务兼容回退；网络或响应异常保留去重记录并返回查询错误；8 项接口测试和 12 项扩展查询测试通过 |
 | 独立提示词生成 API | `prompt_composer.py`、`/api/prompt/compose` | ✅ 支持 MiniMax 截图理解；图片压缩后单次调用，失败自动回退基础模板 |
 | IDE 独立适配配置 | `ide_profiles.py`、`defaults/ide_profiles/` | ✅ ChatGPT / AGY 的启动、项目、历史能力按版本化配置加载，可单独检查更新 |
 | OpenCode 结构化任务派发 | `opencode_client.py`、`dispatch_utils.py` | ✅ 按当前项目复用或创建会话，通过 `prompt_async` 派发并记录会话 ID |
@@ -115,14 +121,19 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | 功能 | 主要文件 | 状态 |
 |---|---|---|
+| 手机 Web / PWA | `routes/mobile_routes.py`、`templates/mobile.html`、`static/mobile/` | ✅ 2026-10-07 完成 App 对齐第一批：顶部项目快捷入口与 IDE 操作面板；任务 / 记录切换，全部任务、搜索、当前 / 全部 IDE 筛选及数量；任务详情编辑退回待派发、编辑草稿保存、目标选择、删除确认与任务关联记录；Enter 换行、Ctrl/Cmd+Enter 发送并保护输入法；反馈按实际接口区分补充指令与备注。保留截图裁剪共用、无操作 / 后台暂停、输入隔离及失败不自动重发；当前 PWA shell 为 v6，四批均已实施 |
+| 手机 Web 输入辅助与离线随记 | `static/mobile/mobile-composer.js`、`tests/mobile_composer.e2e.cjs` | ✅ 2026-10-07 完成第二批：快捷语、共享剪贴板搜索 / 置顶 / 引用；附件上传 / 重试 / 移除，按项目 / IDE 保留，显式按文件路径发送，成功只清理提交快照；项目级本机随记去重 / 回填 / 删除、离线重载恢复草稿上下文；恢复联网不自动上传或派发。14 项 Node、10 项手机后端测试及原有 / 第一批 / 第二批三套隔离浏览器验收通过 |
+| 手机 Web IDE 与截图裁剪 | `static/mobile/mobile-tools.js`、`routes/screenshot_routes.py`、`tests/mobile_tools.e2e.cjs` | ✅ 2026-10-08 完成第三批：聚焦 / 最大化 / 关闭确认、启动运行态核对；按 profile 能力打开当前项目 / 历史会话；窗口未裁剪预览、四边距编辑与保留区域框、前后端显示器身份校验；目标切换丢弃旧请求，弹窗截图暂停 / 恢复，冲突保留输入并要求重读。第三批的 14 项 Node、17 项手机后端及四套隔离浏览器验收通过 |
+| 手机 Web 批量任务 / 电脑控制 / OpenCode 会话 | `static/mobile/mobile-batch.js`、`mobile-tools.js`、`routes/oc_web_routes.py`、`tests/mobile_final_parity.e2e.cjs` | ✅ 2026-10-08 完成第四批：可见任务多选与明确目标批量派发 / 待验收验收 / 删除，逐项确认状态与项目、保留失败选择并停止未确认操作；屏幕唤醒 / 关显示器确认，无 IDE 时仍可用；同源读取本机 OpenCode 当前项目会话 / 最近 30 条文本及创建空会话，认证留在电脑端，过滤跨项目。14 项 Node、29 项手机后端与五套浏览器隔离验收通过；服务已刷新并只读核对新版入口 / SW v6，未进行真实手机操作验收。完整聊天 / 通用新会话 / 原生功能等剩余项见 `docs/MOBILE_APP_PARITY_PLAN.md` |
+| 手机 Web 快捷回复 / 显示设置 / 离线任务 | `static/mobile/mobile-composer.js`、`mobile.js`、`routes/mobile_routes.py`、`task_runtime.py`、`tests/mobile_offline.e2e.cjs` | ✅ 2026-10-08 完成第五批：本机快捷回复增删改、截图刷新 / 闲置暂停 / 输入字号 / 默认监控展开；连接测试恢复项目和 IDE。离线保存原项目任务，逐条手动同步为未派发草稿并保留本机副本；固定编号 / 指纹与运行时锁避免重试重复，原项目校验、存储失败保护，不调用模型或自动派发。14 项 Node、57 项后端（含 18 项任务运行时回归、2 subtests）与六套浏览器隔离验收通过。OpenCode 扩展暂缓，真实手机交互仍待验收 |
 | 模型管理页面 | `manager.py` | ✅ 正常 |
 | 添加 / 编辑模型弹窗 | `manager.py` | ✅ 正常 |
 | Web / Android 通用组件名称词典 | `dashboard.html`, `core.js`, `ui-dictionary.js` | ✅ 229 项，支持中英文名称和用途搜索 |
 | FRP 配置模块化 | `config.js`, `frp.js`, `dashboard.html` | ✅ 正常 |
-| 浏览器组件提示词侧栏 | `tools/component-locator/locator-extension/` | ✅ Ctrl+点击提取组件语义，直接生成、选择并复制提示词 |
-| 浏览器插件任务包监听与回填 | `tools/component-locator/locator-extension/` | ✅ 识别 `<T>` 简化任务包（兼容旧 JSON 格式、优先新格式）创建草稿；任务完成/失败后自动回填 ChatGPT 输入框（60s 轮询，每任务只回填一次） |
-| 浏览器 `<AIDE>` 指令协议 | `tools/component-locator/locator-extension/`、`server/routes/browser_command_routes.py` | ✅ 三层保护（启动历史基线 + 唯一 command_id + 服务端原子幂等）；整条消息严格匹配；支持 status / dispatch_next / complete_current / auto_dispatch，一次性动作对象不唯一时拒绝执行 |
-| 插件自动化执行设置 | `locator-extension/sidepanel.*`、`content.js`、`background.js`、`server/routes/task_routes_workflow.py` | ✅ 侧栏三开关（自动派发 / 成功回执 / 失败回执，默认关闭）；创建即派发走 `POST /api/tasks/<id>/dispatch`；回执按状态一致性自动发送，失败记录 `aidelinkAutoExecLog` 并回退手动 |
+| 浏览器组件提示词侧栏 | `tools/aidelink-ide-extension/` | ✅ Ctrl+点击提取组件语义，直接生成、选择并复制提示词 |
+| 浏览器插件任务包监听与回填 | `tools/aidelink-ide-extension/` | ✅ 识别 `<T>` 简化任务包（兼容旧 JSON 格式、优先新格式）创建草稿；任务完成/失败后自动回填 ChatGPT 输入框（60s 轮询，每任务只回填一次） |
+| 浏览器 `<AIDE>` 指令协议 | `tools/aidelink-ide-extension/`、`server/routes/browser_command_routes.py` | ✅ 三层保护（启动历史基线 + 唯一 command_id + 服务端原子幂等）；整条消息严格匹配；支持 status / dispatch_next / complete_current / auto_dispatch，一次性动作对象不唯一时拒绝执行 |
+| 插件自动化执行设置 | `tools/aidelink-ide-extension/sidepanel.*`、`content.js`、`background.js`、`server/routes/task_routes_workflow.py` | ✅ 侧栏三开关（自动派发 / 成功回执 / 失败回执，默认关闭）；创建即派发走 `POST /api/tasks/<id>/dispatch`；回执按状态一致性自动发送，失败记录 `aidelinkAutoExecLog` 并回退手动 |
 | IDE 输入框可选校准 | `static/js/config.js`、`screenshot_engine.py`、`inject_to_ide.py` | ✅ 可按 IDE/显示器选择启用，按归一化区域在派发前点击聚焦 |
 | IDE 校准流程与手机截图对齐 | `static/js/config.js`、`ide_routes.py`、Android `ChatScreen.kt` | ✅ 恢复启动/最大化/确认后截图；持久显示截图框和输入框框；手机端使用同一裁剪区域 |
 
@@ -134,7 +145,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | ID | 任务 | 负责 | 状态 |
 |---|---|---|---|
-| P-TEST-001 | 修复 2026-07-24 跑测时发现的 6 个失败 / 错误（`test_mcp_install_project_apk`、`test_ide_running_status`、`test_mcp_server`），并继续按 `scripts/test.ps1` + `tests/server/` 扩充 IDE Key 迁移与 API 契约测试 | 便宜 Agent / 待分配 | 🔄 进行中（基线 410 项，6 项待修） |
+| P-TEST-003 | 对齐媒体派发、插件契约、手动导入与扩展版本测试；区分真实回归和过期断言，详见 §4 与 `TECH_DEBT.md` | 待分配 | ⏳ 待处理（2026-10-05 完整 Python 回归仍有 17 项失败） |
 
 ### 中优先级
 
@@ -156,11 +167,17 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 ## 4. 当前未解决 Bug
 
-当前没有已确认且未解决的编译阻塞 Bug。Server 测试基线扩至 410 项后，仍有 6 个失败 / 错误需要跟进修复（不是产品 Bug，是测试代码或辅助 IDE 选择策略问题，详见 `TECH_DEBT.md` 末尾"当前已知的测试失败"）：
+2026-10-07 手机 PWA 定向验证通过：路由 / 安装配置 8 项、手机 UI 单元测试 7 项、离线缓存边界 6 项，以及隔离浏览器交互验收（320 / 390px）。实际服务已加载 IDE 单页布局；通过现有 HTTPS 入口验证项目选择位于设置、IDE 下拉框、上方监控 / 下方任务、无 Aide 入口与底部导航，320 / 390px 无横向溢出。输入切换与请求竞态保护、窗口未找到提示、离线缓存更新均已覆盖。尚未进行 iPhone 真机验收；未接入关闭页面后的后台推送。本轮未重跑全量 Python 或 Android 构建，以下全量回归基线保留。
 
-- `test_mcp_install_project_apk`：5 项（1 error + 4 failures），与当前 MCP 辅助进程空闲 IDE 选择策略有关
-- `test_ide_running_status`：1 failure，状态聚合判定
-- `test_mcp_server`：1 failure，`prepare_delegation` 推荐的空闲 IDE 不符合新期望
+2026-10-07 监控与布局优化定向验证通过：手机 UI / 离线缓存 14 项、截图裁剪后端 7 项，以及隔离浏览器回归。覆盖慢截图超过刷新间隔、服务器保存边距变更、120 秒休眠与单次唤醒、弹窗暂停、超时和失败提示；裁剪图沿用安卓接口，截图完成后再间隔刷新，休眠不再继续请求截图。输入栏固定在可见区域底部，任务列表独立滚动，重复 IDE / 项目标签和卡片正文已精简；390×844、390×400、320×568 下验证输入栏位置、多行输入发送后收起、详情保留及模拟键盘高度 / 位移适配。监控图按宽度铺满，可纵向查看并展开 / 收起监控区域；后续手机 UI 8 项及浏览器回归通过，覆盖原图比例、满宽显示、刷新保留查看位置与上下区域空间分配。
+
+真实手机网页派发测试已验证创建待派发任务、显式派发与同一任务追加反馈；派发后数分钟内未取得 IDE 完成摘要或结果引用，执行回执环节未通过。仅该验证任务标记失败并保留记录，不能据派发成功宣称完整执行闭环通过。
+
+2026-10-05 在临时状态目录运行完整 Python 回归：**674 passed / 17 failed / 1 skipped**，另有 255 个 subtests 通过。七月记录的 MCP APK、IDE 运行态和 MCP 经理模式失败本轮未复现，P-TEST-001 关闭；单条任务查询 P-TEST-002 / P2-011 已完成。
+
+当前 17 项失败分布：媒体派发 12 项、图片生成路由 1 项、视频插件 2 项、手动媒体导入 1 项、外部扩展版本断言 1 项。明细与处理方向见 `TECH_DEBT.md`，不能据此宣称完整回归通过。
+
+本轮新增接口测试 8 项通过；扩展 Node 测试 75 项通过；扩展目录启动与重复目标标记回归通过。Server Python 和 Web / 扩展 JavaScript 语法检查通过，Android JVM 检查成功（Gradle 复用缓存）。`standard` 在 Python 失败后按设计停止，后续检查分别执行；未运行 `full` APK 构建或真实浏览器 / 手机验收。
 
 > B3 已于 2026-07-10 通过 Android JVM 测试和 `assembleDebug` 重新验证；旧记录中的 B1 到 B13 均已关闭。
 
@@ -234,6 +251,7 @@ AideLink 当前是一个 **PC 端 AI 副驾桥接工具**，由三部分组成�
 
 | 日期 | 更新 | 执行方 |
 |---|---|---|
+| 2026-10-05 | 单条任务查询与扩展按需回填完成，保留旧服务回退和异常去重保护；修复整合扩展的启动目录与重复目标标记；测试入口纳入 pytest 与根目录 / Node 回归并隔离全局插件；同步文档入口及当前 17 项未通过回归 | Codex |
 | 2026-09-03 | 浏览器账号/Profile 精确绑定、扩展版本热更新检测、视频抓取去重与项目待分配导入完成；网页条件不满足时安全抑制发送；修复浮窗向 Codex 派发时误切 ChatGPT，版本升级至 1.0.16（versionCode 85） | Codex |
 | 2026-08-18 | 手机端服务器添加弹窗支持类型选择（局域网 / 阿里云 FRP / Cloudflare 隧道 / 自定义），按类型智能适配端口（域名穿透默认无需填端口）；云服务器与 Cloudflare 隧道多通道容灾切换；版本升级至 1.0.14 | Codex |
 | 2026-08-04 | 浏览器插件新增自动化执行设置：侧栏「自动化执行」三开关（自动派发 / 成功回执 / 失败回执，默认关闭）；任务创建成功即自动派发（新增 `POST /api/tasks/<id>/dispatch`），回执按状态一致性与子开关自动发送到当前 ChatGPT 会话；自动执行失败记录 `aidelinkAutoExecLog` 并回退手动；parser 测试扩至 60 项，server 新增 5 项派发接口测试 | Codex |

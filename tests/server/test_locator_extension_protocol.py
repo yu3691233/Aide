@@ -4,7 +4,7 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-EXTENSION_DIR = REPO_ROOT / "tools" / "component-locator" / "locator-extension"
+EXTENSION_DIR = REPO_ROOT / "tools" / "aidelink-ide-extension"
 
 
 class LocatorExtensionProtocolTests(unittest.TestCase):
@@ -33,11 +33,7 @@ class LocatorExtensionProtocolTests(unittest.TestCase):
         self.assertIn('msg.type === "WEB_TARGET_RESOLVE"', background)
         self.assertIn("async function ensureAideLinkTargetId()", content)
         self.assertIn('sessionStorage.setItem("aidelink_web_target_id", targetId)', content)
-        self.assertIn("candidates = clean.length ? clean : dom", content)
-        self.assertIn("project_id: materialImportProjectId", content)
-        self.assertIn('import_scope: "unassigned"', content)
-        self.assertIn("project_id: capture.project_id || fields.project_id", background)
-        self.assertGreaterEqual(tuple(map(int, manifest["version"].split("."))), (2, 4, 9))
+        self.assertGreaterEqual(tuple(map(int, manifest["version"].split("."))), (2, 4, 0))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,9 @@ from pathlib import Path
 BRIDGE_DIR = Path(__file__).parent.resolve()
 sys.path.insert(0, str(BRIDGE_DIR))
 
-TASKS_FILE = BRIDGE_DIR / "state" / "tasks.json"
+from paths import DATA_DIR, STATE_DIR
+
+TASKS_FILE = STATE_DIR / "tasks.json"
 
 def log_debug(msg):
     # MCP standard: debug logging should go to stderr to avoid corrupting jsonrpc stdout
@@ -30,7 +32,7 @@ def read_tasks():
 def get_runtime():
     """Return the shared project-aware task runtime used by HTTP routes."""
     from task_runtime import TaskRuntime
-    return TaskRuntime(str(BRIDGE_DIR))
+    return TaskRuntime(str(DATA_DIR))
 
 
 def _task_text(task):

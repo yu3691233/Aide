@@ -1,4 +1,4 @@
-from paths import BRIDGE_DIR as BASE_DIR
+from paths import DATA_DIR
 
 from json_utils import safe_read_json, safe_write_json
 
@@ -27,7 +27,7 @@ def _read_task_data(task_id, runtime=None):
     if runtime is None:
         from task_runtime import TaskRuntime
 
-        runtime = TaskRuntime(BASE_DIR)
+        runtime = TaskRuntime(DATA_DIR)
 
     task = runtime.get_task(task_id)
     if task:
@@ -41,7 +41,7 @@ def _read_task_data(task_id, runtime=None):
             "metadata": task.get("metadata", {}),
         }
 
-    legacy_file = BASE_DIR / "task_context.json"
+    legacy_file = DATA_DIR / "task_context.json"
     legacy_data = safe_read_json(legacy_file, default={})
     ctx = legacy_data.get("contexts", {}).get(task_id)
     if ctx:

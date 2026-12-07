@@ -1,5 +1,4 @@
 import os
-import os
 import sys
 import json
 import time
@@ -9,7 +8,9 @@ from pathlib import Path
 from datetime import datetime
 from json_utils import safe_read_json, safe_write_json
 from defaults import DEFAULT_FLASK_SERVICE_HOST, DEFAULT_FLASK_SERVICE_PORT
-from paths import BRIDGE_DIR as BASE_DIR, CONFIG_FILE, HISTORY_FILE as CHAT_HISTORY_FILE, LOG_FILE
+from paths import BRIDGE_DIR as BASE_DIR, CONFIG_FILE, HISTORY_FILE as CHAT_HISTORY_FILE, LOG_FILE, PHONE_LOG_FILE, MANAGER_PID_FILE
+from process_scope import process_belongs_to_installation, is_aidelink_child
+from data_paths import profile_id
 
 logger = logging.getLogger('manager')
 
@@ -18,20 +19,11 @@ _tray_mutex_handle = None
 
 def _is_aidelink_process(proc, cmd_str, base_dir):
     """Return whether a process belongs to this AideLink installation."""
-    base = str(base_dir).lower()
-    try:
-        exe = (proc.exe() or "").lower()
-    except Exception:
-        exe = ""
-    try:
-        cwd = (proc.cwd() or "").lower()
-    except Exception:
-        cwd = ""
-    return base in (cmd_str or "").lower() or base in exe or base == cwd
+    return process_belongs_to_installation(proc, base_dir, cmd_str)
 
 
 def acquire_tray_single_instance():
-    """Acquire the Windows-wide mutex shared by every AideLink tray entrypoint."""
+    """Acquire the per-installation mutex shared by its tray entrypoints."""
     global _tray_mutex_handle
     if os.name != "nt":
         return True
@@ -43,7 +35,7 @@ def acquire_tray_single_instance():
         kernel32.CreateMutexW.restype = ctypes.c_void_p
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
         kernel32.CloseHandle.restype = ctypes.c_bool
-        handle = kernel32.CreateMutexW(None, True, "Global\\AideLinkTraySingleton")
+        handle = kernel32.CreateMutexW(None, True, "Local\\AideLinkTray_" + profile_id(BASE_DIR))
         if not handle:
             return True
         if ctypes.get_last_error() == 183:
@@ -80,28 +72,17 @@ def kill_existing_processes(exclude_pid=None):
     creationflags = 0x08000000 if os.name == 'nt' else 0
     curr_dir = str(BASE_DIR)
 
-    # 不使用 /T：IDE 可能由 Flask/托盘启动，递归结束进程树会误伤 IDE。
-    # 先按窗口标题清理服务，再按脚本/PID 精确清理 AideLink 自有进程。
-    for title in ("aidelink-watchdog-service*", "aidelink-bridge-service*"):
-        subprocess.run(["taskkill", "/F", "/FI", f"WINDOWTITLE eq {title}"],
-                       capture_output=True, creationflags=creationflags)
-
-    pid_file = os.path.join(curr_dir, "manager.pid")
+    # Never kill by global window title or recursively terminate an IDE tree.
+    pid_file = MANAGER_PID_FILE
     if os.path.exists(pid_file):
         try:
             with open(pid_file, "r") as f:
                 pid = int(f.read().strip())
-            if pid != my_pid:
+            if pid != my_pid and is_aidelink_child(psutil.Process(pid), BASE_DIR):
                 subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=creationflags)
             os.remove(pid_file)
         except Exception:
             pass
-
-    owned_markers = (
-        "bridge_watchdog.py", "phone_chat_bridge.py", "manager.py",
-        "manager_tray.py", "tray_app.py",
-        "manager_process.py", "start_manager.py",
-    )
 
     def stop_pid(pid):
         if not pid or pid == my_pid:
@@ -127,8 +108,7 @@ def kill_existing_processes(exclude_pid=None):
                 pid = proc.info["pid"]
                 cmdline = proc.info.get("cmdline") or []
                 cmd_str = " ".join(cmdline).lower()
-                if (pid != my_pid and any(x in cmd_str for x in owned_markers)
-                        and _is_aidelink_process(proc, cmd_str, curr_dir)):
+                if pid != my_pid and is_aidelink_child(proc, BASE_DIR):
                     matched.append(pid)
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
@@ -138,15 +118,6 @@ def kill_existing_processes(exclude_pid=None):
             break
         time.sleep(0.2)
 
-    for conn in psutil.net_connections(kind="tcp"):
-        if conn.laddr.port in (FLASK_SERVICE_PORT, 5001) and conn.pid and conn.pid != my_pid:
-            try:
-                proc = psutil.Process(conn.pid)
-                cmd_str = " ".join(proc.cmdline()).lower()
-                if _is_aidelink_process(proc, cmd_str, curr_dir):
-                    subprocess.run(["taskkill", "/F", "/PID", str(conn.pid)], capture_output=True, creationflags=creationflags)
-            except Exception:
-                pass
     time.sleep(0.5)
 
 
@@ -270,7 +241,7 @@ def log_stream_generator(log_file):
 
 def read_phone_log_lines(n=100):
     """读取手机端上报日志文件最后 N 行"""
-    phone_log = BASE_DIR / "phone_app.log"
+    phone_log = PHONE_LOG_FILE
     if not phone_log.exists():
         return ["[暂无上报的手机端日志]"]
     try:

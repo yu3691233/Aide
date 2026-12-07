@@ -4,11 +4,12 @@ _server_dir = str(Path(__file__).parent.parent)
 if _server_dir not in sys.path:
     sys.path.insert(0, _server_dir)
 
-from flask import Blueprint, request, jsonify, send_from_directory
+from flask import Blueprint, request, jsonify, send_from_directory, send_file
 import json
 import os
 import time
 import threading
+import uuid
 from datetime import datetime
 
 # Windows 下强制 stdout/stderr 使用 UTF-8，避免系统 GBK 代码页导致
@@ -22,7 +23,7 @@ if sys.platform == "win32":
         except Exception:
             pass
 
-from paths import BRIDGE_DIR, HISTORY_FILE, CLIPBOARD_FILE, IN_FILE, UPLOAD_FOLDER, LOG_FILE, PHONE_LOG_FILE
+from paths import BRIDGE_DIR, DATA_DIR, STATE_DIR, HISTORY_FILE, CLIPBOARD_FILE, IN_FILE, UPLOAD_FOLDER, LOG_FILE, PHONE_LOG_FILE
 from json_utils import safe_read_json, safe_write_json
 from device_manager import load_device_aliases, find_alias_by_ip
 from upload_policy import MAX_UPLOAD_SIZE, is_allowed_upload
@@ -301,7 +302,7 @@ def report_logs():
     data = request.json or {}
     logs_str = data.get("logs", "")
     if logs_str:
-        log_file_path = os.path.join(BRIDGE_DIR, "phone_app.log")
+        log_file_path = str(PHONE_LOG_FILE)
         try:
             with open(log_file_path, "a", encoding="utf-8") as f:
                 f.write(f"--- Reported at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ---\n")
@@ -698,6 +699,13 @@ def clear_clipboard():
 @phone_bp.route('/upload', methods=['POST'])
 def upload_file():
     from werkzeug.utils import secure_filename
+    from pairing_auth import authenticated_device_id, is_local_admin_request
+    from upload_store import record_upload
+
+    local_admin = is_local_admin_request()
+    owner = authenticated_device_id()
+    if not local_admin and not owner:
+        return jsonify(ok=False, error="unauthorized"), 401
 
     if 'file' not in request.files:
         return jsonify({"ok": False, "raw": "No file part"})
@@ -713,7 +721,8 @@ def upload_file():
     if not is_allowed_upload(filename):
         return jsonify({"ok": False, "raw": f"File type '{ext}' not allowed"}), 400
 
-    unique_filename = f"{int(time.time())}_{filename}"
+    unique_filename = f"{uuid.uuid4().hex}_{filename}"
+    os.makedirs(UPLOAD_FOLDER, exist_ok=True)
     file_path = os.path.join(UPLOAD_FOLDER, unique_filename)
 
     file.save(file_path)
@@ -722,6 +731,12 @@ def upload_file():
     if file_size > MAX_UPLOAD_SIZE:
         os.remove(file_path)
         return jsonify({"ok": False, "raw": f"File too large ({file_size} > {MAX_UPLOAD_SIZE})"}), 413
+
+    try:
+        record_upload(STATE_DIR / "upload_metadata", unique_filename, owner or "local-admin")
+    except OSError:
+        os.remove(file_path)
+        return jsonify(ok=False, error="upload_metadata_unavailable"), 503
 
     to_clipboard = request.form.get('to_clipboard', 'false').lower() == 'true'
     clipboard_ok = None
@@ -734,4 +749,41 @@ def upload_file():
 
 @phone_bp.route('/uploads/<path:filename>')
 def serve_upload(filename):
-    return send_from_directory(UPLOAD_FOLDER, filename)
+    from pairing_auth import authenticated_device_id, is_local_admin_request
+    from upload_store import authorized_upload, SAFE_INLINE_IMAGES
+
+    local_admin = is_local_admin_request()
+    file = authorized_upload(UPLOAD_FOLDER, STATE_DIR / "upload_metadata", filename,
+                             authenticated_device_id(), local_admin=local_admin)
+    if file is None and local_admin:
+        # Old unowned uploads remain readable only from the computer itself.
+        file = authorized_upload(BRIDGE_DIR / "static" / "uploads", STATE_DIR / "upload_metadata",
+                                 filename, None, local_admin=True)
+    if file is None:
+        return jsonify(ok=False, error="upload_not_found"), 404
+    response = send_file(file, as_attachment=file.suffix.lower() not in SAFE_INLINE_IMAGES)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@phone_bp.route('/api/uploads/cleanup', methods=['POST'])
+def cleanup_private_uploads():
+    from pairing_auth import is_local_admin_request
+    from upload_store import cleanup_uploads
+
+    if not is_local_admin_request():
+        return jsonify(ok=False, error="local_admin_required"), 403
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error="invalid_request"), 400
+    # A preview is the default. Removal requires an explicit confirmed request.
+    dry_run = data.get("confirm_delete") is not True
+    references = [*STATE_DIR.glob("tasks*.json"), HISTORY_FILE, CLIPBOARD_FILE, DATA_DIR / "task_context.json"]
+    try:
+        result = cleanup_uploads(UPLOAD_FOLDER, STATE_DIR / "upload_metadata", references,
+                                older_than_days=data.get("older_than_days", 30), dry_run=dry_run)
+    except (ValueError, OSError):
+        return jsonify(ok=False, error="cleanup_requires_manual_review"), 409
+    return jsonify(ok=True, **result)

@@ -64,6 +64,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Switch
 import androidx.compose.material3.RangeSlider
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.ui.text.font.FontWeight
 
@@ -91,33 +92,39 @@ private fun computeCalibrationGeometry(
 ): CalibrationGeometry {
     val drawLeft = scaledCropLeft.toInt().coerceIn(0, imgWidth - 1)
     val drawRight = scaledCropRight.toInt().coerceIn(0, imgWidth - drawLeft - 1)
-    val drawTop = scaledCropTop.toInt().coerceIn(0, imgHeight - 1)
-    val drawBottom = scaledCropBottom.toInt().coerceIn(0, imgHeight - drawTop - 1)
+    val drawBottom = scaledCropBottom.toInt().coerceIn(0, imgHeight - 1)
     val drawSrcWidth = imgWidth - drawLeft - drawRight
-    val drawSrcHeight = imgHeight - drawTop - drawBottom
-    if (drawSrcWidth <= 0 || drawSrcHeight <= 0 || canvasW <= 0 || canvasH <= 0) {
+    val endY = (imgHeight - drawBottom).coerceIn(1, imgHeight)
+    if (drawSrcWidth <= 0 || endY <= 0 || canvasW <= 0 || canvasH <= 0) {
         return CalibrationGeometry(
             scaleFactorX = scaleFactorX, scaleFactorY = scaleFactorY,
             origW = origW, origH = origH
         )
     }
-    val imgRatio = drawSrcWidth.toFloat() / drawSrcHeight.toFloat()
-    val canvasRatio = canvasW / canvasH
-    val dstW: Float
+    // 始终保持画面宽度与屏幕容器宽度一致（无左右黑边）；
+    // 从底边 endY 向上截取能填满容器的源图高度，不受旧 cropTop 限制：
+    // 调大下边距时，底部上移，顶部同步向下展开原图上方的更多画面，直到抵达原图顶部 0。
+    val dstW = canvasW
+    val neededSrcH = (drawSrcWidth.toFloat() * (canvasH / canvasW)).toInt().coerceAtLeast(1)
+    val visibleSrcTop: Int
+    val visibleSrcHeight: Int
     val dstH: Float
-    if (imgRatio > canvasRatio) {
-        dstW = canvasW
-        dstH = canvasW / imgRatio
-    } else {
+    val dstY: Float
+    if (endY >= neededSrcH) {
+        visibleSrcHeight = neededSrcH
+        visibleSrcTop = endY - neededSrcH
         dstH = canvasH
-        dstW = canvasH * imgRatio
+        dstY = 0f
+    } else {
+        visibleSrcTop = 0
+        visibleSrcHeight = endY
+        dstH = canvasW * (visibleSrcHeight.toFloat() / drawSrcWidth.toFloat())
+        dstY = ((canvasH - dstH) / 2f).coerceAtLeast(0f)
     }
-    val dstX = (canvasW - dstW) / 2
-    val dstY = 0f
     return CalibrationGeometry(
-        drawLeft = drawLeft, drawTop = drawTop,
-        drawSrcWidth = drawSrcWidth, drawSrcHeight = drawSrcHeight,
-        dstX = dstX, dstY = dstY, dstW = dstW, dstH = dstH,
+        drawLeft = drawLeft, drawTop = visibleSrcTop,
+        drawSrcWidth = drawSrcWidth, drawSrcHeight = visibleSrcHeight,
+        dstX = 0f, dstY = dstY, dstW = dstW, dstH = dstH,
         scaleFactorX = scaleFactorX, scaleFactorY = scaleFactorY,
         origW = origW, origH = origH
     )
@@ -153,7 +160,10 @@ fun ZoomableLiveMonitorDialog(
     monitors: List<MonitorInfo> = emptyList(),
     selectedMonitor: String? = null,
     windowFound: Boolean = true,
-    onSwitchMonitor: (String) -> Unit = {}
+    onSwitchMonitor: (String) -> Unit = {},
+    autoCalibrating: Boolean = false,
+    autoCalibrateHint: String? = null,
+    onAutoCalibrateWidthAndInput: () -> Unit = {},
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
@@ -295,8 +305,8 @@ fun ZoomableLiveMonitorDialog(
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val geo = geometryState.value
                             if (geo.drawSrcWidth > 0 && geo.drawSrcHeight > 0 && geo.dstW > 0 && geo.dstH > 0) {
-                                val origPx = inputPoint.x * geo.origW
-                                val origPy = inputPoint.y * geo.origH
+                                val origPx = (inputPoint.x + inputPoint.width / 2f) * geo.origW
+                                val origPy = (inputPoint.y + inputPoint.height / 2f) * geo.origH
                                 val dispX = origPx * geo.scaleFactorX
                                 val dispY = origPy * geo.scaleFactorY
                                 val cropRelX = (dispX - geo.drawLeft) / geo.drawSrcWidth
@@ -315,7 +325,7 @@ fun ZoomableLiveMonitorDialog(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Compact Monitors Switcher below screenshot
+                // Compact Monitors Switcher below screenshot (独立一行，避免挤压右侧选项)
                 if (monitors.size > 1 || (!windowFound && monitors.isNotEmpty())) {
                     Surface(
                         color = Color.Black.copy(alpha = 0.5f),
@@ -327,17 +337,19 @@ fun ZoomableLiveMonitorDialog(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
                             Text(
-                                text = if (windowFound) "切换屏幕:" else "⚠️ 切换屏幕:",
+                                text = if (windowFound) "屏幕:" else "⚠️ 屏幕:",
                                 color = if (windowFound) Color.White else Color.Yellow,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Row(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 monitors.forEach { mon ->
@@ -347,8 +359,9 @@ fun ZoomableLiveMonitorDialog(
                                         onClick = { onSwitchMonitor(mon.name) },
                                         label = {
                                             Text(
-                                                text = if (mon.primary) "主显示器" else "显示器 (${mon.width}x${mon.height})",
-                                                fontSize = 10.sp
+                                                text = if (mon.primary) "主屏" else "${mon.width}x${mon.height}",
+                                                fontSize = 10.sp,
+                                                maxLines = 1
                                             )
                                         },
                                         colors = FilterChipDefaults.filterChipColors(
@@ -361,24 +374,7 @@ fun ZoomableLiveMonitorDialog(
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.weight(1f))
-                            Text("位置", color = Color.White, fontSize = 10.sp)
-                            mapOf("left" to "左", "center" to "中", "right" to "右").forEach { (pos, label) ->
-                                FilterChip(
-                                    selected = dialogPosition == pos,
-                                    onClick = { onDialogPositionChange(pos) },
-                                    label = { Text(label, fontSize = 10.sp) },
-                                    colors = FilterChipDefaults.filterChipColors(
-                                        selectedContainerColor = Color(0xFF58A6FF),
-                                        selectedLabelColor = Color.White,
-                                        containerColor = Color.White.copy(alpha = 0.15f),
-                                        labelColor = Color.White
-                                    ),
-                                    modifier = Modifier.height(26.dp)
-                                )
-                            }
                         }
-
                     }
                 }
 
@@ -403,38 +399,110 @@ fun ZoomableLiveMonitorDialog(
                         .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
                 ) {
                     Column(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        // 第 1 行：一键自动定宽 + 对话区位置（左/中/右）
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text(
-                                text = if (focusInputEnabled && inputPoint != null) "输入框点击：已设置" else "输入框点击：未设置",
-                                color = if (focusInputEnabled && inputPoint != null) Color(0xFF3FB950) else Color.White,
-                                fontSize = 11.sp
-                            )
                             Button(
-                                onClick = { inputCalibration = true },
-                                modifier = Modifier.height(34.dp),
+                                onClick = onAutoCalibrateWidthAndInput,
+                                enabled = !autoCalibrating,
+                                modifier = Modifier.height(30.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFF3FB950),
+                                    containerColor = Color(0xFF58A6FF),
                                     contentColor = Color.Black
                                 )
                             ) {
-                                Text(if (inputCalibration) "请点击截图中的输入框" else "校准输入框", fontSize = 11.sp)
+                                Text(
+                                    if (autoCalibrating) "识别中..." else "一键自动定宽",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
-                            Text("派发前点击", color = Color.White, fontSize = 10.sp)
-                            Switch(checked = focusInputEnabled, onCheckedChange = onFocusInputEnabledChange)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                mapOf("left" to "左", "center" to "中", "right" to "右").forEach { (pos, label) ->
+                                    FilterChip(
+                                        selected = dialogPosition == pos,
+                                        onClick = { onDialogPositionChange(pos) },
+                                        label = { Text(label, fontSize = 10.sp) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = Color(0xFF58A6FF),
+                                            selectedLabelColor = Color.Black,
+                                            containerColor = Color.White.copy(alpha = 0.15f),
+                                            labelColor = Color.White
+                                        ),
+                                        modifier = Modifier.height(26.dp)
+                                    )
+                                }
+                            }
                         }
 
-                        // 左右边距 RangeSlider
+                        if (!autoCalibrateHint.isNullOrBlank()) {
+                            Text(
+                                text = autoCalibrateHint,
+                                color = Color(0xFF79C0FF),
+                                fontSize = 10.sp,
+                                maxLines = 1
+                            )
+                        }
+
+                        // 第 2 行：校准输入框 + 聚焦开关
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Button(
+                                onClick = { inputCalibration = true },
+                                modifier = Modifier.height(30.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (focusInputEnabled && inputPoint != null) Color(0xFF3FB950) else Color.White.copy(alpha = 0.2f),
+                                    contentColor = if (focusInputEnabled && inputPoint != null) Color.Black else Color.White
+                                )
+                            ) {
+                                Text(
+                                    when {
+                                        inputCalibration -> "点击截图中的输入框"
+                                        focusInputEnabled && inputPoint != null -> "重设输入框(已设)"
+                                        else -> "校准输入框"
+                                    },
+                                    fontSize = 11.sp
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text("聚焦", color = Color.White, fontSize = 11.sp)
+                                Switch(checked = focusInputEnabled, onCheckedChange = onFocusInputEnabledChange)
+                            }
+                        }
+
+                        val curSrcW = (imgW - scaledCropLeft - scaledCropRight).coerceAtLeast(1f)
+                        val neededSrcH = if (boxSize.width > 0 && boxSize.height > 0) {
+                            curSrcW * (boxSize.height.toFloat() / boxSize.width.toFloat())
+                        } else {
+                            10f
+                        }
+                        // 当原图总高度足够填满容器时，下边距最大只能调到“顶部刚好抵达原图 0”为止（绝不出现顶部黑边）；
+                        // 若尚未裁窄导致原图本身比容器所需高度矮，则允许自由调节底部裁切。
+                        val maxBottom = if (imgH > neededSrcH + 1f) {
+                            (imgH - neededSrcH).coerceAtLeast(1f)
+                        } else {
+                            (imgH - 10f).coerceAtLeast(1f)
+                        }
+
+                        // 第 3 行：左右边距 RangeSlider（双击重置）
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("左右边距", color = Color.White, fontSize = 11.sp)
-                                Text("左:$cropLeft  右:$cropRight", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp)
+                                Text("左右", color = Color.White.copy(alpha = 0.85f), fontSize = 10.sp)
+                                Text("$cropLeft / $cropRight", color = Color.White.copy(alpha = 0.65f), fontSize = 10.sp)
                             }
                             @OptIn(ExperimentalMaterial3Api::class)
                             Box(
@@ -461,67 +529,65 @@ fun ZoomableLiveMonitorDialog(
                                         onCropChange("right", newRight)
                                     },
                                     valueRange = 0f..image.width.toFloat(),
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier.fillMaxWidth().height(28.dp),
                                     colors = SliderDefaults.colors(thumbColor = Color.Yellow, activeTrackColor = Color.Yellow)
                                 )
                             }
                         }
 
-                        // 上下边距 RangeSlider
-                        val initCropTop = remember { cropTop }
+                        // 第 4 行：下边距滑块 + 应用裁剪按钮并排
                         val initCropBottom = remember { cropBottom }
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text("上下边距", color = Color.White, fontSize = 11.sp)
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Text("上:$cropTop  下:$cropBottom", color = Color.White.copy(alpha = 0.7f), fontSize = 10.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("下:$cropBottom", color = Color.White.copy(alpha = 0.85f), fontSize = 10.sp)
                                     Text(
                                         "重置",
                                         color = Color(0xFF58A6FF),
                                         fontSize = 10.sp,
                                         modifier = Modifier
                                             .clickable {
-                                                onCropChange("top", initCropTop)
                                                 onCropChange("bottom", initCropBottom)
                                             }
                                             .background(Color.White.copy(alpha = 0.1f), RoundedCornerShape(4.dp))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            .padding(horizontal = 6.dp, vertical = 1.dp)
                                     )
                                 }
+                                Slider(
+                                    value = scaledCropBottom.coerceIn(0f, maxBottom),
+                                    onValueChange = { value ->
+                                        val newBottom = (value / scaleFactorY).toInt().coerceAtLeast(0)
+                                        if (cropTop != 0) onCropChange("top", 0)
+                                        onCropChange("bottom", newBottom)
+                                    },
+                                    valueRange = 0f..maxBottom,
+                                    modifier = Modifier.fillMaxWidth().height(28.dp),
+                                    colors = SliderDefaults.colors(thumbColor = Color.Yellow, activeTrackColor = Color.Yellow)
+                                )
                             }
-                            val minVerticalSpan = minOf(10f, imgH).coerceAtLeast(1f)
-                            val safeVerticalStart = scaledCropTop.coerceIn(0f, (imgH - minVerticalSpan).coerceAtLeast(0f))
-                            val safeVerticalEnd = (imgH - scaledCropBottom).coerceIn(safeVerticalStart + minVerticalSpan, imgH)
-                            @OptIn(ExperimentalMaterial3Api::class)
-                            RangeSlider(
-                                value = safeVerticalStart..safeVerticalEnd,
-                                onValueChange = { range ->
-                                    val newTop = (range.start / scaleFactorY).toInt().coerceAtLeast(0)
-                                    val newBottom = ((imgH - range.endInclusive) / scaleFactorY).toInt().coerceAtLeast(0)
-                                    onCropChange("top", newTop)
-                                    onCropChange("bottom", newBottom)
-                                },
-                                valueRange = 0f..image.height.toFloat(),
-                                modifier = Modifier.fillMaxWidth(),
-                                colors = SliderDefaults.colors(thumbColor = Color.Yellow, activeTrackColor = Color.Yellow)
-                            )
-                        }
 
-                        // 应用裁剪按钮
-                        Button(
-                            onClick = {
-                                onCropSave()
-                            },
-                            modifier = Modifier.fillMaxWidth().height(40.dp),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = Color.Yellow,
-                                contentColor = Color.Black
-                            )
-                        ) {
-                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("应用裁剪", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                            Button(
+                                onClick = { onCropSave() },
+                                modifier = Modifier.height(38.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color.Yellow,
+                                    contentColor = Color.Black
+                                )
+                            ) {
+                                Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("应用裁剪", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
                     }
                 }

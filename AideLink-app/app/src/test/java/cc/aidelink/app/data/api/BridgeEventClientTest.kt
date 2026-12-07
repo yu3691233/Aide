@@ -2,6 +2,7 @@ package cc.aidelink.app.data.api
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 
@@ -23,5 +24,19 @@ class BridgeEventClientTest {
 
         assertFalse(headers.containsKey("X-Device-IP"))
         assertFalse(headers.containsKey("X-Device-Serial"))
+    }
+
+    @Test
+    fun `SSE auth header carries the bearer for the connected server`() {
+        assertEquals(
+            mapOf("Authorization" to "Bearer token-A"),
+            bridgeAuthHeaders("token-A"),
+        )
+    }
+
+    @Test
+    fun `SSE auth header is omitted without a usable token`() {
+        assertTrue(bridgeAuthHeaders(null).isEmpty())
+        assertTrue(bridgeAuthHeaders("  ").isEmpty())
     }
 }

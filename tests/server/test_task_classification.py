@@ -9,10 +9,16 @@ SERVER_DIR = Path(__file__).resolve().parents[2] / "server"
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from phone_chat_bridge import app
-from routes.task_routes import map_task_for_client
+from flask import Flask
+from routes.task_routes import map_task_for_client, task_bp
 from task_classification import normalize_classification, parse_classification_response
 from task_contracts import is_internal_test_task, summarize_tasks_for_project
+
+
+# Register only the routes under test; importing the live bridge starts desktop
+# scans, ADB and background monitors during test collection.
+app = Flask(__name__)
+app.register_blueprint(task_bp)
 
 
 class FakeRuntime:

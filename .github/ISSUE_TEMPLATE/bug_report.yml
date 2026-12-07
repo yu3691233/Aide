@@ -1,0 +1,28 @@
+name: 问题反馈
+description: 安装、连接或使用问题（请勿提交令牌和个人数据）
+body:
+  - type: input
+    id: version
+    attributes:
+      label: AideLink 版本和安装方式
+      placeholder: 版本号；EXE 或源码
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: 操作系统和架构
+      placeholder: Windows 10/11 x64；手机系统和浏览器版本（如相关）
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 复现步骤、预期结果和实际结果
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 脱敏后的日志或截图
+      description: 删除密钥、Cookie、配对令牌、项目内容和私人地址。安全漏洞请使用 SECURITY.md 的私下渠道。

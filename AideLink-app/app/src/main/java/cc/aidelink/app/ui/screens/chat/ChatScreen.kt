@@ -1310,7 +1310,10 @@ fun AideLinkChatScreen(
             monitors = state.monitors,
             selectedMonitor = state.selectedMonitor,
             windowFound = state.windowFound,
-            onSwitchMonitor = viewModel::switchDialogMonitor
+            onSwitchMonitor = viewModel::switchDialogMonitor,
+            autoCalibrating = state.autoCalibrating,
+            autoCalibrateHint = state.autoCalibrateHint,
+            onAutoCalibrateWidthAndInput = viewModel::autoCalibrateWidthAndInput
         )
     }
 }

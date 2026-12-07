@@ -157,6 +157,7 @@ mimocode.exe
 
 # ----- 调试文件 -----
 server/*.txt
+!server/requirements.txt
 server/*.xml
 server/logcat*.txt
 string_*.txt

@@ -1,0 +1,128 @@
+/* Third batch acceptance uses only an ephemeral loopback mock bridge. */
+'use strict';
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs');
+const readline = require('node:readline');
+const { chromium } = require(process.env.AIDELINK_PLAYWRIGHT_MODULE || 'playwright');
+const host = spawn(process.env.PYTHON || 'python', [path.join(__dirname, 'support/mobile_preview.py')], { cwd: path.resolve(__dirname, '..'), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+const lines = readline.createInterface({ input: host.stdout });
+let hostError = '';
+host.stderr.on('data', chunk => { hostError += chunk; });
+const ready = new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error(hostError || 'Preview startup timed out')), 15000);
+  lines.once('line', line => { clearTimeout(timer); try { resolve(JSON.parse(line).url); } catch (error) { reject(error); } });
+  host.once('error', reject);
+});
+async function run() {
+  const url = await ready;
+  const browser = await chromium.launch({ headless: true });
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const page = await context.newPage(); page.setDefaultTimeout(8000);
+  const errors = []; page.on('pageerror', error => errors.push(error.message));
+  let confirmClose = false, closePrompts = 0;
+  page.on('dialog', dialog => { closePrompts++; confirmClose ? dialog.accept() : dialog.dismiss(); });
+  const requests = () => page.evaluate(async () => (await (await fetch('/__test/state')).json()).requests);
+  const scenario = scenario => page.evaluate(async scenario => { await fetch('/__test/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ scenario }) }); }, scenario);
+  const open = async () => { await page.locator('#btn-ide-tools').click(); await page.waitForFunction(() => !document.getElementById('tools-capabilities').textContent.includes('正在读取')); };
+  const close = () => page.locator('#btn-close-ide-tools').click();
+  const crop = async () => { await page.locator('#btn-tools-crop').click(); await page.locator('#btn-tools-crop-save:not([disabled])').waitFor(); };
+  const waitWrite = () => page.waitForFunction(() => !window.__AideLinkMobileTestHarness.state.isIdeOperationBusy);
+  const result = regex => page.locator('#tools-result').getByText(regex).waitFor();
+  try {
+    await page.goto(`${url}/mobile/`, { waitUntil: 'networkidle' });
+    await page.evaluate(() => window.__AideLinkMobileTestHarness.stopPolling());
+    await open();
+    assert.equal(await page.locator('#btn-tools-project').isEnabled(), true);
+    assert.equal(await page.evaluate(() => window.__AideLinkMobileTestHarness.state.screenshotPaused), true);
+    await scenario('success');
+    await page.locator('#btn-tools-focus').click(); await result(/已聚焦/); await waitWrite();
+    await page.locator('#btn-tools-maximize').click(); await result(/最大化/); await waitWrite();
+    await page.locator('#btn-tools-project').click(); await result(/Mock open/); await waitWrite();
+    const writes = (await requests()).filter(req => req.method === 'POST');
+    assert.deepEqual(writes.map(req => [req.path, req.json]), [
+      ['/window/focus', { target: 'codex' }], ['/window/maximize', { target: 'codex' }],
+      ['/ide/codex/open-project', { path: 'C:/Projects/demo' }],
+    ]);
+    await page.locator('#btn-tools-history').click(); await page.locator('.tools-session').waitFor();
+    assert.match(await page.locator('.tools-session').innerText(), /<img/);
+    assert.equal(await page.evaluate(() => window.toolsXss), undefined);
+    assert.equal((await requests()).filter(req => req.path.includes('/open') && req.path.includes('/sessions/')).length, 0);
+    await page.locator('.tools-session').click(); await result(/Mock open/); await waitWrite();
+    assert.equal((await requests()).filter(req => req.path.includes('/sessions/') && req.path.endsWith('/open')).length, 1);
+    await scenario('capability-conflict');
+    await page.locator('#btn-tools-project').click(); await result(/不支持/); await waitWrite();
+    await scenario('stop-failure');
+    await page.locator('#btn-tools-stop').click();
+    assert.equal((await requests()).filter(req => req.path === '/api/stop-ide').length, 0);
+    confirmClose = true; await page.locator('#btn-tools-stop').click(); await result(/Mock close failure/); await waitWrite();
+    assert.equal(closePrompts, 2);
+    await scenario('success'); await page.locator('#btn-tools-stop').click(); await result(/Mock close requested/); await waitWrite();
+    assert.deepEqual((await requests()).find(req => req.path === '/api/stop-ide').json, { key: 'codex' });
+    await crop();
+    await page.locator('#tools-crop-left').fill('35');
+    assert.equal(await page.locator('#tools-crop-region').evaluate(el => el.style.left), '5.46875%');
+    await page.locator('#tools-crop-right').fill('9999'); assert.equal(await page.locator('#btn-tools-crop-save').isDisabled(), true);
+    await page.locator('#tools-crop-right').fill('30');
+    await page.locator('#btn-tools-crop-save').click(); await result(/裁剪已保存/); await waitWrite();
+    const saved = (await requests()).find(req => req.path === '/screenshot/crop-config' && req.method === 'POST').json;
+    assert.deepEqual(saved, { target: 'codex', monitor: 'mock-primary', expected_monitor: { name: 'mock-primary', left: 0, top: 0, right: 1920, bottom: 1080 }, left: 35, right: 30, top: 10, bottom: 15, calib_width: 640, calib_height: 400 });
+    await scenario('monitor-moved');
+    await page.locator('#btn-tools-crop-save').click(); await result(/已变化/); await waitWrite();
+    assert.equal((await requests()).filter(req => req.method === 'POST' && req.path === '/screenshot/crop-config').length, 0);
+    assert.equal(await page.locator('#tools-crop-left').inputValue(), '35');
+    assert.equal(await page.locator('#btn-tools-crop-save').isDisabled(), true);
+    await scenario('success'); await page.locator('#btn-tools-crop-reload').click(); await page.locator('#btn-tools-crop-save:not([disabled])').waitFor();
+    await scenario('crop-conflict'); await page.locator('#btn-tools-crop-save').click(); await result(/显示器已变化/); await waitWrite();
+    assert.equal(await page.locator('#btn-tools-crop-save').isDisabled(), true);
+    await scenario('preview-fallback'); await page.locator('#btn-tools-crop-reload').click(); await page.locator('#tools-crop-status').getByText(/无法捕获/).waitFor();
+    assert.equal(await page.locator('#btn-tools-crop-save').isDisabled(), true);
+    await scenario('window-missing'); await page.locator('#btn-tools-crop-reload').click(); await page.locator('#tools-crop-status').getByText(/window missing/).waitFor();
+    await close();
+    await scenario('profile-delayed');
+    await page.locator('#btn-ide-tools').click(); await page.locator('#ide-select').selectOption('cursor');
+    await page.locator('#ide-tools-dialog').waitFor({ state: 'hidden' }); await open();
+    await page.locator('#tools-capabilities').getByText(/不支持/).waitFor();
+    assert.equal(await page.locator('#btn-tools-project').isDisabled(), true);
+    assert.equal(await page.locator('#btn-tools-history').isDisabled(), true);
+    assert.equal(await page.locator('#btn-tools-focus').isDisabled(), true);
+    await scenario('launch-unconfirmed'); await page.locator('#btn-tools-launch').click(); await page.locator('#mobile-notice-text').getByText(/尚未确认运行/).waitFor();
+    await scenario('success'); await page.locator('#btn-tools-launch').click(); await page.locator('#mobile-notice-text').getByText(/已检测到运行/).waitFor();
+    await close(); await page.locator('#ide-select').selectOption('codex'); await open();
+    await scenario('window-operation-delayed'); await page.locator('#btn-tools-focus').click();
+    assert.equal(await page.locator('#btn-tools-stop').isDisabled(), true);
+    await page.locator('#ide-select').selectOption('cursor'); await open(); await waitWrite();
+    assert.equal(await page.locator('#tools-result').innerText(), '');
+    assert.deepEqual((await requests()).find(req => req.path === '/window/focus').json, { target: 'codex' });
+    await close(); await page.locator('#ide-select').selectOption('codex'); await scenario('success'); await open(); await crop();
+    await scenario('identity-delayed'); await page.locator('#btn-tools-crop-save').click();
+    await page.locator('#ide-select').selectOption('cursor'); await waitWrite();
+    assert.equal((await requests()).filter(req => req.method === 'POST' && req.path === '/screenshot/crop-config').length, 0);
+    await scenario('success'); await page.locator('#ide-select').selectOption('codex'); await open(); await crop();
+    for (const viewport of [{ width: 320, height: 568 }, { width: 430, height: 932 }, { width: 844, height: 390 }, { width: 390, height: 320 }]) {
+      await page.setViewportSize(viewport);
+      await page.waitForFunction(height => Math.abs(Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--app-viewport-height')) - height) <= 1, viewport.height);
+      const layout = await page.locator('#ide-tools-dialog .dialog-sheet').boundingBox();
+      assert.ok(layout.x >= -1 && layout.x + layout.width <= viewport.width + 1);
+      assert.ok(layout.y >= -1 && layout.y + layout.height <= viewport.height + 1, JSON.stringify({ viewport, layout }));
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      assert.equal(await page.locator('#btn-tools-refresh').evaluate(el => el.getBoundingClientRect().height >= 30), true);
+    }
+    const output = path.join(os.tmpdir(), 'aidelink-mobile-third-batch'); fs.mkdirSync(output, { recursive: true });
+    await page.screenshot({ path: path.join(output, 'crop-390x320.png') });
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.locator('#tools-crop-left').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: path.join(output, 'crop-390x844.png') });
+    await close();
+    await page.locator('#btn-project-badge').click(); await page.locator('.project-item[data-path="C:/Projects/second"]').click();
+    await page.waitForFunction(() => !window.__AideLinkMobileTestHarness.state.isSwitchingProject);
+    await open(); await page.locator('#btn-tools-project').click(); await waitWrite();
+    assert.equal((await requests()).findLast(req => req.path === '/ide/codex/open-project').json.path, 'C:/Projects/second');
+    assert.equal((await requests()).filter(req => req.path === '/send' || req.path.includes('/dispatch')).length, 0);
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({ ok: true, groups: 12, screenshots: output }));
+  } finally { await browser.close(); }
+}
+run().catch(error => { console.error(error); process.exitCode = 1; }).finally(() => { lines.close(); host.kill(); });

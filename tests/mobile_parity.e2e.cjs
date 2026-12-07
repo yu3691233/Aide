@@ -1,0 +1,195 @@
+/* First-batch acceptance: real mobile JS against the loopback mock bridge. */
+'use strict';
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const path = require('node:path');
+const os = require('node:os');
+const fs = require('node:fs');
+const readline = require('node:readline');
+const { chromium } = require(process.env.AIDELINK_PLAYWRIGHT_MODULE || 'playwright');
+const root = path.resolve(__dirname, '..');
+const host = spawn(process.env.PYTHON || 'python', [path.join(__dirname, 'support/mobile_preview.py')], { cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+const lines = readline.createInterface({ input: host.stdout });
+let hostError = '';
+host.stderr.on('data', chunk => { hostError += chunk; });
+const ready = new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error(hostError || 'Preview startup timed out')), 15000);
+  lines.once('line', line => { clearTimeout(timer); try { resolve(JSON.parse(line).url); } catch (error) { reject(error); } });
+  host.once('error', reject);
+});
+
+async function run() {
+  const url = await ready;
+  const browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  page.setDefaultTimeout(8000);
+  const errors = [];
+  page.on('pageerror', error => errors.push(error.message));
+  let confirmDelete = false;
+  page.on('dialog', dialog => confirmDelete ? dialog.accept() : dialog.dismiss());
+  const scenario = value => page.evaluate(async value => {
+    await fetch('/__test/control', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ scenario: value }) });
+  }, value);
+  const requests = () => page.evaluate(async () => (await (await fetch('/__test/state')).json()).requests);
+  const settleWrites = () => page.waitForFunction(() => !window.__AideLinkMobileTestHarness.state.isInputWriteBusy && !window.__AideLinkMobileTestHarness.state.activeTaskWriteIds.size);
+  const openDraft = () => page.locator('.task-card[data-task-id="task-draft-1"]').click();
+  const refreshDetail = async () => {
+    await Promise.all([page.waitForResponse(response => response.url().endsWith('/api/tasks/task-draft-1')), page.locator('#btn-refresh-task-detail').click()]);
+  };
+  try {
+    await page.goto(`${url}/mobile/`, { waitUntil: 'networkidle' });
+    await page.evaluate(() => window.__AideLinkMobileTestHarness.stopPolling());
+    assert.equal(await page.locator('#current-project-name').innerText(), 'demo');
+    await page.locator('#btn-project-badge').click();
+    assert.equal(await page.locator('#settings-dialog').isVisible(), true);
+    await page.locator('#btn-close-settings').click();
+    await page.locator('#btn-ide-tools').click();
+    assert.match(await page.locator('#ide-tools-status').innerText(), /Codex.*运行中/);
+    await page.locator('#btn-close-ide-tools').click();
+
+    await page.locator('[data-tab="all"]').click();
+    assert.equal(await page.locator('.task-card').count(), 2);
+    assert.equal(await page.locator('#task-count').innerText(), '2 / 2');
+    await page.locator('#task-ide-filter').selectOption('current');
+    assert.equal(await page.locator('.task-card').count(), 1);
+    await page.locator('#task-ide-filter').selectOption('all');
+    await page.locator('#task-search').fill('审查');
+    assert.equal(await page.locator('.task-card').getAttribute('data-task-id'), 'task-queued-1');
+    await page.locator('#task-search').fill('没有匹配');
+    assert.equal(await page.locator('.task-card').count(), 0);
+    await page.locator('#task-search').fill('');
+
+    await openDraft();
+    await page.locator('#task-thread-list').getByText('关联任务原始输入').waitFor();
+    assert.equal(await page.locator('#task-thread-list').getByText('另一 IDE 的记录').count(), 0);
+    await page.locator('#btn-task-edit').click();
+    await page.locator('#task-edit-text').fill('第一批修改\n保留多行');
+    await page.locator('#task-feedback-input').fill('刷新不能丢失的输入');
+    await page.setViewportSize({ width: 390, height: 320 });
+    await page.waitForTimeout(60);
+    const editorBox = await page.locator('#task-detail-dialog .dialog-sheet').boundingBox();
+    assert.ok(editorBox.y >= 0 && editorBox.y + editorBox.height <= 321, 'task editor must fit the keyboard-sized viewport');
+    await page.locator('#btn-task-save-edit').scrollIntoViewIfNeeded();
+    assert.equal(await page.locator('#btn-task-save-edit').isVisible(), true);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await refreshDetail();
+    assert.equal(await page.locator('#task-edit-text').inputValue(), '第一批修改\n保留多行');
+    assert.equal(await page.locator('#task-feedback-input').inputValue(), '刷新不能丢失的输入');
+    assert.equal(await page.locator('#btn-modal-dispatch').isDisabled(), true, 'unsaved edit cannot dispatch the old task text');
+    await page.locator('#btn-close-task-detail').click();
+    await openDraft();
+    assert.equal(await page.locator('#task-edit-text').inputValue(), '第一批修改\n保留多行');
+    await page.locator('#task-edit-text').fill('');
+    await page.locator('#btn-close-task-detail').click();
+    await openDraft();
+    assert.equal(await page.locator('#task-edit-text').inputValue(), '', 'an intentionally cleared edit must also survive reopening');
+    await page.locator('#task-edit-text').fill('第一批修改\n保留多行');
+
+    await scenario('edit-failure');
+    await page.locator('#btn-task-save-edit').click();
+    await settleWrites();
+    assert.match(await page.locator('#mobile-notice-text').innerText(), /修改未确认/);
+    assert.equal(await page.locator('#task-edit-text').inputValue(), '第一批修改\n保留多行');
+    await scenario('edit-delayed');
+    await page.locator('#btn-task-save-edit').click();
+    await page.waitForFunction(() => window.__AideLinkMobileTestHarness.state.activeTaskWriteIds.size === 1);
+    await page.locator('#task-edit-text').fill('提交期间继续编辑');
+    await settleWrites();
+    assert.equal(await page.locator('#task-edit-text').inputValue(), '提交期间继续编辑');
+    assert.equal(await page.locator('#task-edit-section').isVisible(), true);
+    await scenario('success');
+    await page.locator('#btn-task-save-edit').click();
+    await settleWrites();
+    assert.equal(await page.locator('#task-edit-section').isVisible(), false);
+    const edit = (await requests()).find(request => request.path === '/api/tasks/edit');
+    assert.deepEqual(edit.json, { task_id: 'task-draft-1', message: '提交期间继续编辑' });
+    await page.locator('#task-dispatch-target').selectOption('cursor');
+    await page.locator('#btn-modal-dispatch').click();
+    await settleWrites();
+    const dispatch = (await requests()).find(request => request.path.endsWith('/dispatch'));
+    assert.deepEqual(dispatch.json, { target_ide: 'cursor' });
+    await openDraft();
+    assert.equal(await page.locator('#task-detail-status').innerText(), '进行中');
+    assert.match(await page.locator('#task-feedback-hint').innerText(), /发送到任务 IDE/);
+    assert.equal(await page.locator('#btn-task-edit').isVisible(), false);
+    await page.locator('#task-feedback-input').fill('确认继续执行的补充指令');
+    await page.locator('#btn-submit-task-feedback').click();
+    await settleWrites();
+    assert.match(await page.locator('#task-thread-list').innerText(), /确认继续执行/);
+    assert.match(await page.locator('#task-feedbacks-list').innerText(), /确认继续执行/);
+    await page.locator('#btn-close-task-detail').click();
+
+    await scenario('success');
+    await page.locator('#chat-input').fill('手机输入第一行');
+    await page.locator('#chat-input').press('Enter');
+    assert.equal((await requests()).filter(request => request.path === '/send').length, 0);
+    assert.match(await page.locator('#chat-input').inputValue(), /\n/);
+    await page.locator('#chat-input').evaluate(input => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true, bubbles: true })));
+    assert.equal((await requests()).filter(request => request.path === '/send').length, 0);
+    await page.locator('#chat-input').press('Control+Enter');
+    await settleWrites();
+    assert.equal((await requests()).filter(request => request.path === '/send').length, 1);
+    await page.locator('[data-view="history"]').click();
+    await page.locator('#history-list').getByText('手机输入第一行').waitFor();
+    assert.equal(await page.locator('#history-list').getByText('另一 IDE 的记录').count(), 0);
+    await scenario('history-failure');
+    await page.locator('#btn-refresh-history').click();
+    await page.locator('#history-list').getByText(/记录读取失败/).waitFor();
+    assert.match(await page.locator('#history-list').innerText(), /手机输入第一行/);
+    await scenario('success');
+    await page.locator('#ide-select').selectOption('cursor');
+    await page.locator('#history-list').getByText('另一 IDE 的记录').waitFor();
+    assert.equal(await page.locator('#history-list').getByText('手机输入第一行').count(), 0);
+    await page.locator('[data-view="tasks"]').click();
+    await scenario('ide-list-failure');
+    await page.evaluate(() => window.__AideLinkMobileTestHarness.loadDesktopIdes());
+    assert.equal(await page.locator('#ide-select').inputValue(), 'cursor');
+    await scenario('task-list-failure');
+    await page.locator('#btn-refresh-tasks').click();
+    await page.locator('#tasks-list').getByText(/网络读取失败/).waitFor();
+    assert.equal(await page.locator('.task-card').count(), 2);
+
+    await scenario('success');
+    await page.locator('#btn-project-badge').click();
+    await page.locator('.project-item[data-path="C:/Projects/second"]').click();
+    await page.waitForFunction(() => window.__AideLinkMobileTestHarness.state.tasksProject === 'C:/Projects/second');
+    assert.equal(await page.locator('.task-card[data-task-id="task-draft-1"]').count(), 0);
+    const failed = page.locator('.task-card[data-task-id="task-failed-1"]');
+    await failed.click();
+    assert.equal(await page.locator('#btn-submit-task-feedback').innerText(), '记录备注');
+    await scenario('delete-failure');
+    confirmDelete = true;
+    await page.locator('#btn-task-delete').click();
+    await settleWrites();
+    assert.equal(await page.locator('#task-detail-dialog').isVisible(), true);
+    assert.match(await page.locator('#mobile-notice-text').innerText(), /删除未确认/);
+    await scenario('success');
+    confirmDelete = false;
+    await page.locator('#btn-task-delete').click();
+    assert.equal((await requests()).filter(request => request.method === 'DELETE').length, 0);
+    confirmDelete = true;
+    await page.locator('#btn-task-delete').click();
+    await settleWrites();
+    assert.equal(await page.locator('.task-card[data-task-id="task-failed-1"]').count(), 0);
+
+    const screenshotDir = path.join(os.tmpdir(), 'aidelink-mobile-first-batch');
+    fs.mkdirSync(screenshotDir, { recursive: true });
+    if (await page.locator('#mobile-notice').isVisible()) await page.locator('#btn-dismiss-notice').click();
+    for (const [width, height] of [[320, 640], [390, 844], [430, 932], [844, 390], [390, 320]]) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(60);
+      const layout = await page.evaluate(() => ({ width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight, footer: document.querySelector('#chat-input-bar').getBoundingClientRect().bottom, taskHeight: document.querySelector('#tasks-list').clientHeight }));
+      assert.ok(layout.width <= width && layout.height <= height + 1, `${width}x${height} document overflow`);
+      assert.ok(Math.abs(layout.footer - height) < 2, `${width}x${height} input bar not visible`);
+      assert.ok(layout.taskHeight > 20, `${width}x${height} task feed collapsed`);
+      await page.screenshot({ path: path.join(screenshotDir, `first-batch-${width}x${height}.png`) });
+    }
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({ status: 'passed', screenshotDir, checks: ['project shortcut', 'IDE entry', 'search and filters', 'task edit and draft retention', 'explicit dispatch target', 'task thread and feedback', 'IME and Enter', 'history isolation and errors', 'delete confirmation', 'five viewport layouts'] }, null, 2));
+  } finally {
+    await browser.close();
+    host.kill();
+    lines.close();
+  }
+}
+run().catch(error => { console.error(error.stack || error); process.exitCode = 1; host.kill(); lines.close(); });

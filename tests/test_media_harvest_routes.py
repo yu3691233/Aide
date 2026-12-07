@@ -623,8 +623,13 @@ class ExtensionHarvestFallbackTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual("harvest_video", enqueue.call_args.kwargs["action"])
         self.assertEqual(30, enqueue.call_args.kwargs["harvest_rule"]["wait_timeout_sec"])
-        self.assertGreater(wait.call_args.kwargs["claim_timeout"], 0)
+        self.assertEqual(20.0, wait.call_args.kwargs["claim_timeout"])
         self.assertEqual("https://cdn.example/video.mp4?token=secret", download.call_args.args[0])
+
+        with patch("routes.web_injection_command_routes.enqueue_web_command", return_value={"id": "command_2"}), \
+             patch("routes.web_injection_command_routes.wait_web_command", return_value={"status": "failed", "error": "offline"}) as long_wait:
+            harvest_routes._capture_video_via_bound_extension(target, rule, "F:/out.mp4", 600, cancel_event)
+        self.assertEqual(90.0, long_wait.call_args.kwargs["claim_timeout"])
 
 
 class ScanAllTabsTests(unittest.TestCase):

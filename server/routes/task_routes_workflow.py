@@ -4,7 +4,7 @@ from datetime import datetime
 from flask import jsonify, request
 
 from json_utils import safe_read_json, safe_write_json
-from paths import BRIDGE_DIR
+from paths import STATE_DIR
 from .task_routes import task_bp
 
 
@@ -198,7 +198,7 @@ def api_test_result():
                 "result": result,
                 "timestamp": time.time()
             }
-            result_file = os.path.join(BRIDGE_DIR, "state", f"test_result_{ide_key}.json")
+            result_file = os.path.join(str(STATE_DIR), f"test_result_{ide_key}.json")
             os.makedirs(os.path.dirname(result_file), exist_ok=True)
             safe_write_json(result_file, res_data)
             return jsonify({"ok": True, "message": "测试结果上报成功"})
@@ -209,7 +209,7 @@ def api_test_result():
     if not ide_key:
         return jsonify({"ok": False, "error": "Missing 'ide_key'"}), 400
 
-    task_file = os.path.join(BRIDGE_DIR, "state", f"test_task_{ide_key}.json")
+    task_file = os.path.join(str(STATE_DIR), f"test_task_{ide_key}.json")
     if not os.path.exists(task_file):
         return jsonify({"ok": False, "error": f"找不到目标 IDE '{ide_key}' 的已分发测试任务"}), 404
 
@@ -236,12 +236,12 @@ def api_test_result():
                 }
             })
 
-        json_file = os.path.join(BRIDGE_DIR, "state", f"test_result_{ide_key}.json")
+        json_file = os.path.join(str(STATE_DIR), f"test_result_{ide_key}.json")
         if os.path.exists(json_file):
             data = safe_read_json(json_file, {})
             return jsonify({"ok": True, "status": "completed", "data": data})
 
-        md_file = os.path.join(BRIDGE_DIR, "state", f"test_result_{ide_key}.md")
+        md_file = os.path.join(str(STATE_DIR), f"test_result_{ide_key}.md")
         if os.path.exists(md_file):
             with open(md_file, "r", encoding="utf-8") as f:
                 md_content = f.read()

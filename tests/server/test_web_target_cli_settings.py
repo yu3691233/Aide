@@ -152,6 +152,177 @@ class WebTargetCliSettingsTests(unittest.TestCase):
         self.assertTrue(resolved["ok"])
         self.assertEqual(first["id"], resolved["target"]["id"])
 
+    def test_extension_resolver_reuses_unique_account_after_browser_restart(self):
+        misc_routes._write_web_targets([{
+            "id": "target_chatgpt_profile_9",
+            "name": "chatgpt.com（9920118-Chrome）",
+            "platform_id": "auto_chatgpt_com",
+            "account_email": "9920118@gmail.com",
+            "browser_instance_id": "old-instance",
+            "account_key": "extension:old-instance:chatgpt.com:window:1:tab:10",
+            "browser_window_id": 1,
+            "browser_tab_id": 10,
+            "launch_url": "https://chatgpt.com/images#aidelink_target=target_chatgpt_profile_9",
+        }])
+
+        resolved = self.client.post("/api/web-targets/resolve-extension", json={
+            "browser_instance_id": "new-instance",
+            "browser_window_id": 7,
+            "browser_tab_id": 70,
+            "account_email": "9920118@gmail.com",
+            "url": "https://chatgpt.com/images",
+        }).get_json()
+
+        self.assertTrue(resolved["ok"])
+        self.assertEqual("target_chatgpt_profile_9", resolved["target"]["id"])
+
+    def test_extension_resolver_fails_closed_for_ambiguous_same_account_profiles(self):
+        misc_routes._write_web_targets([
+            {
+                "id": "target_chatgpt_profile_9a",
+                "account_email": "9920118@gmail.com",
+                "launch_url": "https://chatgpt.com/images",
+            },
+            {
+                "id": "target_chatgpt_profile_9b",
+                "account_email": "9920118@gmail.com",
+                "launch_url": "https://chatgpt.com/images",
+            },
+        ])
+
+        resolved = self.client.post("/api/web-targets/resolve-extension", json={
+            "browser_instance_id": "new-instance",
+            "browser_window_id": 7,
+            "browser_tab_id": 70,
+            "account_email": "9920118@gmail.com",
+            "url": "https://chatgpt.com/images",
+        }).get_json()
+
+        self.assertTrue(resolved["ok"])
+        self.assertIsNone(resolved["target"])
+
+    def test_extension_status_finds_existing_target_on_new_tab_of_same_profile(self):
+        misc_routes._write_web_targets([{
+            "id": "target_dola_chrome_default",
+            "name": "dola.com（129-Chrome）",
+            "platform_id": "dola",
+            "account_email": "1297290@gmail.com",
+            "browser_instance_id": "chrome-instance-1",
+            "account_key": "extension:chrome-instance-1:dola.com:window:1:tab:10",
+            "browser_window_id": 1,
+            "browser_tab_id": 10,
+            "launch_url": "https://www.dola.com/chat/old",
+        }])
+
+        response = self.client.post("/api/web-targets/extension-status", json={
+            "browser_instance_id": "chrome-instance-1",
+            "browser_window_id": 1,
+            "browser_tab_id": 20,
+            "page_url": "https://www.dola.com/chat/new",
+            "account_email": "1297290@gmail.com",
+        })
+
+        self.assertEqual(200, response.status_code)
+        body = response.get_json()
+        self.assertEqual(["target_dola_chrome_default"], [item["id"] for item in body["matches"]])
+        self.assertEqual("target_dola_chrome_default", body["recommended_target_id"])
+        self.assertEqual("account_email", body["matches"][0]["match_reason"])
+
+    def test_extension_rebind_updates_page_identity_without_creating_target(self):
+        misc_routes._write_web_targets([{
+            "id": "target_dola_chrome_default",
+            "name": "dola.com（129-Chrome）",
+            "platform_id": "dola",
+            "account_email": "1297290@gmail.com",
+            "browser_instance_id": "chrome-instance-1",
+            "account_key": "extension:chrome-instance-1:dola.com:window:1:tab:10",
+            "browser_window_id": 1,
+            "browser_tab_id": 10,
+            "launch_url": "https://www.dola.com/chat/old",
+        }])
+
+        response = self.client.post("/api/web-targets/rebind-extension", json={
+            "target_id": "target_dola_chrome_default",
+            "browser_instance_id": "chrome-instance-1",
+            "browser_window_id": 1,
+            "browser_tab_id": 20,
+            "page_id": "page-session:20",
+            "page_url": "https://www.dola.com/chat/new",
+            "page_title": "新对话 - Dola",
+            "account_email": "1297290@gmail.com",
+            "selector": "[contenteditable]",
+            "prompt_selectors": ["[contenteditable]"],
+        })
+
+        self.assertEqual(200, response.status_code)
+        target = response.get_json()["target"]
+        self.assertEqual("target_dola_chrome_default", target["id"])
+        self.assertEqual(20, target["browser_tab_id"])
+        self.assertEqual("page-session:20", target["web_page_id"])
+        self.assertEqual("https://www.dola.com/chat/new", target["launch_url"])
+        self.assertEqual(1, len(misc_routes._read_web_targets()))
+
+    def test_extension_rebind_rejects_different_account(self):
+        misc_routes._write_web_targets([{
+            "id": "target_dola_chrome_default",
+            "platform_id": "dola",
+            "account_email": "1297290@gmail.com",
+            "browser_instance_id": "chrome-instance-1",
+            "launch_url": "https://www.dola.com/chat/old",
+        }])
+
+        response = self.client.post("/api/web-targets/rebind-extension", json={
+            "target_id": "target_dola_chrome_default",
+            "browser_instance_id": "chrome-instance-1",
+            "browser_window_id": 1,
+            "browser_tab_id": 20,
+            "page_id": "page-session:20",
+            "page_url": "https://www.dola.com/chat/new",
+            "account_email": "another@example.com",
+        })
+
+        self.assertEqual(409, response.status_code)
+        self.assertIn("拒绝重绑定", response.get_json()["error"])
+
+    def test_extension_version_can_select_aide_video_locator_copy(self):
+        extension = Path(self.tmp.name) / "locator-extension"
+        extension.mkdir()
+        (extension / "manifest.json").write_text('{"version":"2.5.9"}', encoding="utf-8")
+        with patch.dict("os.environ", {"AIDELINK_LOCATOR_EXTENSION_DIR": str(extension)}):
+            response = self.client.get("/api/web-extension/version?extension=locator")
+        self.assertEqual(200, response.status_code)
+        self.assertEqual("2.5.9", response.get_json()["version"])
+
+    def test_open_page_reuses_current_live_extension_page(self):
+        misc_routes._write_web_targets([{
+            "id": "target_dola_chrome_default",
+            "launch_url": "https://www.dola.com/chat/old-session",
+            "web_page_id": "old-page",
+        }])
+        live_page = {
+            "target_id": "target_dola_chrome_default",
+            "page_id": "current-page",
+            "page_url": "https://www.dola.com/chat",
+        }
+        with patch(
+            "routes.web_injection_command_routes.list_open_extension_pages",
+            return_value=[live_page],
+        ), patch(
+            "routes.web_injection_command_routes._resolve_live_page_id",
+            return_value="current-page",
+        ), patch("media_watcher.open_target_page") as open_page:
+            response = self.client.post(
+                "/api/web-targets/open-page",
+                json={"target": {"id": "target_dola_chrome_default"}},
+            )
+
+        body = response.get_json()
+        self.assertTrue(body["ok"])
+        self.assertTrue(body["reused"])
+        self.assertEqual("current-page", body["page_id"])
+        self.assertEqual("https://www.dola.com/chat", body["url"])
+        open_page.assert_not_called()
+
     def test_dreamina_free_account_defaults_to_one_generation_per_day(self):
         response = self.client.post("/api/web-targets/register", json={
             "id": "target_dreamina_free",

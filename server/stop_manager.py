@@ -20,12 +20,14 @@ import time
 import signal
 import psutil
 from pathlib import Path
+from paths import MANAGER_PID_FILE, DATA_DIR
+from process_scope import is_aidelink_child
 
 # ============================================================
 # 常量
 # ============================================================
 BASE_DIR = Path(__file__).parent.resolve()
-PID_FILE = BASE_DIR / "manager.pid"
+PID_FILE = MANAGER_PID_FILE
 FLASK_SERVICE_NAME = "phone_chat_bridge.py"
 WATCHDOG_SERVICE_NAME = "bridge_watchdog.py"
 
@@ -68,7 +70,7 @@ def stop_manager(force=False):
 
         # 验证是否是管理器进程
         cmdline = " ".join(proc.cmdline())
-        if not any(name in cmdline for name in ("manager.py", "manager_tray.py", "tray_app.py")):
+        if not is_aidelink_child(proc, BASE_DIR, {"manager.py", "manager_tray.py", "tray_app.py"}):
             PID_FILE.unlink(missing_ok=True)
             return False, f"PID {pid} 不是管理器进程，已清理 PID 文件"
 
@@ -109,7 +111,7 @@ def stop_flask_service(force=False):
     for proc in psutil.process_iter(attrs=["pid", "name", "cmdline"]):
         try:
             cmdline = proc.info.get("cmdline") or []
-            if any(FLASK_SERVICE_NAME in part for part in cmdline):
+            if is_aidelink_child(proc, BASE_DIR, {FLASK_SERVICE_NAME}):
                 if force:
                     proc.kill()
                     proc.wait(timeout=5)
@@ -134,7 +136,7 @@ def stop_watchdog(force=False):
     for proc in psutil.process_iter(attrs=["pid", "cmdline"]):
         try:
             cmdline = " ".join(proc.info.get("cmdline") or [])
-            if WATCHDOG_SERVICE_NAME not in cmdline:
+            if not is_aidelink_child(proc, BASE_DIR, {WATCHDOG_SERVICE_NAME}):
                 continue
             if force:
                 proc.kill()
@@ -155,24 +157,13 @@ def stop_watchdog(force=False):
 
 def stop_aidelink_processes(force=True):
     """Stop every AideLink child in this installation, including stale trays."""
-    base = str(BASE_DIR).lower()
     stopped = 0
     for proc in psutil.process_iter(attrs=["pid", "cmdline"]):
         try:
             if proc.pid == os.getpid():
                 continue
-            cmdline = " ".join(proc.info.get("cmdline") or [])
-            # The Flask worker is launched as the embedded runtime's python.exe
-            # and may not contain one of the child-script markers. Restrict the
-            # match to this installation so unrelated Python applications stay
-            # untouched, then stop any process whose command line belongs here.
-            if base not in cmdline.lower():
-                try:
-                    exe = (proc.exe() or "").lower()
-                except Exception:
-                    exe = ""
-                if base not in exe:
-                    continue
+            if not is_aidelink_child(proc, BASE_DIR):
+                continue
             if force:
                 proc.kill()
             else:
@@ -208,6 +199,14 @@ def main():
         success2, msg2 = stop_flask_service(force=force)
         print(f"  Flask: {msg2}")
         print(f"  子进程: 已停止 {stop_aidelink_processes(force=True)} 个")
+
+    if "--cleanup-startup" in args:
+        from startup_tasks import remove_owned_startup_tasks, remove_owned_legacy_run_value
+        remove_owned_startup_tasks(BASE_DIR)
+        remove_owned_legacy_run_value(BASE_DIR)
+    if "--purge-user-data" in args:
+        from data_paths import purge_managed_data
+        purge_managed_data(BASE_DIR, DATA_DIR, clear_legacy=True)
 
     # 清理 PID 文件（确保）
     PID_FILE.unlink(missing_ok=True)

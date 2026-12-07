@@ -24,7 +24,6 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -34,6 +33,17 @@ internal fun bridgeDeviceHeaders(deviceIp: String?, deviceSerial: String?): Map<
     buildMap {
         deviceIp?.trim()?.takeIf { it.isNotEmpty() }?.let { put("X-Device-IP", it) }
         deviceSerial?.trim()?.takeIf { it.isNotEmpty() }?.let { put("X-Device-Serial", it) }
+    }
+
+/**
+ * 事件流的鉴权头。
+ *
+ * 令牌必须属于这条流实际连接的服务器作用域，否则不带 Authorization
+ * （宁可让服务端返回 401，也不要把 A 的令牌发给 B）。
+ */
+internal fun bridgeAuthHeaders(token: String?): Map<String, String> =
+    buildMap {
+        token?.trim()?.takeIf { it.isNotEmpty() }?.let { put("Authorization", "Bearer $it") }
     }
 
 /**
@@ -73,6 +83,7 @@ class BridgeEventClient @Inject constructor(
     private var connectJob: Job? = null
     private var connected = false
     private var lastEventId: Long = 0
+    private var currentBaseUrl: String? = null
 
     fun isConnected(): Boolean = connected
 
@@ -82,21 +93,27 @@ class BridgeEventClient @Inject constructor(
      */
     fun start(baseUrl: String) {
         stop()
+        // 换服务器时事件 id 不能延续：另一台电脑的 id 空间无关。
+        if (currentBaseUrl != baseUrl) {
+            lastEventId = 0
+        }
+        currentBaseUrl = baseUrl
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         this.scope = scope
         connectJob = scope.launch {
             var retryDelay = RECONNECT_BASE_MS
             while (true) {
                 try {
-                    val reachableUrl = probeReachableUrl(baseUrl)
-                    Log.d(TAG, "Connecting to ${reachableUrl}/events/stream (original: $baseUrl)")
+                    // 只连配置好的地址：自动改主机会悄悄换掉身份和作用域。
+                    // 明确的备选服务器由 ConnectionService 负责切换。
+                    Log.d(TAG, "Connecting to $baseUrl/events/stream")
 
                     // 断网恢复后，先补发错过的事件
                     if (lastEventId > 0) {
-                        catchUpMissedEvents(reachableUrl)
+                        catchUpMissedEvents(baseUrl)
                     }
 
-                    connectSse(reachableUrl)
+                    connectSse(baseUrl)
                     retryDelay = RECONNECT_BASE_MS
                 } catch (e: CancellationException) {
                     throw e
@@ -140,51 +157,6 @@ class BridgeEventClient @Inject constructor(
         }
     }
 
-    /**
-     * 探测可达的服务器 URL。
-     * 如果 baseUrl 连不上，尝试查询 /server/ips 获取所有 IP，逐个探测。
-     */
-    private suspend fun probeReachableUrl(baseUrl: String): String {
-        // 先尝试原始 baseUrl
-        if (isReachable(baseUrl)) {
-            return baseUrl
-        }
-        // 原始连不上，查询服务器所有 IP
-        return try {
-            val ipsUrl = "$baseUrl/server/ips"
-            Log.d(TAG, "Original URL unreachable, querying $ipsUrl")
-            val response = bridgeApi.client.get(ipsUrl)
-            if (response.status.isSuccess()) {
-                val body = response.bodyAsText()
-                val json = Json.parseToJsonElement(body).jsonObject
-                val ips = json["ips"]?.toString()?.trim('[', ']', '"', ' ')
-                    ?.split(",")?.map { it.trim().trim('"') } ?: emptyList()
-                Log.d(TAG, "Server IPs: $ips")
-                // 逐个尝试，返回第一个能连通的
-                for (ip in ips) {
-                    val testUrl = "http://$ip:5000"
-                    if (isReachable(testUrl)) {
-                        Log.i(TAG, "Found reachable URL: $testUrl")
-                        return testUrl
-                    }
-                }
-            }
-            baseUrl  // 都连不上，返回原始
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to query server IPs: ${e.message}")
-            baseUrl
-        }
-    }
-
-    private suspend fun isReachable(url: String): Boolean {
-        return try {
-            val r = bridgeApi.client.get("$url/ping")
-            r.status.isSuccess()
-        } catch (e: Exception) {
-            false
-        }
-    }
-
     fun stop() {
         connectJob?.cancel()
         connectJob = null
@@ -212,6 +184,8 @@ class BridgeEventClient @Inject constructor(
             }
             install(io.ktor.client.plugins.logging.Logging) {
                 level = io.ktor.client.plugins.logging.LogLevel.HEADERS
+                // 日志里不能出现 Bearer 明文。
+                sanitizeHeader { header -> header.equals(HttpHeaders.Authorization, ignoreCase = true) }
                 logger = object : io.ktor.client.plugins.logging.Logger {
                     override fun log(message: String) {
                         Log.d("BridgeEventClient.Http", message)
@@ -233,6 +207,9 @@ class BridgeEventClient @Inject constructor(
     private suspend fun connectSse(baseUrl: String) {
         val url = "$baseUrl/events/stream?types=ide.notification&types=ide.task_done&types=task.done&types=task.failed&types=task.pending_test&types=app.update_available&types=app.command&max_queue=100&idle_timeout=20"
         val client = getSseClient()
+        // 令牌按这条流实际连接的服务器作用域取：对不上就不带 Authorization。
+        val token = bridgeApi.tokenFor(baseUrl)
+        val serverScope = BridgeServerScope.keyOf(baseUrl)
 
         val statement = client.prepareGet(url) {
             header(HttpHeaders.Accept, "text/event-stream")
@@ -240,9 +217,17 @@ class BridgeEventClient @Inject constructor(
             bridgeDeviceHeaders(bridgeApi.deviceIp, bridgeApi.deviceSerial).forEach { (name, value) ->
                 header(name, value)
             }
+            bridgeAuthHeaders(token).forEach { (name, value) ->
+                header(name, value)
+            }
         }
 
         statement.execute { response ->
+            if (response.status.value == 401) {
+                // 令牌失效：通知上层清掉这个作用域的令牌并重新配对。
+                bridgeApi.reportUnauthorized(serverScope)
+                throw RuntimeException("SSE HTTP 401 unauthorized")
+            }
             if (!response.status.isSuccess()) {
                 throw RuntimeException("SSE HTTP ${response.status.value}")
             }

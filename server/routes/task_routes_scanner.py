@@ -5,7 +5,7 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from paths import BRIDGE_DIR as BASE_DIR
+from paths import DATA_DIR, STATE_DIR
 from json_utils import safe_read_json, safe_write_json
 
 
@@ -15,11 +15,11 @@ logger = logging.getLogger("manager")
 BUG_REPEAT_THRESHOLD = 5
 
 # 增量扫描：每次扫描到哪个字节偏移，写到 state/scan_state.json
-SCAN_STATE_FILE = BASE_DIR / "state" / "bug_scan_state.json"
-SIGNATURE_COUNTS_FILE = BASE_DIR / "state" / "bug_signature_counts.json"
+SCAN_STATE_FILE = STATE_DIR / "bug_scan_state.json"
+SIGNATURE_COUNTS_FILE = STATE_DIR / "bug_signature_counts.json"
 
 # 已见 bug 签名落盘（独立于任务是否被删除）
-SEEN_BUG_SIGS_FILE = BASE_DIR / "state" / "seen_bug_signatures.json"
+SEEN_BUG_SIGS_FILE = STATE_DIR / "seen_bug_signatures.json"
 
 # 已知假阳性的 file 路径前缀或 error_line 子串；任一命中即跳过
 _FALSE_POSITIVE_FILE_PREFIXES = (
@@ -221,7 +221,7 @@ def scan_logs_for_errors_and_create_tasks(force=False):
 
     counts = _load_signature_counts()
     seen = _load_seen_signatures()
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
 
     occurrences_by_sig = defaultdict(int)
     sample_block_by_sig = {}

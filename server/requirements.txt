@@ -1,0 +1,2 @@
+# Windows x64 / Python 3.12: source installs and EXE builds use one dependency set.
+-r requirements.lock

@@ -1,7 +1,7 @@
 import os
 import time
 from datetime import datetime
-from paths import BRIDGE_DIR, HISTORY_FILE, CLIPBOARD_FILE
+from paths import DATA_DIR, HISTORY_FILE, CLIPBOARD_FILE
 from json_utils import safe_read_json, safe_write_json
 from task_runtime import TaskRuntime
 
@@ -18,7 +18,7 @@ def detect_category(text):
         return "prompt"
     return "text"
 
-runtime = TaskRuntime(BRIDGE_DIR)
+runtime = TaskRuntime(DATA_DIR)
 
 def init_files():
     if not os.path.exists(HISTORY_FILE):

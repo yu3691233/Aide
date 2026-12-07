@@ -8,7 +8,7 @@ async function loadConfig() {
 
   
 
-  document.getElementById('cfg-flask-host').value = config.flask_host || '0.0.0.0';
+  document.getElementById('cfg-flask-host').value = config.flask_host || '127.0.0.1';
 
   document.getElementById('cfg-flask-port').value = config.flask_port || 5000;
 
@@ -1875,13 +1875,22 @@ async function loadDevices() {
 
     
 
+    // ADB 缺失只影响无线调试、启动 App 与 APK 安装；
+    // 手机网页与普通 App 的局域网连接不依赖 ADB，不加任何拦截或禁用。
+
+    const adbHint = (res.adb_available === false)
+
+      ? '<div style="color: var(--text-muted); font-size: 12px; margin-bottom: 8px;">⚠️ ' + escapeHtml(res.adb_note || '未检测到 ADB 工具：无线调试、启动 App 与 APK 安装不可用；手机网页与普通 App 的局域网连接仍可正常使用。') + '</div>'
+
+      : '';
+
     if (devices.length === 0) {
 
-      listEl.innerHTML = '<div style="color: var(--text-muted); font-size: 12px;">暂无已连接设备（请确保手机已打开 AideLink）</div>';
+      listEl.innerHTML = adbHint + '<div style="color: var(--text-muted); font-size: 12px;">暂无已连接设备（请确保手机已打开 AideLink）</div>';
 
     } else {
 
-      listEl.innerHTML = devices.map(d => {
+      listEl.innerHTML = adbHint + devices.map(d => {
 
         const alias = d.alias || '未设置';
         const online = d.is_online;

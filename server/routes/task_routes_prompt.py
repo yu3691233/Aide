@@ -3,7 +3,7 @@ import re
 from flask import jsonify
 
 from json_utils import safe_read_json
-from paths import BRIDGE_DIR as BASE_DIR, PROJECT_ROOT
+from paths import PROJECT_ROOT, STATE_DIR
 
 
 def _to_int_list(val):
@@ -185,6 +185,6 @@ def build_prompt_candidates(file_path, name, desc, category, user_req, line_star
 
 
 def read_prompt_history():
-    history_file = BASE_DIR / "state" / "prompt_history.json"
+    history_file = STATE_DIR / "prompt_history.json"
     data = safe_read_json(history_file, default={})
     return data.get("history", [])

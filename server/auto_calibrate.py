@@ -26,12 +26,14 @@ try:
         IDE_HEURISTIC,
         _detect_input_box,
         _detect_panel_edges,
+        detect_input_box_rect,
         find_dialog_bounds,
     )
 except Exception:  # pragma: no cover - 单元测试时会直接 stub
     IDE_HEURISTIC = {}
     _detect_input_box = None  # type: ignore[assignment]
     _detect_panel_edges = None  # type: ignore[assignment]
+    detect_input_box_rect = None  # type: ignore[assignment]
     find_dialog_bounds = None  # type: ignore[assignment]
 
 
@@ -234,7 +236,32 @@ def auto_detect_input_box(img, ide_key: str) -> CalibrationSuggestion:
     notes: List[str] = []
     actual_key, heuristic = _resolve_ide_key(ide_key)
 
-    # 1. 视觉检测路径 — 复用 dialog_detector 的输入框检测
+    # 1. 高精度矩形视觉检测路径 — 优先获取真实输入框 (left, top, right, bottom)
+    if detect_input_box_rect is not None:
+        try:
+            rect = detect_input_box_rect(img, actual_key or ide_key)
+        except Exception as exc:
+            notes.append(f"输入框矩形检测失败: {exc}")
+            rect = None
+        if rect is not None:
+            in_l, in_t, in_r, in_b = rect
+            if in_r > in_l and in_b > in_t:
+                x_ratio = max(0.0, min(0.99, in_l / max(1, width)))
+                y_ratio = max(0.0, min(0.99, in_t / max(1, height)))
+                w_ratio = max(0.01, min(1.0 - x_ratio, (in_r - in_l) / max(1, width)))
+                h_ratio = max(0.01, min(1.0 - y_ratio, (in_b - in_t) / max(1, height)))
+                return CalibrationSuggestion(
+                    input_x_ratio=x_ratio,
+                    input_y_ratio=y_ratio,
+                    input_width_ratio=w_ratio,
+                    input_height_ratio=h_ratio,
+                    confidence=0.85,
+                    source="visual",
+                    notes=notes + [f"基于 {actual_key or ide_key} 输入框矩形检测"],
+                    safe_mode=True,
+                )
+
+    # 2. 兼容视觉检测路径 — 复用 dialog_detector 的行方差检测
     detected_y: Optional[int] = None
     row_var = None
     if _detect_input_box is not None:

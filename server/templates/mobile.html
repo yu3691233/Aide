@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>AideLink</title>
+
+  <!-- PWA & iOS Safari standalone tags -->
+  <link rel="manifest" href="/mobile/manifest.webmanifest">
+  <meta name="theme-color" content="#6E5BFF">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="AideLink">
+  <link rel="apple-touch-icon" href="/static/mobile/icon-180.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/mobile/icon-192.png">
+
+  <link rel="stylesheet" href="/static/mobile/mobile.css">
+</head>
+<body>
+  <div id="app" class="app-root">
+    <!-- Top Header: IDE native selector + Project Badge + Settings Button -->
+    <header id="top-bar" class="top-bar" role="banner">
+      <div class="top-bar-left">
+        <button id="btn-project-badge" class="current-project-badge" type="button" aria-label="切换项目"><span id="current-project-name">选择项目</span> ▾</button>
+        <div class="ide-select-wrap">
+          <select id="ide-select" class="ide-select" aria-label="桌面 IDE 选择">
+            <option value="" disabled selected>加载 IDE 中...</option>
+          </select>
+        </div>
+        <button id="btn-launch-ide" class="btn-launch-ide" type="button" hidden>启动 IDE</button>
+      </div>
+      <div class="top-bar-right">
+        <div id="connection-status-dot" class="status-indicator online" title="服务连接正常" aria-label="在线"></div>
+        <button id="btn-ide-tools" class="icon-btn-compact" type="button" aria-label="IDE 操作" title="IDE 操作">⋯</button>
+        <button id="btn-open-settings" class="icon-btn-compact" type="button" title="打开设置与项目切换" aria-label="设置">
+          <span aria-hidden="true">⚙️</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace: Upper Monitor + Lower Tasks -->
+    <main id="main-content" class="workspace-container">
+      <!-- Upper Section: Screen Monitor Panel -->
+      <section id="panel-screenshot" class="screen-monitor-section" aria-label="桌面 IDE 窗口监控">
+        <div class="monitor-toolbar">
+          <div class="monitor-info">
+            <span id="screenshot-timestamp" class="monitor-timestamp">未捕获</span>
+          </div>
+          <div class="monitor-controls">
+            <button id="btn-monitor-size" class="btn-monitor-action monitor-size-toggle" type="button" title="扩大监控区域" aria-label="扩大监控区域" aria-pressed="false">展开</button>
+            <button id="btn-refresh-screenshot" class="btn-monitor-action" type="button" title="刷新电脑截图">
+              <span aria-hidden="true">📸</span> <span class="btn-text">刷新</span>
+            </button>
+            <button id="btn-enlarge-screenshot" class="btn-monitor-action icon-only" type="button" title="放大截图">
+              <span aria-hidden="true">🔍</span>
+            </button>
+          </div>
+        </div>
+
+        <div id="screenshot-viewport" class="screenshot-viewport">
+          <div id="screenshot-loading" class="screenshot-loading" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <span>正在捕获屏幕...</span>
+          </div>
+          <div id="screenshot-pause-notice" class="screenshot-pause-notice" hidden>屏幕监控已暂停，点击页面继续</div>
+          <img id="screenshot-img" class="screenshot-img" alt="电脑端窗口截图" hidden>
+          <div id="screenshot-placeholder" class="screenshot-placeholder">
+            <span class="placeholder-icon" aria-hidden="true">🖥️</span>
+            <p id="screenshot-placeholder-text">暂无截图，点击“刷新”获取电脑 IDE 窗口</p>
+          </div>
+          <div id="screenshot-error-banner" class="screenshot-error-banner" hidden role="alert">
+            <span aria-hidden="true">⚠️</span> <span id="screenshot-error-text">截图获取失败</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Lower Section: Tasks Panel -->
+      <section id="panel-tasks" class="tasks-section" aria-label="任务工作区">
+        <div id="workspace-view" class="workspace-view" role="tablist" aria-label="工作区视图">
+          <button type="button" data-view="tasks" class="active" role="tab" aria-selected="true">任务</button>
+          <button type="button" data-view="history" role="tab" aria-selected="false">记录</button>
+          <span id="task-count" class="task-count"></span>
+          <button id="btn-batch-toggle" type="button">多选</button>
+          <button id="btn-refresh-history" type="button" aria-label="刷新记录" hidden>↻</button>
+        </div>
+        <!-- Task Status Filter Tabs -->
+        <div id="task-tabs-toolbar" class="task-tabs-toolbar">
+          <div class="task-tabs-row" role="tablist" aria-label="任务状态筛选">
+            <button class="task-tab-btn" type="button" data-tab="all" role="tab" aria-selected="false">全部</button>
+            <button class="task-tab-btn active" type="button" data-tab="draft" role="tab" aria-selected="true">待派发</button>
+            <button class="task-tab-btn" type="button" data-tab="running" role="tab" aria-selected="false">进行中</button>
+            <button class="task-tab-btn" type="button" data-tab="done" role="tab" aria-selected="false">已结束</button>
+            <button class="task-tab-btn" type="button" data-tab="inspiration" role="tab" aria-selected="false">随记</button>
+          </div>
+          <button id="btn-refresh-tasks" class="btn-refresh-tasks" type="button" title="刷新任务" aria-label="刷新任务">↻</button>
+        </div>
+        <div id="task-filters" class="task-filters">
+          <input id="task-search" type="search" placeholder="搜索任务" aria-label="搜索任务">
+          <select id="task-ide-filter" aria-label="任务 IDE 筛选"><option value="all">全部 IDE</option><option value="current">当前 IDE</option></select>
+        </div>
+
+        <!-- Task List Feed -->
+        <div id="task-batch-toolbar" class="task-batch-toolbar" hidden>
+          <span id="batch-count"></span>
+          <button id="btn-batch-visible" class="btn-action-secondary" type="button">全选当前</button>
+          <button id="btn-batch-dispatch" class="btn-action-secondary" type="button">派发</button>
+          <button id="btn-batch-complete" class="btn-action-secondary" type="button">验收</button>
+          <button id="btn-batch-delete" class="btn-action-secondary danger" type="button">删除</button>
+        </div>
+        <div id="tasks-list" class="tasks-list" role="feed">
+          <div class="empty-state">
+            <span class="empty-icon" aria-hidden="true">📋</span>
+            <p class="empty-text">暂无任务</p>
+          </div>
+        </div>
+        <div id="history-panel" class="history-panel" hidden>
+          <p class="history-hint">当前 IDE 的发送与服务回执，包含各项目记录；执行结果请看任务反馈。</p>
+          <div id="history-list" class="history-list" role="log" aria-label="发送记录"></div>
+        </div>
+      </section>
+    </main>
+
+    <div id="composer-attachments" class="composer-attachments" hidden aria-label="待发送附件"></div>
+    <!-- Bottom Action Input Bar (Sticky at Bottom) -->
+    <footer id="chat-input-bar" class="chat-input-bar" role="region" aria-label="指令与任务输入">
+      <button id="btn-input-tools" class="icon-btn-compact composer-tools-button" type="button" aria-label="输入工具" title="输入工具">＋</button>
+      <div class="chat-input-wrap">
+        <textarea id="chat-input" class="chat-textarea" rows="1" placeholder="输入指令或任务…" aria-label="输入框"></textarea>
+      </div>
+      <div class="chat-input-actions">
+        <button id="btn-send-task" class="btn-action-task" type="button" title="存为待派发任务">
+          存任务
+        </button>
+        <button id="btn-send" class="btn-action-send" type="button" title="直接发送到当前选中的 IDE">
+          <span class="send-label">发送</span>
+        </button>
+      </div>
+    </footer>
+    <div id="mobile-notice" class="mobile-notice" hidden role="status" aria-live="polite"><span id="mobile-notice-text"></span><button id="btn-dismiss-notice" type="button" aria-label="关闭提示">✕</button></div>
+
+    <div id="composer-dialog" class="dialog-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="composer-title">
+      <div class="dialog-sheet">
+        <div class="dialog-header"><h2 id="composer-title" class="dialog-title">输入工具</h2><button id="btn-close-composer" class="dialog-close-btn" type="button" aria-label="关闭输入工具">✕</button></div>
+        <div class="dialog-body">
+          <div class="composer-tabs" role="tablist" aria-label="输入工具分类">
+            <button type="button" data-composer-tab="quick" role="tab" aria-selected="true" class="active">快捷语</button>
+            <button type="button" data-composer-tab="clipboard" role="tab" aria-selected="false">剪贴板</button>
+            <button type="button" data-composer-tab="files" role="tab" aria-selected="false">附件</button>
+            <button type="button" data-composer-tab="notes" role="tab" aria-selected="false">本机随记</button>
+            <button type="button" data-composer-tab="offline" role="tab" aria-selected="false">离线任务</button>
+          </div>
+          <section id="composer-quick-panel">
+            <p class="history-hint">引用到输入框，由你决定何时发送。自定义回复仅保存在本机浏览器。</p>
+            <div id="composer-quick-list" class="composer-item-list"></div>
+            <label for="composer-quick-text">自定义快捷回复</label>
+            <textarea id="composer-quick-text" class="mobile-preference-input" rows="2" maxlength="2000" placeholder="输入常用回复"></textarea>
+            <div class="composer-item-actions"><button id="btn-save-quick" type="button" class="btn-action-secondary">添加回复</button><button id="btn-cancel-quick" type="button" class="btn-action-secondary" hidden>取消编辑</button></div>
+          </section>
+          <section id="composer-clipboard-panel" hidden>
+            <div class="task-filters"><input id="composer-clipboard-search" type="search" placeholder="搜索共享剪贴板" aria-label="搜索共享剪贴板"><button id="btn-refresh-clipboard" class="btn-action-secondary" type="button">刷新</button></div>
+            <p id="composer-clipboard-status" class="history-hint" role="status"></p><div id="composer-clipboard-list" class="composer-item-list"></div>
+          </section>
+          <section id="composer-files-panel" hidden>
+            <p class="history-hint">文件上传到电脑后，以文件路径附在文字中发送。图片目前也按文件路径发送。</p>
+            <div class="settings-row-actions"><button id="btn-pick-files" class="btn-action-secondary" type="button">选择文件</button><button id="btn-pick-images" class="btn-action-secondary" type="button">选择图片</button></div>
+            <input id="composer-file-input" type="file" multiple hidden>
+            <input id="composer-image-input" type="file" accept="image/png,image/jpeg,image/gif,image/bmp,image/webp" multiple hidden>
+            <p class="history-hint">单个文件最多 50 MB。上传失败可重试；重载页面后未上传的文件需要重新选择。</p>
+            <div id="composer-file-list" class="composer-item-list"></div>
+          </section>
+          <section id="composer-notes-panel" hidden>
+            <p id="composer-notes-project" class="history-hint"></p>
+            <p class="history-hint">仅保存在这台浏览器，离线可用，不会自动同步或派发。已上传附件的文件引用可一起保存。</p>
+            <button id="btn-save-note" class="btn-action-task" type="button">将当前输入存为本机随记</button>
+            <div id="composer-notes-list" class="composer-item-list"></div>
+          </section>
+          <section id="composer-offline-panel" hidden>
+            <p class="history-hint">本机保存，联网后不会自动同步。手动同步到原项目的未派发草稿，保留本机副本；清除浏览器数据会删除本机记录。仅保存文字与已上传文件引用。</p>
+            <button id="btn-save-offline-task" class="btn-action-task" type="button">将当前输入存为离线任务</button>
+            <p id="composer-offline-status" class="history-hint" role="status"></p>
+            <div id="composer-offline-list" class="composer-item-list"></div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <div id="ide-tools-dialog" class="dialog-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="ide-tools-title">
+      <div class="dialog-sheet">
+        <div class="dialog-header"><h2 id="ide-tools-title" class="dialog-title">IDE 操作</h2><button id="btn-close-ide-tools" class="dialog-close-btn" type="button" aria-label="关闭 IDE 操作">✕</button></div>
+        <div class="dialog-body">
+          <p id="ide-tools-status"></p>
+          <button id="btn-tools-launch" class="btn-action-secondary" type="button">启动当前 IDE</button>
+          <button id="btn-tools-refresh" class="btn-action-secondary" type="button">刷新运行状态</button>
+          <div class="ide-tools-actions">
+            <button id="btn-tools-focus" class="btn-action-secondary" type="button">聚焦窗口</button>
+            <button id="btn-tools-maximize" class="btn-action-secondary" type="button">最大化</button>
+            <button id="btn-tools-stop" class="btn-action-secondary danger" type="button">关闭 IDE</button>
+            <button id="btn-tools-project" class="btn-action-secondary" type="button" disabled>打开当前项目</button>
+            <button id="btn-tools-history" class="btn-action-secondary" type="button" disabled>历史会话</button>
+            <button id="btn-tools-crop" class="btn-action-secondary" type="button">截图裁剪</button>
+          </div>
+          <p id="tools-capabilities" class="history-hint"></p>
+          <p id="tools-result" class="history-hint" role="status" aria-live="polite"></p>
+          <section class="tools-screen-section">
+            <p id="tools-screen-status" class="history-hint" role="status"></p>
+            <div class="ide-tools-actions">
+              <button id="btn-tools-screen-refresh" class="btn-action-secondary" type="button">读取屏幕状态</button>
+              <button id="btn-tools-wake" class="btn-action-secondary" type="button" disabled>唤醒电脑屏幕</button>
+              <button id="btn-tools-screen-off" class="btn-action-secondary" type="button" disabled>关闭电脑显示器</button>
+              <button id="btn-tools-oc" class="btn-action-secondary" type="button">OpenCode 会话</button>
+            </div>
+          </section>
+          <section id="tools-oc-panel" hidden>
+            <h4 class="task-detail-subhead">本机 OpenCode 服务 · 当前项目</h4>
+            <p class="history-hint">只读查看最近 30 条文本消息。新建只创建空会话，不会发送当前输入；电脑端服务须已启动。</p>
+            <p id="tools-oc-status" class="history-hint" role="status"></p>
+            <div class="tools-oc-create-row">
+              <input id="tools-oc-title" class="mobile-select" maxlength="120" placeholder="新会话标题" aria-label="OpenCode 新会话标题">
+              <button id="btn-tools-oc-create" class="btn-action-secondary" type="button">新建空会话</button>
+              <button id="btn-tools-oc-refresh" class="btn-action-secondary" type="button">刷新列表</button>
+            </div>
+            <div id="tools-oc-list" class="history-list"></div>
+            <h4 id="tools-oc-detail-title" class="task-detail-subhead" hidden></h4>
+            <div id="tools-oc-messages" class="history-list" role="log" aria-label="OpenCode 会话文本记录"></div>
+          </section>
+          <section id="tools-sessions" hidden>
+            <p class="history-hint">电脑端此 IDE 的全部历史会话，不按当前项目筛选。点击后请求电脑打开。</p>
+            <div id="tools-session-list" class="history-list"></div>
+          </section>
+          <section id="tools-crop-editor" hidden>
+            <p id="tools-crop-status" class="history-hint" role="status"></p>
+            <div id="tools-crop-preview" class="tools-crop-preview" hidden>
+              <img id="tools-crop-image" alt="目标窗口未裁剪预览">
+              <div id="tools-crop-region" aria-hidden="true"></div>
+            </div>
+            <p class="history-hint">边距单位为预览像素。白框内为保留区域；保存后刷新监控。移屏后请重新读取。</p>
+            <div class="tools-crop-fields">
+              <label>左<input id="tools-crop-left" type="number" min="0" step="1" inputmode="numeric"></label>
+              <label>右<input id="tools-crop-right" type="number" min="0" step="1" inputmode="numeric"></label>
+              <label>上<input id="tools-crop-top" type="number" min="0" step="1" inputmode="numeric"></label>
+              <label>下<input id="tools-crop-bottom" type="number" min="0" step="1" inputmode="numeric"></label>
+            </div>
+            <div class="ide-tools-actions">
+              <button id="btn-tools-crop-save" class="btn-action-task" type="button" disabled>保存裁剪</button>
+              <button id="btn-tools-crop-reset" class="btn-action-secondary" type="button">边距归零</button>
+              <button id="btn-tools-crop-reload" class="btn-action-secondary" type="button">重新读取</button>
+            </div>
+          </section>
+          <a class="btn-action-primary-link" href="/?desktop=1" target="_blank" rel="noopener">打开完整 IDE 管理</a>
+        </div>
+      </div>
+    </div>
+
+    <!-- Settings Dialog (includes Project Selection) -->
+    <div id="batch-dispatch-dialog" class="dialog-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="batch-dispatch-title">
+      <div class="dialog-sheet">
+        <div class="dialog-header"><h3 id="batch-dispatch-title" class="dialog-title">批量派发</h3><button id="btn-close-batch-dispatch" class="dialog-close-btn" type="button" aria-label="关闭批量派发">✕</button></div>
+        <div class="dialog-body">
+          <p id="batch-dispatch-summary" class="history-hint"></p>
+          <label for="batch-dispatch-target">明确选择执行 IDE</label>
+          <select id="batch-dispatch-target" class="mobile-select" aria-label="批量派发目标"></select>
+          <p class="history-hint">仅派发待派发任务；验收仅处理待验收任务。执行前逐项刷新状态，失败或未确认的项目保留选择；超时会停止后续操作，请先刷新核对。</p>
+          <button id="btn-batch-confirm-dispatch" class="btn-action-send" type="button" disabled>确认派发</button>
+        </div>
+      </div>
+    </div>
+    <div id="settings-dialog" class="dialog-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="settings-dialog-title">
+      <div class="dialog-sheet settings-sheet">
+        <div class="dialog-header">
+          <h2 id="settings-dialog-title" class="dialog-title">设置与项目</h2>
+          <button id="btn-close-settings" class="dialog-close-btn" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="dialog-body">
+          <!-- Project Selection inside Settings -->
+          <section class="settings-group">
+            <h3 class="settings-group-title">当前工作项目</h3>
+            <div id="project-list" class="project-list-container" role="listbox">
+              <!-- Dynamically populated project items -->
+            </div>
+          </section>
+
+          <!-- Server Connection Info -->
+          <section class="settings-group">
+            <h3 class="settings-group-title">服务连接与离线状态</h3>
+            <div class="settings-card">
+              <div class="settings-row">
+                <span class="settings-label">服务同源地址</span>
+                <span id="settings-bridge-origin" class="settings-value mono">http://localhost:5000</span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">网络通信状态</span>
+                <span id="settings-network-state" class="status-tag success">正常</span>
+              </div>
+              <div class="settings-row">
+                <span class="settings-label">离线缓存 (PWA)</span>
+                <span id="settings-sw-state" class="status-tag">检查中...</span>
+              </div>
+              <div class="settings-row-actions">
+                <button id="btn-recheck-connection" class="btn-action-secondary" type="button">测试服务连接</button>
+                <button id="btn-mobile-pairing" class="btn-action-secondary" type="button">检查手机配对</button>
+              </div>
+            </div>
+          </section>
+
+          <section class="settings-group">
+            <h3 class="settings-group-title">手机显示与省流量</h3>
+            <div class="settings-card">
+              <p class="settings-desc">仅保存在当前浏览器，不影响 App 或电脑设置。</p>
+              <label class="settings-row">截图刷新<select id="pref-screenshot-interval"><option value="0">仅手动刷新</option><option value="3000">每 3 秒</option><option value="5000">每 5 秒</option><option value="10000">每 10 秒</option><option value="30000">每 30 秒</option></select></label>
+              <label class="settings-row">闲置后暂停<select id="pref-screenshot-idle"><option value="30000">30 秒</option><option value="120000">2 分钟</option><option value="300000">5 分钟</option></select></label>
+              <label class="settings-row">输入字体<select id="pref-input-font"><option value="16">标准</option><option value="18">较大</option><option value="20">大字</option></select></label>
+              <label class="settings-row">默认展开监控<input id="pref-monitor-expanded" type="checkbox"></label>
+              <div class="settings-row-actions"><button id="btn-reset-mobile-preferences" class="btn-action-secondary" type="button">恢复默认</button></div>
+            </div>
+          </section>
+
+          <!-- Desktop Portal Link -->
+          <section class="settings-group">
+            <h3 class="settings-group-title">电脑端完整管理</h3>
+            <div class="settings-card">
+              <p class="settings-desc">如需完整管理模型参数、FRP、IDE 扫描与绑定等高级选项：</p>
+              <div class="settings-row-actions">
+                <a id="link-desktop-dashboard" class="btn-action-primary-link" href="/?desktop=1" target="_blank" rel="noopener">打开完整桌面管理端 (/?desktop=1)</a>
+              </div>
+            </div>
+          </section>
+
+          <!-- iPhone Home Screen Guide -->
+          <section class="settings-group">
+            <h3 class="settings-group-title">iPhone 主屏幕安装指引</h3>
+            <div class="settings-card">
+              <ol class="pwa-guide-list">
+                <li>在 iPhone 的 Safari 浏览器中打开当前页面</li>
+                <li>点击底部<strong>“分享”</strong>图标（带向上箭头的方框）</li>
+                <li>滑动选择<strong>“添加到主屏幕”</strong>并确认</li>
+              </ol>
+              <p class="settings-tip">提示：主屏幕应用将保留本地草稿，且输入时不会被浏览器工具栏遮挡。</p>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>
+
+    <!-- Task Detail & Feedback Modal -->
+    <div id="task-detail-dialog" class="dialog-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="task-detail-title">
+      <div class="dialog-sheet task-detail-sheet">
+        <div class="dialog-header">
+          <h3 id="task-detail-title" class="dialog-title">任务详情</h3>
+          <button id="btn-close-task-detail" class="dialog-close-btn" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="dialog-body">
+          <div class="task-detail-meta">
+            <span id="task-detail-status" class="status-pill">状态</span>
+            <span id="task-detail-ide" class="ide-tag">目标 IDE</span>
+            <span id="task-detail-time" class="time-tag">时间</span>
+          </div>
+          <div class="task-detail-content-box">
+            <h4 class="task-detail-subhead">任务内容</h4>
+            <div id="task-detail-text" class="task-detail-text"></div>
+          </div>
+          <button id="btn-task-edit" class="btn-action-secondary" type="button">修改任务</button>
+          <div id="task-edit-section" hidden>
+            <label for="task-edit-text">修改内容（未保存的输入会保留在本机）</label>
+            <textarea id="task-edit-text" class="chat-textarea" rows="5" aria-label="修改任务内容"></textarea>
+            <p class="history-hint">保存后退回待派发。正在执行的 IDE 不会因此自动停止。</p>
+            <button id="btn-task-save-edit" class="btn-action-task" type="button">保存并退回待派发</button>
+          </div>
+          <div id="task-feedbacks-section" class="task-feedbacks-section" hidden>
+            <h4 class="task-detail-subhead">执行反馈记录</h4>
+            <div id="task-feedbacks-list" class="task-feedbacks-list"></div>
+          </div>
+          <div class="task-feedback-input-row">
+            <textarea id="task-feedback-input" class="chat-textarea" rows="2" placeholder="追加任务反馈或指令..." aria-label="任务反馈"></textarea>
+            <button id="btn-submit-task-feedback" class="btn-action-task" type="button">发送反馈</button>
+          </div>
+          <p id="task-feedback-hint" class="history-hint"></p>
+          <section class="task-thread-section">
+            <div class="thread-heading"><h4 class="task-detail-subhead">任务对话记录</h4><button id="btn-refresh-task-detail" class="btn-action-secondary" type="button">刷新</button></div>
+            <p id="task-detail-error" class="history-hint" hidden></p>
+            <div id="task-thread-list" class="history-list" role="log" aria-label="任务对话记录"></div>
+          </section>
+          <label id="task-dispatch-label" for="task-dispatch-target">派发到</label>
+          <select id="task-dispatch-target" class="mobile-select" aria-label="任务派发目标"></select>
+          <div class="task-detail-actions">
+            <button id="btn-modal-dispatch" class="btn-action-send" type="button">立即派发</button>
+            <button id="btn-modal-complete" class="btn-action-secondary" type="button">标记完成</button>
+            <button id="btn-task-delete" class="btn-action-secondary danger" type="button">删除任务</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Screenshot Lightbox Modal -->
+    <div id="screenshot-lightbox-dialog" class="dialog-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="lightbox-dialog-title">
+      <div class="dialog-sheet lightbox-sheet">
+        <div class="dialog-header">
+          <h3 id="lightbox-dialog-title" class="dialog-title">放大屏幕预览</h3>
+          <button id="btn-close-lightbox" class="dialog-close-btn" type="button" aria-label="关闭">✕</button>
+        </div>
+        <div class="lightbox-body">
+          <img id="screenshot-lightbox-img" class="lightbox-img" alt="放大屏幕预览">
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="mobile-pairing-dialog" class="dialog-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="mobile-pairing-title">
+    <section class="dialog-sheet">
+      <div class="dialog-header"><h3 id="mobile-pairing-title" class="dialog-title">连接这台电脑</h3></div>
+      <div class="dialog-body">
+        <p id="mobile-pairing-origin" style="word-break:break-all"></p>
+        <p id="mobile-pairing-message" aria-live="polite" style="margin:12px 0"></p>
+        <label for="pairing-device-name">设备名称</label>
+        <input id="pairing-device-name" class="mobile-select" type="text" maxlength="64" value="手机浏览器" autocomplete="off">
+        <div style="display:flex;gap:10px;margin-top:16px">
+          <button id="btn-pairing-later" class="btn-action-secondary" type="button">稍后连接</button>
+          <button id="btn-request-pairing" class="btn-action-send" type="button">申请配对</button>
+        </div>
+        <p class="history-hint">配对后使用本站 Cookie 验证身份。输入和离线任务会保留，连接恢复不会自动派发。普通 HTTP 不加密流量，请仅在可信网络使用。</p>
+      </div>
+    </section>
+  </div>
+  <script src="/static/mobile/mobile-pairing.js"></script>
+  <script src="/static/mobile/mobile-composer.js"></script>
+  <script src="/static/mobile/mobile-tools.js"></script>
+  <script src="/static/mobile/mobile-batch.js"></script>
+  <script src="/static/mobile/mobile.js"></script>
+</body>
+</html>

@@ -10,7 +10,7 @@ import glob
 import subprocess
 from ctypes import byref, create_string_buffer, c_char_p, c_uint, string_at
 from json_utils import safe_read_json, safe_write_json
-from paths import BRIDGE_DIR as BASE_DIR, REGISTRY_FILE, DEFAULT_REGISTRY_FILE, MANUAL_IDES_FILE, SCANNED_IDES_FILE, DISABLED_IDES_FILE, IDE_ROLES_FILE, IDE_ALIASES_FILE
+from paths import STATE_DIR, SETTINGS_FILE, REGISTRY_FILE, DEFAULT_REGISTRY_FILE, MANUAL_IDES_FILE, SCANNED_IDES_FILE, DISABLED_IDES_FILE, IDE_ROLES_FILE, IDE_ALIASES_FILE
 
 
 def _background_creation_flags():
@@ -96,8 +96,8 @@ def _replace_ide_values(value, old_key, new_key, field_names=None):
 
 
 def _rename_state_file(prefix, old_key, new_key, suffix=".json"):
-    old_path = os.path.join(BASE_DIR, "state", f"{prefix}{old_key}{suffix}")
-    new_path = os.path.join(BASE_DIR, "state", f"{prefix}{new_key}{suffix}")
+    old_path = os.path.join(STATE_DIR, f"{prefix}{old_key}{suffix}")
+    new_path = os.path.join(STATE_DIR, f"{prefix}{new_key}{suffix}")
     if os.path.exists(old_path) and old_path != new_path:
         if os.path.exists(new_path):
             return False
@@ -491,7 +491,7 @@ def rename_ide_key(old_key, new_key):
         save_ide_aliases(aliases)
 
     # 状态/裁剪/设置里的 key 迁移
-    status = safe_read_json(os.path.join(BASE_DIR, "state", "ide_status.json"), default={})
+    status = safe_read_json(os.path.join(STATE_DIR, "ide_status.json"), default={})
     if isinstance(status, dict):
         changed = False
         if _rename_mapping_key(status, old_key, new_key):
@@ -499,14 +499,14 @@ def rename_ide_key(old_key, new_key):
         if _replace_ide_values(status, old_key, new_key):
             changed = True
         if changed:
-            safe_write_json(os.path.join(BASE_DIR, "state", "ide_status.json"), status)
+            safe_write_json(os.path.join(STATE_DIR, "ide_status.json"), status)
 
-    crops = safe_read_json(os.path.join(BASE_DIR, "state", "screenshot_crops.json"), default={})
+    crops = safe_read_json(os.path.join(STATE_DIR, "screenshot_crops.json"), default={})
     if isinstance(crops, dict):
         if _rename_nested_mapping_keys(crops, old_key, new_key) or _replace_ide_values(crops, old_key, new_key):
-            safe_write_json(os.path.join(BASE_DIR, "state", "screenshot_crops.json"), crops)
+            safe_write_json(os.path.join(STATE_DIR, "screenshot_crops.json"), crops)
 
-    settings_path = os.path.join(BASE_DIR, "aidelink_settings.json")
+    settings_path = str(SETTINGS_FILE)
     settings = safe_read_json(settings_path, default={})
     if isinstance(settings, dict):
         changed = False
@@ -519,7 +519,7 @@ def rename_ide_key(old_key, new_key):
         if changed:
             safe_write_json(settings_path, settings)
 
-    state_dir = os.path.join(BASE_DIR, "state")
+    state_dir = str(STATE_DIR)
     for file_name in os.listdir(state_dir):
         file_path = os.path.join(state_dir, file_name)
         if not os.path.isfile(file_path):

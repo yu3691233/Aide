@@ -249,5 +249,50 @@ class CalibrationEndpointTests(unittest.TestCase):
         self.assertIn("dialog", body)
 
 
+class RightPanelThreeColumnLayoutTests(unittest.TestCase):
+    """模拟真实 1920x1080 三栏深色 IDE：左侧文件树 + 中间代码区 + 右侧对话栏。"""
+
+    def _make_three_col_ide(self):
+        from PIL import ImageDraw
+        w, h = 1920, 1080
+        img = Image.new("RGB", (w, h), color=(24, 26, 31))
+        draw = ImageDraw.Draw(img)
+        # 左侧文件树 (0..260)
+        draw.rectangle([0, 40, 260, h], fill=(28, 30, 35))
+        draw.line([260, 0, 260, h], fill=(55, 58, 65), width=2)
+        for y in range(60, h - 40, 28):
+            draw.rectangle([20, y, 180, y + 12], fill=(90, 95, 105))
+        # 中间代码编辑区 (262..1280) - 密集代码行
+        draw.rectangle([262, 40, 1280, h], fill=(20, 22, 27))
+        draw.line([1280, 0, 1280, h], fill=(60, 64, 72), width=2)
+        for y in range(60, h - 60, 22):
+            draw.rectangle([290, y, 290 + ((y * 17) % 600 + 80), y + 10], fill=(120, 130, 145))
+        # 右侧 AI 对话面板 (1282..1920)
+        draw.rectangle([1282, 40, w, h], fill=(32, 34, 40))
+        # 对话框底部输入框 (1306..1896, h-150..h-40)
+        draw.rectangle([1306, h - 150, 1896, h - 40], fill=(48, 52, 62), outline=(95, 102, 118), width=2)
+        return img
+
+    def test_right_panel_input_box_center_is_accurate_not_half(self):
+        img = self._make_three_col_ide()
+        res = auto_detect_input_box(img, "antigravity_ide")
+        self.assertEqual(res.source, "visual")
+        self.assertGreaterEqual(res.confidence, HIGH_CONFIDENCE)
+        center_x = res.input_x_ratio + res.input_width_ratio / 2.0
+        center_y = res.input_y_ratio + res.input_height_ratio / 2.0
+        # 真实输入框中心在 (1306+1896)/2 / 1920 ≈ 0.834
+        self.assertAlmostEqual(center_x, 1601 / 1920, delta=0.04)
+        self.assertAlmostEqual(center_y, (1080 - 95) / 1080, delta=0.04)
+
+    def test_right_panel_crop_trims_file_tree_and_code_area(self):
+        img = self._make_three_col_ide()
+        res = auto_detect_dialog_crop(img, "antigravity_ide")
+        self.assertEqual(res.source, "visual")
+        self.assertEqual(res.dialog_position, "right")
+        # 应准确吸附到 1280 分割线附近，剔除左侧文件树和代码区
+        self.assertAlmostEqual(res.left, 1282, delta=25)
+        self.assertLessEqual(res.right, 25)
+
+
 if __name__ == "__main__":
     unittest.main()

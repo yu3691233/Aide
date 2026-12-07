@@ -27,6 +27,7 @@ class VideoWorkflowPluginTests(unittest.TestCase):
                 "push_media_shot_tasks",
                 "harvest_media_download",
                 "assemble_video_via_mpt",
+                "import_storyboard_to_console",
             },
             names,
         )

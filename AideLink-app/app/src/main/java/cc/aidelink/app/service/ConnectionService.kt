@@ -24,6 +24,9 @@ import cc.aidelink.app.MainActivity
 import cc.aidelink.app.R
 import cc.aidelink.app.data.api.BridgeApi
 import cc.aidelink.app.data.api.BridgeEventClient
+import cc.aidelink.app.data.api.AuthProbe
+import cc.aidelink.app.data.api.BridgeServerScope
+import cc.aidelink.app.data.api.PairOutcome
 import cc.aidelink.app.data.repository.BridgeServerRepository
 import cc.aidelink.app.data.repository.ConnectionState
 import cc.aidelink.app.data.repository.ConnectionStatus
@@ -37,6 +40,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.jsonObject
@@ -75,6 +79,12 @@ class ConnectionService : Service() {
     private var monitorJob: Job? = null
     private var ideHealthJob: Job? = null
     private var adbPortJob: Job? = null
+    private var pairingJob: Job? = null
+
+    /** 配对凭据：按服务器作用域（scheme://host:port）分开存放，互不串用。 */
+    private val pairingPrefs by lazy {
+        getSharedPreferences(PREFS_PAIRING, Context.MODE_PRIVATE)
+    }
 
     /** 上次上报给 server 的 ADB 端口，用于检测变化 */
     private var lastReportedAdbPort: Int = -1
@@ -118,20 +128,18 @@ class ConnectionService : Service() {
             if (!serial.isNullOrBlank()) {
                 bridgeApi.deviceSerial = serial
                 Log.d(TAG, "Device serial: $serial")
-                val pairing = getSharedPreferences("aidelink_pairing", Context.MODE_PRIVATE)
-                bridgeApi.authToken = pairing.getString("token", null)
-                scope.launch {
-                    if (bridgeApi.authToken.isNullOrBlank()) {
-                        bridgeApi.pair()?.let { token ->
-                            bridgeApi.authToken = token
-                            pairing.edit().putString("token", token).apply()
-                        }
-                    }
-                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Device identity initialization failed: ${e.message}")
         }
+        // 带 Bearer 的接口返回 401 → 清掉该服务器的令牌并重新配对。
+        bridgeApi.onUnauthorized = { unauthorizedScope -> handleUnauthorized(unauthorizedScope) }
+        // 临时用 URL 构造的 BridgeApi（IDE 聊天等）也按服务器作用域取令牌。
+        BridgeApi.tokenProvider = { url ->
+            BridgeServerScope.keyOf(url)?.let { readToken(it) }
+        }
+        // 凭据按服务器作用域套用：换服务器不会复用上一台电脑的令牌。
+        applyServerCredentials(lastServerUrl!!)
         // 同步当前 URL 到桥接服务器列表，确保设置在重启后仍显示
         scope.launch {
             try {
@@ -179,6 +187,7 @@ class ConnectionService : Service() {
         monitorJob?.cancel()
         ideHealthJob?.cancel()
         adbPortJob?.cancel()
+        pairingJob?.cancel()
         scope.cancel()
         if (wakeLock?.isHeld == true) wakeLock?.release()
         if (wifiLock?.isHeld == true) wifiLock?.release()
@@ -201,6 +210,14 @@ class ConnectionService : Service() {
     private fun stopBridgeEventStream() {
         bridgeEventClient.stop()
         taskNotificationHandler.stopListening()
+    }
+
+    /** 令牌变化后重连事件流，让 SSE 带上新的 Bearer。 */
+    private fun restartBridgeEventStream() {
+        scope.launch(Dispatchers.Main) {
+            stopBridgeEventStream()
+            startBridgeEventStream()
+        }
     }
 
     // ── Wake-on-LAN ─────────────────────────────────────────
@@ -236,6 +253,181 @@ class ConnectionService : Service() {
 
     // ── Health monitor ──────────────────────────────────────
 
+    // ── 配对凭据（按服务器作用域） ──────────────────────────
+
+    /**
+     * 套用某个服务器作用域下的凭据。
+     *
+     * 令牌、request_id、client_secret 全部按 `scheme://host:port` 分别保存：
+     * 换协议、换主机、换端口都拿不到上一台电脑的令牌。
+     */
+    private fun applyServerCredentials(serverUrl: String) {
+        val serverKey = BridgeServerScope.keyOf(serverUrl)
+        if (serverKey == null) {
+            bridgeApi.applyCredential(null, null)
+            Log.w(TAG, "server url 无法归一化，暂不配对: $serverUrl")
+            return
+        }
+        val token = readToken(serverKey)
+        bridgeApi.applyCredential(serverKey, token)
+        if (token == null) {
+            Log.i(TAG, "no token for $serverKey, starting pairing")
+            startPairing(serverKey)
+        } else {
+            Log.i(TAG, "token restored for $serverKey")
+        }
+    }
+
+    /**
+     * 切换目标服务器：换地址的同时立刻换凭据。
+     *
+     * 只改地址不换凭据的话，旧服务器的令牌会在切换瞬间被发到新服务器上。
+     */
+    private fun switchServer(newUrl: String) {
+        bridgeApi.updateBaseUrl(newUrl)
+        applyServerCredentials(newUrl)
+        lastServerUrl = newUrl
+    }
+
+    /**
+     * 服务端判定令牌失效：清掉该服务器的令牌并重新配对。
+     *
+     * scope 是这次 401 实际来自哪台服务器。切换服务器后旧服务器的响应可能迟到，
+     * 作用域对不上时不能动当前服务器的令牌。
+     */
+    private fun handleUnauthorized(unauthorizedScope: String?) {
+        scope.launch(Dispatchers.Main) {
+            val currentKey = BridgeServerScope.keyOf(settings.getServerUrl())
+            if (unauthorizedScope == null || currentKey == null) {
+                Log.w(TAG, "unauthorized without scope, ignored (current=$currentKey)")
+                return@launch
+            }
+            if (unauthorizedScope != currentKey) {
+                // 旧服务器的 401 迟到：不能清掉当前服务器的令牌。
+                Log.w(TAG, "unauthorized from stale scope $unauthorizedScope, keeping $currentKey")
+                return@launch
+            }
+            val serverKey = currentKey
+            Log.w(TAG, "unauthorized for $serverKey, clearing token")
+            pairingPrefs.edit().remove(credentialKey(KEY_TOKEN, serverKey)).apply()
+            bridgeApi.applyCredential(null, null)
+            startPairing(serverKey)
+        }
+    }
+
+    /**
+     * 配对轮询。
+     *
+     * - 间隔 4s 轮询同一个 request_id，总时长受 [PAIR_TIMEOUT_MS] 限制
+     *   （服务端申请 15 分钟过期）。
+     * - 目标服务器变了立即退出，不把凭据用到别的服务器上。
+     * - 403/404 视为申请失效：清掉 request_id、换新的高熵密钥重新发起。
+     */
+    private fun startPairing(serverKey: String) {
+        pairingJob?.cancel()
+        pairingJob = scope.launch(Dispatchers.IO) {
+            val deviceName = Build.MODEL.orEmpty().ifBlank { "Android" }
+            val deviceId = bridgeApi.deviceSerial
+            var secret = readSecret(serverKey)
+            var requestId = readRequestId(serverKey)
+            val deadline = System.currentTimeMillis() + PAIR_TIMEOUT_MS
+            while (isActive && System.currentTimeMillis() < deadline) {
+                val currentKey = BridgeServerScope.keyOf(settings.getServerUrl())
+                if (currentKey != serverKey) {
+                    Log.i(TAG, "pairing aborted: server changed ($serverKey -> $currentKey)")
+                    return@launch
+                }
+                if (secret == null) {
+                    secret = newClientSecret()
+                    pairingPrefs.edit()
+                        .putString(credentialKey(KEY_SECRET, serverKey), secret)
+                        .apply()
+                }
+                val outcome = bridgeApi.pair(
+                    clientSecret = secret,
+                    requestId = requestId,
+                    deviceName = deviceName,
+                    deviceId = deviceId,
+                )
+                // pair() 是挂起调用：等待期间可能已经切到别的服务器，
+                // 应用结果前必须再确认一次目标没变。
+                if (BridgeServerScope.keyOf(settings.getServerUrl()) != serverKey) {
+                    Log.i(TAG, "pairing result discarded: server changed during pairing")
+                    return@launch
+                }
+                when (outcome) {
+                    is PairOutcome.Paired -> {
+                        pairingPrefs.edit()
+                            .putString(credentialKey(KEY_TOKEN, serverKey), outcome.token)
+                            .remove(credentialKey(KEY_REQUEST, serverKey))
+                            .apply()
+                        bridgeApi.applyCredential(serverKey, outcome.token)
+                        Log.i(TAG, "paired with $serverKey")
+                        // 令牌刚拿到，重连事件流让它带上新的 Bearer。
+                        restartBridgeEventStream()
+                        return@launch
+                    }
+                    is PairOutcome.Pending -> {
+                        if (outcome.requestId != requestId) {
+                            requestId = outcome.requestId
+                            pairingPrefs.edit()
+                                .putString(credentialKey(KEY_REQUEST, serverKey), requestId)
+                                .apply()
+                            Log.i(TAG, "pairing pending, request_id=$requestId")
+                        }
+                        delay(PAIR_POLL_INTERVAL_MS)
+                    }
+                    is PairOutcome.Expired -> {
+                        Log.w(TAG, "pairing expired: ${outcome.reason}")
+                        requestId = null
+                        secret = newClientSecret()
+                        pairingPrefs.edit()
+                            .remove(credentialKey(KEY_REQUEST, serverKey))
+                            .putString(credentialKey(KEY_SECRET, serverKey), secret)
+                            .apply()
+                        delay(PAIR_RETRY_DELAY_MS)
+                    }
+                    is PairOutcome.Failed -> {
+                        Log.w(TAG, "pairing failed: ${outcome.reason}")
+                        delay(PAIR_ERROR_RETRY_DELAY_MS)
+                    }
+                }
+            }
+            Log.w(TAG, "pairing stopped for $serverKey")
+        }
+    }
+
+    private fun credentialKey(prefix: String, serverKey: String): String =
+        prefix + "_" + sha256Hex(serverKey).take(16)
+
+    private fun sha256Hex(value: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        return digest.digest(value.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+    }
+
+    /** 令牌：legacy 的 lan_unlocked 不是有效令牌，不能当作已配对。 */
+    private fun readToken(serverKey: String): String? {
+        val stored = pairingPrefs.getString(credentialKey(KEY_TOKEN, serverKey), null)?.trim()
+        if (stored.isNullOrEmpty() || stored == LEGACY_UNLOCKED_TOKEN) return null
+        return stored
+    }
+
+    private fun readRequestId(serverKey: String): String? =
+        pairingPrefs.getString(credentialKey(KEY_REQUEST, serverKey), null)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    private fun readSecret(serverKey: String): String? =
+        pairingPrefs.getString(credentialKey(KEY_SECRET, serverKey), null)?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    /** 新的高熵客户端密钥（256 bit 随机）。 */
+    private fun newClientSecret(): String {
+        val bytes = ByteArray(32)
+        java.security.SecureRandom().nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
     private fun startHealthMonitor() {
         monitorJob?.cancel()
         monitorJob = scope.launch {
@@ -244,11 +436,11 @@ class ConnectionService : Service() {
                 settings.serverUrlFlow.collect { currentUrl ->
                     if (currentUrl != lastServerUrl) {
                         Log.i(TAG, "Server URL changed: $lastServerUrl -> $currentUrl, updating bridgeApi")
-                        lastServerUrl = currentUrl
-                        bridgeApi.updateBaseUrl(currentUrl)
                         bridgeOnline = false
                         ConnectionState.setConnecting(true)
                         updateNotification(getString(R.string.notification_connecting, currentUrl))
+                        // 换服务器 → 换凭据，绝不沿用上一台电脑的令牌。
+                        switchServer(currentUrl)
                         // 重启 SSE 连接
                         stopBridgeEventStream()
                         startBridgeEventStream()
@@ -275,6 +467,17 @@ class ConnectionService : Service() {
                                 } catch (_: Exception) {}
                                 // bridge 刚上线时强制上报一次 ADB 端口
                                 launch(Dispatchers.IO) { reportAdbPortIfNeeded(force = true) }
+                                // ping 是公开端点，ping 通不代表鉴权通过：
+                                // 用带 Bearer 的接口探一次，401 才说明令牌失效。
+                                if (bridgeApi.authToken != null) {
+                                    launch(Dispatchers.IO) {
+                                        if (bridgeApi.probeAuth() == AuthProbe.UNAUTHORIZED) {
+                                            handleUnauthorized(
+                                                BridgeServerScope.keyOf(settings.getServerUrl())
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -310,7 +513,7 @@ class ConnectionService : Service() {
             } ?: return
             Log.i(TAG, "LAN server unreachable, switching to FRP: ${frpServer.url}")
             settings.setServerUrl(frpServer.url)
-            bridgeApi.updateBaseUrl(frpServer.url)
+            switchServer(frpServer.url)
         } catch (e: Exception) {
             Log.e(TAG, "FRP failover error: ${e.message}")
         }
@@ -555,11 +758,17 @@ class ConnectionService : Service() {
                                     val newUrl = "http://$host:$port"
                                     scope.launch(Dispatchers.Main) {
                                         val currentUrl = settings.getServerUrl()
+                                        // 已经配置好的目标不能被 NSD 静默改写；
+                                        // 只有"还没配置"（空值或回环默认）才允许接管。
+                                        if (currentUrl.isNotBlank() && !BridgeServerScope.isLoopback(currentUrl)) {
+                                            Log.i(TAG, "NSD found $newUrl, ignored (keeping $currentUrl)")
+                                            return@launch
+                                        }
                                         if (currentUrl != newUrl) {
                                             Log.i(TAG, "NSD Auto-discovered AideLink PC at: $newUrl")
                                             settings.setServerUrl(newUrl)
-                                            bridgeApi.updateBaseUrl(newUrl)
-                                            lastServerUrl = newUrl  // 同步更新，避免健康检查重复触发
+                                            // 同步更新地址与凭据，避免健康检查重复触发
+                                            switchServer(newUrl)
                                             updateNotification(getString(R.string.notification_connecting, newUrl))
                                         }
                                     }
@@ -653,7 +862,7 @@ class ConnectionService : Service() {
             if (reachable) {
                 Log.i(TAG, "Smart reconnect: LAN $testUrl reachable, switching")
                 settings.setServerUrl(testUrl)
-                bridgeApi.updateBaseUrl(testUrl)
+                switchServer(testUrl)
                 cc.aidelink.app.data.repository.SubnetHistory.remember(this, lanIp)
                 return
             }
@@ -674,7 +883,7 @@ class ConnectionService : Service() {
                 if (reachable) {
                     Log.i(TAG, "Smart reconnect: FRP reachable, switching")
                     settings.setServerUrl(frpServer.url)
-                    bridgeApi.updateBaseUrl(frpServer.url)
+                    switchServer(frpServer.url)
                     return
                 }
             }
@@ -707,6 +916,19 @@ class ConnectionService : Service() {
         private const val HEALTH_CHECK_INTERVAL_MS = 30_000L
         private const val HEALTH_CHECK_FAST_INTERVAL_MS = 5_000L
         private const val ADB_PORT_CHECK_INTERVAL_MS = 180_000L
+        private const val PREFS_PAIRING = "aidelink_pairing"
+        private const val KEY_TOKEN = "token"
+        private const val KEY_REQUEST = "request"
+        private const val KEY_SECRET = "secret"
+
+        /** 旧版本遗留的"解锁"标记，服务端明确不认，不能当令牌用。 */
+        private const val LEGACY_UNLOCKED_TOKEN = "lan_unlocked"
+
+        /** 配对轮询间隔与总时长（服务端申请 15 分钟过期，这里留出余量）。 */
+        private const val PAIR_POLL_INTERVAL_MS = 4_000L
+        private const val PAIR_RETRY_DELAY_MS = 2_000L
+        private const val PAIR_ERROR_RETRY_DELAY_MS = 5_000L
+        private const val PAIR_TIMEOUT_MS = 600_000L
         const val ACTION_WAKE_ON_LAN = "ACTION_WAKE_ON_LAN"
         const val EXTRA_MAC_ADDRESS = "mac_address"
 

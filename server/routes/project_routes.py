@@ -7,7 +7,7 @@ import re
 import threading
 from pathlib import Path
 from flask import Blueprint, request, jsonify, Response, stream_with_context
-from paths import BRIDGE_DIR as BASE_DIR, PROJECT_ROOT
+from paths import BRIDGE_DIR as BASE_DIR, PROJECT_ROOT, STATE_DIR
 
 project_bp = Blueprint('project', __name__)
 
@@ -756,7 +756,7 @@ def api_project_map_learn_component():
 @project_bp.route("/api/project-map/collapsed-states", methods=["GET"])
 def api_collapsed_states_get():
     """获取项目地图的折叠状态"""
-    states_file = BASE_DIR / "state" / "map_collapsed_states.json"
+    states_file = STATE_DIR / "map_collapsed_states.json"
     data = safe_read_json(states_file, default={})
     return jsonify(data)
 
@@ -764,7 +764,7 @@ def api_collapsed_states_get():
 @project_bp.route("/api/project-map/collapsed-states", methods=["POST"])
 def api_collapsed_states_post():
     """更新项目地图的折叠状态"""
-    states_file = BASE_DIR / "state" / "map_collapsed_states.json"
+    states_file = STATE_DIR / "map_collapsed_states.json"
     data = request.get_json(force=True) or {}
     try:
         os.makedirs(states_file.parent, exist_ok=True)
@@ -918,7 +918,7 @@ def lock_project_feature():
         return jsonify({"ok": False, "error": "Missing node_id"})
 
     # 1. 持有并持久化记录到 locked_features.json
-    state_dir = os.path.join(BRIDGE_DIR, "state")
+    state_dir = str(STATE_DIR)
     os.makedirs(state_dir, exist_ok=True)
     locked_json_path = os.path.join(state_dir, "locked_features.json")
     

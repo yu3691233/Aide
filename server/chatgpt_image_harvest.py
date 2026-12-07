@@ -15,13 +15,15 @@ import os, sys, time, shutil, subprocess, json
 from pathlib import Path
 import pyautogui
 import pygetwindow as gw
+from paths import STATE_DIR
 
 CACHE_DIRS = [
     Path(os.path.expandvars(r'%LOCALAPPDATA%\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Roaming\Codex\web\Codex\Default\Cache\Cache_Data')),
     Path(os.path.expandvars(r'%LOCALAPPDATA%\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Roaming\Codex\web\Codex\Default\Partitions\codex-browser-app\Cache\Cache_Data')),
     Path(os.path.expandvars(r'%LOCALAPPDATA%\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Roaming\Codex\Cache\Cache_Data')),
 ]
-STATE_FILE = Path(r'F:\aide\server\state\chatgpt_session_binding.json')
+# 状态文件跟随运行时数据目录，不能写死开发机的绝对路径。
+STATE_FILE = STATE_DIR / 'chatgpt_session_binding.json'
 
 def get_bound_session():
     if STATE_FILE.exists():
@@ -87,23 +89,29 @@ def dispatch_i2i_to_chatgpt(
     all_images = []
     if image_paths and isinstance(image_paths, list):
         all_images.extend([p for p in image_paths if p and os.path.exists(p)])
+        if len(all_images) != len([p for p in image_paths if p]):
+            return False, '至少一张参考图不存在，已阻止只发送提示词'
     elif image_path and os.path.exists(image_path):
         all_images.append(image_path)
+    elif image_path:
+        return False, '参考图不存在，已阻止只发送提示词'
         
     if all_images:
         for idx, img_p in enumerate(all_images):
             print(f'[INFO] 注入参考图 ({idx+1}/{len(all_images)}): {img_p}')
-            if set_image_to_clipboard(img_p):
-                time.sleep(0.2)
-                _send_key_combination(VK_CONTROL, VK_V)
-                wait_t = 2.0 if idx < len(all_images) - 1 else upload_wait_sec
-                time.sleep(wait_t)
+            if not set_image_to_clipboard(img_p):
+                return False, f'第 {idx + 1} 张参考图写入剪贴板失败，已阻止发送'
+            time.sleep(0.2)
+            _send_key_combination(VK_CONTROL, VK_V)
+            wait_t = 2.0 if idx < len(all_images) - 1 else upload_wait_sec
+            time.sleep(wait_t)
                 
     print('[INFO] 粘贴提示词...')
-    if robust_copy(prompt):
-        time.sleep(0.2)
-        _send_key_combination(VK_CONTROL, VK_V)
-        time.sleep(0.3)
+    if not robust_copy(prompt):
+        return False, '提示词写入剪贴板失败，已阻止发送'
+    time.sleep(0.2)
+    _send_key_combination(VK_CONTROL, VK_V)
+    time.sleep(0.3)
         
     print('[INFO] 发送 Enter 提交任务...')
     _send_key_combination(VK_RETURN)

@@ -3,7 +3,7 @@
 import os
 import threading
 from datetime import datetime
-from paths import BRIDGE_DIR
+from paths import DATA_DIR
 from json_utils import atomic_write_json, safe_read_json
 
 
@@ -23,7 +23,7 @@ class FailureMemory:
     """记录模型失败次数，支持衰减和跳过判定。"""
 
     def __init__(self, memory_path=None):
-        self.memory_path = str(memory_path or BRIDGE_DIR / "failure_memory.json")
+        self.memory_path = str(memory_path or DATA_DIR / "failure_memory.json")
         self._lock = threading.Lock()
         self.memories = {}
         self._load()
@@ -125,7 +125,7 @@ class SelfEvolver:
 
     def __init__(self, failure_memory=None, evolution_path=None):
         self.failure_memory = failure_memory or FailureMemory()
-        self.evolution_path = str(evolution_path or BRIDGE_DIR / "evolution_state.json")
+        self.evolution_path = str(evolution_path or DATA_DIR / "evolution_state.json")
         self._lock = threading.Lock()
         self.learned_preferences = {}
         self.user_feedback = []
@@ -221,7 +221,7 @@ def reset_evolution():
         _failure_memory.clear()
     _failure_memory = None
     _self_evolver = None
-    state_path = str(BRIDGE_DIR / "evolution_state.json")
+    state_path = str(DATA_DIR / "evolution_state.json")
     if os.path.exists(state_path):
         try:
             os.remove(state_path)

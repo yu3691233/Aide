@@ -1,0 +1,150 @@
+name: Build Windows Installer
+
+# 手动触发的安装包构建流水线：只产出并上传构建产物，不发布 GitHub Release。
+# 发布与否由维护者决定；正式发布前必须等 ci.yml 的 full-regression 闸门为绿。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "可选：覆盖 server/version.json 的版本号（会记录在 build-manifest.json）"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  PYTEST_DISABLE_PLUGIN_AUTOLOAD: "1"
+  PYTHONUTF8: "1"
+  AIDELINK_TESTING: "1"
+  PYTHONPATH: "server"
+
+jobs:
+  build:
+    name: Build AideLink-Setup.exe and upload artifact
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12.10"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Prepare isolated test data dir
+        shell: pwsh
+        run: |
+          $dataDir = Join-Path $env:RUNNER_TEMP 'aidelink-test-data'
+          New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
+          "AIDELINK_DATA_DIR=$dataDir" >> $env:GITHUB_ENV
+
+      - name: Verify build prerequisites
+        shell: pwsh
+        run: |
+          # 1) 构建机 Python 必须是 3.12.10 x64 且带 Tcl/Tk（浮窗运行时需要）。
+          $info = & python -c "import platform,struct,sys; print(platform.python_version()+'|'+str(struct.calcsize('P')*8)+'|'+sys.executable)"
+          if ($LASTEXITCODE -ne 0) { throw '无法执行 python' }
+          $parts = $info.Split('|')
+          Write-Host ("python: {0} ({1}-bit)" -f $parts[0], $parts[1])
+          if ($parts[0] -ne '3.12.10') { throw ("构建机 Python 版本必须是 3.12.10，实际为 {0}" -f $parts[0]) }
+          if ($parts[1] -ne '64') { throw ("构建机 Python 必须是 64 位，实际为 {0} 位" -f $parts[1]) }
+          & python -c "import tkinter; print('tkinter', tkinter.TkVersion)"
+          if ($LASTEXITCODE -ne 0) { throw '构建机 Python 缺少 Tcl/Tk，无法准备内置浮窗运行时' }
+          # 2) Inno Setup 6 编译器。
+          $iscc = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) {
+            Write-Host 'Inno Setup 6 未预装，尝试通过 Chocolatey 安装。'
+            choco install innosetup --no-progress --yes --limit-output
+            if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 6 安装失败，请手动安装后重跑。' }
+            $iscc = @(
+              (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+              (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe'),
+              (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')
+            ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw '未找到 ISCC.exe（Inno Setup 6）' }
+          Write-Host ("iscc: {0}" -f $iscc)
+
+      - name: Install dev requirements
+        run: python -m pip install --upgrade pip -r requirements-dev.txt
+
+      - name: Run targeted tests (build precondition)
+        shell: pwsh
+        run: |
+          # 生成物写到 RUNNER_TEMP，保持 checkout 干净，否则构建脚本会拒绝脏工作区。
+          $required = @(
+            'tests/server/test_installation_lifecycle_scope.py',
+            'tests/server/test_startup_port_conflict.py',
+            'tests/server/test_private_upload_store.py',
+            'tests/server/test_floating_ipc_scope.py',
+            'tests/server/test_upload_policy.py',
+            'tests/server/test_pairing_auth.py',
+            'tests/server/test_public_distribution_assets.py',
+            'tests/server/test_public_security_guards.py',
+            'tests/server/test_public_path_portability.py'
+          )
+          $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+          if ($missing.Count -gt 0) { throw ("缺少必测文件（不是跳过，是失败）: {0}" -f ($missing -join ', ')) }
+          $listFile = Join-Path $env:RUNNER_TEMP 'targeted-files.txt'
+          $required | Set-Content -LiteralPath $listFile -Encoding utf8
+          $files = @(Get-Content -LiteralPath $listFile)
+          python -m pytest @files -v -p no:cacheprovider 2>&1 | Tee-Object -FilePath (Join-Path $env:RUNNER_TEMP 'targeted-pytest.log')
+          if ($LASTEXITCODE -ne 0) { throw "定向测试失败 (exit code $LASTEXITCODE)" }
+
+      - name: JavaScript syntax check (build precondition)
+        shell: pwsh
+        run: |
+          $roots = @('server/static/js', 'server/static/mobile')
+          $jsFiles = @(foreach ($root in $roots) {
+            if (Test-Path -LiteralPath $root) {
+              Get-ChildItem -LiteralPath $root -Recurse -Filter '*.js' -File | ForEach-Object { $_.FullName }
+            }
+          })
+          if ($jsFiles.Count -eq 0) { throw '没有找到待检查的 JS 文件' }
+          foreach ($file in $jsFiles) {
+            node --check $file
+            if ($LASTEXITCODE -ne 0) { throw "JS 语法检查失败: $file" }
+          }
+          Write-Host ("checked {0} js files" -f $jsFiles.Count)
+
+      - name: Build installer
+        shell: pwsh
+        env:
+          # 通过环境变量传递，避免把用户输入直接拼进脚本正文。
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          # checkout 是干净的，脚本默认要求干净工作区；这里不传 -AllowDirty。
+          $args = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'installer/build-release.ps1')
+          $version = $env:REQUESTED_VERSION
+          if ($version) { $args += @('-Version', $version) }
+          & pwsh @args
+          if ($LASTEXITCODE -ne 0) { throw "安装包构建失败 (exit code $LASTEXITCODE)" }
+
+      - name: Locate build output
+        id: output
+        shell: pwsh
+        run: |
+          $dirs = @(Get-ChildItem -Path 'installer/output' -Directory -Recurse -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'AideLink-Setup.exe') } |
+            Sort-Object LastWriteTime -Descending)
+          if ($dirs.Count -eq 0) { throw '没有找到包含 AideLink-Setup.exe 的输出目录' }
+          $chosen = $dirs[0].FullName
+          Write-Host ("output: {0}" -f $chosen)
+          "dir=$chosen" >> $env:GITHUB_OUTPUT
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: AideLink-Setup-${{ github.run_number }}
+          path: ${{ steps.output.outputs.dir }}
+          if-no-files-found: error
+          retention-days: 14

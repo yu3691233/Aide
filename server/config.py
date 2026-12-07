@@ -42,6 +42,12 @@ SETTINGS_SCHEMA = {
     "current_project": {"type": "string", "default": ""},
     # 新设备不应假设仓库内存在作者的 Android 项目；已有配置仍保留原值。
     "app_project_name": {"type": "string", "default": ""},
+    # 受信任的浏览器扩展 ID / Origin 白名单（精确匹配，默认拒绝未知扩展跨域）
+    "trusted_extension_ids": {"type": "list", "default": []},
+    # 个人免密直连开关（设为 false 时允许已配置个人客户端直接连接，无需人工审批）
+    "require_pairing": {"type": "bool", "default": True},
+    # 局域网直连新设备自动批准配对（公网 FRP 仍需审批，兼顾安全与便捷）
+    "auto_approve_lan_pairing": {"type": "bool", "default": True},
 }
 
 

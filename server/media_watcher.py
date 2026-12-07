@@ -153,11 +153,44 @@ AideLink Media Watcher & Web Workflow Helper.
 import os
 import sys
 import time
+import hashlib
 import shutil
 import subprocess
 import psutil
 from pathlib import Path
 from typing import List, Optional, Dict, Any, Tuple
+
+
+def _image_path_identity(image_path: str) -> str:
+    """按文件内容识别图片，避免语义重命名后的同一图片重复上传。"""
+    try:
+        normalized = os.path.normcase(os.path.abspath(str(image_path)))
+    except Exception:
+        normalized = str(image_path or "")
+    try:
+        digest = hashlib.sha256()
+        with open(normalized, "rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        return f"sha256:{digest.hexdigest()}"
+    except Exception:
+        return f"path:{normalized}"
+
+
+def _dedupe_image_paths_by_content(image_paths) -> List[str]:
+    """保留首个出现顺序，只让每个真实图片内容进入派发清单一次。"""
+    result = []
+    seen = set()
+    for candidate in image_paths or []:
+        value = str(candidate or "").strip()
+        if not value:
+            continue
+        identity = _image_path_identity(value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        result.append(value)
+    return result
 
 
 def resolve_moneyprinter_turbo_dir(configured: str = "") -> Path:
@@ -170,6 +203,74 @@ def resolve_moneyprinter_turbo_dir(configured: str = "") -> Path:
 
 def media_shot_video_path(shot_index: int) -> Path:
     return resolve_moneyprinter_turbo_dir() / "storage" / "flow_videos" / f"shot_{shot_index}.mp4"
+
+
+def resolve_shot_video_file(task: Dict[str, Any]) -> str:
+    """Return the resolved local video path for a media_shot task if the file exists."""
+    if not isinstance(task, dict):
+        return ""
+    meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+    candidates = []
+    for raw in (
+        meta.get("video_path"),
+        meta.get("video_target_path"),
+        meta.get("target_path"),
+        task.get("video_path"),
+    ):
+        text = str(raw or "").strip()
+        if text:
+            candidates.append(Path(text))
+    shot_index = meta.get("shot_index") or task.get("shot_index")
+    try:
+        idx = int(shot_index)
+        if idx > 0:
+            candidates.append(media_shot_video_path(idx))
+    except (TypeError, ValueError):
+        pass
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return str(path.resolve())
+        except OSError:
+            continue
+    return ""
+
+
+def sync_completed_media_shot_tasks(runtime=None, tasks=None) -> List[str]:
+    """Auto-mark media_shot tasks as done once their output video file is present."""
+    if tasks is None:
+        if runtime is None or not hasattr(runtime, "read_tasks"):
+            return []
+        tasks = runtime.read_tasks()
+    completed_statuses = {"done", "completed", "已完成"}
+    marked: List[str] = []
+    for task in tasks or []:
+        if not isinstance(task, dict):
+            continue
+        meta = task.get("metadata") if isinstance(task.get("metadata"), dict) else {}
+        if task.get("task_type") != "media_shot" and meta.get("task_type") != "media_shot":
+            continue
+        if str(task.get("status") or "").lower() in completed_statuses:
+            continue
+        if not resolve_shot_video_file(task):
+            continue
+        tid = task.get("task_id") or task.get("id")
+        if runtime is not None and tid:
+            try:
+                if hasattr(runtime, "confirm_task_done"):
+                    runtime.confirm_task_done(tid, is_manual=True)
+                elif hasattr(runtime, "update_task"):
+                    runtime.update_task(tid, status="done", _skip_status_check=True)
+            except Exception:
+                try:
+                    if hasattr(runtime, "update_task"):
+                        runtime.update_task(tid, status="done", _skip_status_check=True)
+                except Exception:
+                    pass
+        task["status"] = "done"
+        if tid:
+            marked.append(str(tid))
+    return marked
 
 
 def _browser_identity(pid: int) -> Dict[str, Any]:
@@ -309,8 +410,15 @@ def _target_launch_url(target: Dict[str, Any]) -> str:
 def _extension_launch_url(url: str, target_id: str) -> str:
     if not target_id:
         return url
-    separator = "&" if "#" in url else "#"
-    return f"{url}{separator}aidelink_target={target_id}"
+    from urllib.parse import quote, unquote
+
+    base_url, _, fragment = url.partition("#")
+    fragment_parts = [
+        part for part in fragment.split("&")
+        if part and unquote(part.split("=", 1)[0]) != "aidelink_target"
+    ]
+    fragment_parts.append(f"aidelink_target={quote(str(target_id), safe='')}")
+    return f"{base_url}#{'&'.join(fragment_parts)}"
 
 
 def _launch_target_browser(target: Dict[str, Any], target_id: Optional[str] = None) -> bool:
@@ -318,18 +426,52 @@ def _launch_target_browser(target: Dict[str, Any], target_id: Optional[str] = No
     url = _extension_launch_url(base_url, target_id) if target_id is not None else base_url
     if not url:
         return False
+    resolved_id = str(target_id or target.get("id") or "").strip()
+    if resolved_id:
+        try:
+            from routes.web_injection_command_routes import is_web_target_extension_live, list_open_extension_pages
+            if is_web_target_extension_live(resolved_id, min_protocol=2, max_age_sec=15.0):
+                return True
+            if any(str(p.get("target_id") or "") == resolved_id for p in list_open_extension_pages(min_protocol=2, max_age_sec=15.0)):
+                return True
+        except Exception:
+            pass
     executable = target.get("browser_executable") or target.get("process_name") or "chrome.exe"
-    args = [str(executable), "--new-window"]
     cdp_port = target.get("cdp_port")
+    if cdp_port:
+        try:
+            from cdp_browser import navigate_to_url
+            if navigate_to_url(int(cdp_port), url, timeout=3.0):
+                return True
+        except Exception:
+            pass
+    args = [str(executable)]
     if cdp_port:
         try:
             args.append(f"--remote-debugging-port={int(cdp_port)}")
         except (TypeError, ValueError):
             pass
-    extension_dir = Path(__file__).resolve().parent.parent / "tools" / "component-locator" / "locator-extension"
-    if extension_dir.is_dir():
-        args.append(f"--load-extension={extension_dir}")
+    platform_id = str(target.get("platform_config_id") or target.get("platform_id") or "").lower()
+    if platform_id != "flow":
+        extension_dir = Path(__file__).resolve().parent.parent / "tools" / "aidelink-ide-extension"
+        if not extension_dir.is_dir():
+            # 回退到当前配置的项目目录或同级的 aide-video 检出，仅在确实存在时使用。
+            for cand in _locator_extension_candidates():
+                if cand.is_dir():
+                    extension_dir = cand
+                    break
+        if extension_dir.is_dir():
+            args.append(f"--load-extension={extension_dir}")
     user_data = str(target.get("browser_user_data_dir") or "").strip()
+    if not user_data and executable:
+        try:
+            exe_path = Path(str(executable))
+            if exe_path.parent.name.lower() == "application":
+                portable_user_data = exe_path.parent.parent / "User Data"
+                if portable_user_data.is_dir():
+                    user_data = str(portable_user_data)
+        except Exception:
+            pass
     profile = str(target.get("browser_profile_directory") or "").strip()
     if user_data:
         args.append(f"--user-data-dir={user_data}")
@@ -374,17 +516,16 @@ def dispatch_via_web_extension(
     requested_duration_sec: float = 0,
     project_id: str = "",
     shot_id: str = "",
+    harvest_rule: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Dispatch through the exact profile's extension and wait for a DOM-level acknowledgement."""
     target_id = str(target.get("id") or "").strip()
     if not target_id:
         return {"ok": False, "error": "目标缺少 target_id"}
     try:
-        ordered_image_paths = []
-        for candidate in list(image_paths or []) + ([image_path] if image_path else []):
-            value = str(candidate or "").strip()
-            if value and value not in ordered_image_paths:
-                ordered_image_paths.append(value)
+        ordered_image_paths = _dedupe_image_paths_by_content(
+            list(image_paths or []) + ([image_path] if image_path else [])
+        )
         queued = _web_command_request("/api/web-injection/enqueue", {
             "target_id": target_id,
             "page_id": str(target.get("web_page_id") or ""),
@@ -394,6 +535,7 @@ def dispatch_via_web_extension(
             "image_paths": ordered_image_paths,
             "prompt_selectors": target.get("prompt_selectors") or ([target.get("selector")] if target.get("selector") else []),
             "focus_text": focus_text if action == "focus" else "",
+            "harvest_rule": dict(harvest_rule or {}) if isinstance(harvest_rule, dict) else {},
             "generation_type": str(generation_type or "").strip().lower(),
             "requested_duration_sec": max(0.0, float(requested_duration_sec or 0)),
             "project_id": str(project_id or "").strip(),
@@ -439,10 +581,14 @@ def dispatch_via_web_extension(
                 details["sendSuppressed"] = True
                 details["sendSuppressedReason"] = "图片上传控件不可用，提示词已注入但未自动发送"
             count = target.get("daily_count", 0)
+            # Daily free generations are consumed by confirmed submission,
+            # not by staging a prompt or uploading references. Older content
+            # scripts lack sendConfirmed; retain their non-suppressed result.
             if (
-                action in {"inject", "inject_and_send"}
+                action == "inject_and_send"
+                and not send_suppressed
+                and details.get("sendConfirmed") is not False
                 and (bool(str(prompt or "").strip()) or bool(ordered_image_paths))
-                and not (prompt == "聚焦成功" and not ordered_image_paths)
             ):
                 count = _increment_target_daily_count(target_id)
             return {
@@ -453,11 +599,16 @@ def dispatch_via_web_extension(
                     else (
                         "页面准备条件未满足，内容已注入但未自动发送，请手动调整后发送"
                         if send_suppressed
-                        else "浏览器页面已确认输入框派发完成"
+                        else (
+                            "网页点击发送但平台提交未确认，保持待核对"
+                            if action == "inject_and_send" and details.get("sendConfirmed") is False
+                            else "浏览器页面已确认输入框派发完成"
+                        )
                     )
                 ),
                 "daily_count": count,
                 "details": details,
+                "page_id": str(status.get("page_id") or target.get("web_page_id") or ""),
             }
         if state == "failed":
             error = status.get("error") or "浏览器页面执行失败"
@@ -797,14 +948,24 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
     # recently. Saved extension/account metadata outlives the tab and used to
     # add a fixed four-second timeout whenever that tab was no longer online.
     extension_live = False
-    if target.get("browser_instance_id") or str(target.get("account_key") or "").startswith("extension:"):
+    target_id = str(target.get("id") or "").strip()
+    if target_id:
         try:
             from routes.web_injection_command_routes import is_web_target_extension_live
-            extension_live = bool(
-                is_web_target_extension_live(str(target.get("id") or ""), min_protocol=2)
-            )
+            if is_web_target_extension_live(target_id, min_protocol=2, max_age_sec=15.0):
+                extension_live = True
         except Exception:
             extension_live = False
+        if not extension_live:
+            try:
+                from routes.web_injection_command_routes import list_open_extension_pages
+                if any(
+                    str(p.get("target_id") or "") == target_id
+                    for p in list_open_extension_pages(min_protocol=2, max_age_sec=15.0)
+                ):
+                    extension_live = True
+            except Exception:
+                pass
     if extension_live:
         inspected = dispatch_via_web_extension(
             target,
@@ -816,9 +977,15 @@ def open_target_page(target: Dict[str, Any]) -> Dict[str, Any]:
         if inspected.get("ok"):
             return {
                 "ok": True,
-                "message": "已激活对应 Google 账号的豆包页面",
+                "message": "已激活对应浏览器账号的目标页面",
                 "url": url,
+                "details": inspected.get("details") or {},
             }
+        return {
+            "ok": False,
+            "error": f"对应浏览器账号已在线，但聚焦失败（{inspected.get('error') or '未知错误'}），已阻止重复打开",
+            "url": url,
+        }
 
     # A complete Chrome profile mapping is the authoritative account identity.
     # Starting Chrome with that user-data/profile pair is immediate and routes
@@ -1015,6 +1182,87 @@ def _uia_control_value(control) -> str:
         return ""
 
 
+def _uia_set_prompt_value(control, value: str) -> bool:
+    try:
+        pattern = control.GetValuePattern()
+        if pattern is None:
+            return False
+        pattern.SetValue(str(value))
+        time.sleep(0.1)
+        return _uia_control_value(control) == str(value)
+    except Exception:
+        return False
+
+
+def _uia_focus_prompt_control(window, control) -> bool:
+    try:
+        hwnd = int(getattr(window, "NativeWindowHandle", 0) or 0)
+        if hwnd and os.name == "nt":
+            try:
+                ctypes.windll.user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+        control.SetFocus()
+        time.sleep(0.15)
+        import uiautomation as auto
+        focused = auto.GetFocusedControl() if hasattr(auto, "GetFocusedControl") else None
+        if focused is None:
+            return False
+        focused_type = str(getattr(focused, "ControlTypeName", "") or "")
+        if focused_type == "DocumentControl":
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _refresh_flow_if_visually_blank(window, target: Dict[str, Any]) -> bool:
+    platform_id = str(target.get("platform_config_id") or target.get("platform_id") or "").lower()
+    if platform_id != "flow":
+        return False
+    title = str(getattr(window, "Name", "") or "").lower()
+    needs_refresh = any(
+        token in title
+        for token in ("application error", "client-side exception", "aw, snap")
+    )
+    if not needs_refresh:
+        try:
+            import capture_window
+            hwnd = int(getattr(window, "NativeWindowHandle", 0) or 0)
+            img = None
+            if hasattr(capture_window, "capture_window_winrt"):
+                img = capture_window.capture_window_winrt(hwnd)
+            if img is None and hasattr(capture_window, "capture_window_client"):
+                img = capture_window.capture_window_client(hwnd)
+            if img is not None:
+                extrema = img.convert("L").getextrema()
+                if extrema and extrema[1] <= 8:
+                    needs_refresh = True
+        except Exception:
+            pass
+    if not needs_refresh:
+        return False
+    try:
+        from inject_to_ide import _send_key_combination
+        _send_key_combination(0x74)
+        time.sleep(1.5)
+        return True
+    except Exception:
+        return False
+
+
+def _uia_replace_prompt_via_keyboard(window, control, prompt: str) -> bool:
+    from inject_to_ide import robust_copy, _send_key_combination
+    VK_CONTROL, VK_A, VK_V = 0x11, 0x41, 0x56
+    control.SetFocus()
+    robust_copy(prompt)
+    _send_key_combination(VK_CONTROL, VK_A)
+    time.sleep(0.1)
+    _send_key_combination(VK_CONTROL, VK_V)
+    time.sleep(0.6)
+    return _uia_control_value(control) == prompt
+
+
 def _uia_walk(root_control, limit: int = 3500):
     from collections import deque
 
@@ -1201,6 +1449,10 @@ def dispatch_via_web_accessibility(
     if window is None:
         if not allow_auto_open:
             return {"ok": False, "error": "目标账号窗口未打开；请先点击“打开页面”，等待页面加载后再测试聚焦"}
+        platform_id = str(target.get("platform_config_id") or target.get("platform_id") or "").lower()
+        has_exact_profile = bool(target.get("browser_user_data_dir") and target.get("browser_profile_directory"))
+        if platform_id == "flow" and not has_exact_profile:
+            return {"ok": False, "error": "Flow 目标未绑定精确浏览器账号配置，已阻止自动打开错误账号窗口"}
         window, error = _launch_target_uia_window(target)
         if not window:
             return {"ok": False, "error": error}
@@ -1213,6 +1465,7 @@ def dispatch_via_web_accessibility(
         user32.SetForegroundWindow(hwnd)
     except Exception:
         pass
+    _refresh_flow_if_visually_blank(window, target)
     control = _uia_prompt_control(window, target, timeout_sec=timeout_sec)
     if control is None:
         return {"ok": False, "error": "页面加载完成后仍未找到语义 Prompt 编辑框"}
@@ -1284,19 +1537,17 @@ def dispatch_via_web_accessibility(
         details["name_after_image"] = str(control.Name or "")
 
     if prompt:
+        wrote = False
         for attempt in range(3):
             control = _uia_prompt_control(window, target, timeout_sec=4.0) or control
-            control.SetFocus()
-            robust_copy(prompt)
-            _send_key_combination(VK_CONTROL, VK_A)
-            time.sleep(0.1)
-            _send_key_combination(VK_CONTROL, VK_V)
-            time.sleep(0.6 + attempt * 0.5)
-            if _uia_control_value(control) == prompt:
+            if _uia_replace_prompt_via_keyboard(window, control, prompt):
+                wrote = True
                 break
+            time.sleep(0.4 + attempt * 0.3)
         actual = _uia_control_value(control)
-        if actual != prompt:
+        if not wrote and actual != prompt:
             return {"ok": False, "error": f"Prompt 编辑框未保留文本（期望 {len(prompt)} 字符，实际 {len(actual)} 字符）"}
+        details["prompt_write_method"] = "verified_keyboard_paste"
     details["prompt_confirmed"] = True
     details["prompt_length"] = len(prompt)
 
@@ -1316,12 +1567,88 @@ def dispatch_via_web_accessibility(
 
 
 
+def _locator_extension_candidates() -> List[Path]:
+    """浏览器扩展目录候选：当前配置的项目，其次同级的 aide-video 检出。
+
+    不写死盘符；调用方只使用真实存在的目录。
+    """
+    candidates: List[Path] = []
+    try:
+        from paths import PROJECT_ROOT
+        candidates.append(Path(str(PROJECT_ROOT)) / "tools" / "locator-extension")
+    except Exception:
+        pass
+    candidates.append(Path(__file__).resolve().parents[2] / "aide-video" / "tools" / "locator-extension")
+    return candidates
+
+
+_DOWNLOAD_DIR_NAMES = (
+    "Downloads",
+    "下载",
+    "360Downloads",
+    "360极速浏览器X下载",
+    "360极速浏览器下载",
+)
+
+
+def _existing_drive_roots() -> List[Path]:
+    """当前机器真实存在的本地盘符根目录（不写死任何盘符）。
+
+    只取固定盘与可移动盘：网络映射盘断线时探测会卡住，光驱也会拖慢扫描。
+    """
+    roots: List[Path] = []
+    if os.name != "nt":
+        return roots
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        mask = int(kernel32.GetLogicalDrives())
+    except Exception:
+        return roots
+    for index, letter in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        if not mask & (1 << index):
+            continue
+        root = Path(f"{letter}:\\")
+        try:
+            drive_type = int(kernel32.GetDriveTypeW(str(root)))
+        except Exception:
+            drive_type = 0
+        if drive_type not in (2, 3):  # DRIVE_REMOVABLE / DRIVE_FIXED
+            continue
+        try:
+            if root.is_dir():
+                roots.append(root)
+        except OSError:
+            continue
+    return roots
+
+
+def _known_downloads_folder() -> Optional[Path]:
+    """Windows「下载」已知文件夹（注册表），即系统默认下载目录。"""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            value, _kind = winreg.QueryValueEx(
+                key, "{374DE290-123F-4565-9164-39C4925E467B}"
+            )
+    except Exception:
+        return None
+    try:
+        folder = Path(os.path.expandvars(str(value)))
+        return folder if folder.is_dir() else None
+    except OSError:
+        return None
+
+
 def get_known_download_dirs(target_obj: Optional[Dict[str, Any]] = None) -> List[Path]:
     """
     自动聚合全浏览器下载目录：
     1. 当前选中标定目标显式绑定的专属下载路径 (如 360/自定义目录)
     2. 从注册表与 web_targets 历史中提取的自定义下载目录
-    3. 系统默认 Downloads、桌面及各盘常见双核浏览器下载目录
+    3. 系统默认 Downloads、桌面及本机各盘常见双核浏览器下载目录
     """
     dirs = set()
 
@@ -1341,6 +1668,11 @@ def get_known_download_dirs(target_obj: Optional[Dict[str, Any]] = None) -> List
 
     dirs.add(Path.home() / "Downloads")
 
+    # 1b. 系统「下载」已知文件夹（注册表默认下载目录）
+    known_downloads = _known_downloads_folder()
+    if known_downloads:
+        dirs.add(known_downloads)
+
     # 2. 从 web_targets.json 历史中读取所有已登记过的自定义目录
     try:
         from routes.misc_routes import _read_web_targets
@@ -1351,26 +1683,12 @@ def get_known_download_dirs(target_obj: Optional[Dict[str, Any]] = None) -> List
     except Exception:
         pass
 
-    # 3. 常见盘符与国内浏览器专属下载路径
-    candidates = [
-        r"D:\360极速浏览器X下载",
-        r"C:\360极速浏览器X下载",
-        r"D:\360极速浏览器下载",
-        r"D:\360Downloads",
-        r"D:\Downloads",
-        r"D:\下载",
-        r"E:\360极速浏览器X下载",
-        r"E:\360Downloads",
-        r"E:\Downloads",
-        r"E:\下载",
-        r"F:\360Downloads",
-        r"F:\Downloads",
-        r"F:\下载",
-    ]
-    for c in candidates:
-        p = Path(c)
-        if p.exists() and p.is_dir():
-            dirs.add(p)
+    # 3. 本机实际存在的盘符 × 常见国内浏览器下载目录名（运行时推导，不写死盘符）
+    for root in _existing_drive_roots():
+        for name in _DOWNLOAD_DIR_NAMES:
+            p = root / name
+            if p.is_dir():
+                dirs.add(p)
 
     return [d for d in dirs if d.exists()]
 
@@ -2084,19 +2402,13 @@ def inject_to_native_target(
     platform_target = bool(target.get("platform_config_id"))
     focus_strategy = str(target.get("focus_strategy") or "auto").lower()
     physical_mode = not platform_target or focus_strategy == "physical" or (focus_strategy == "auto" and is_360)
-    ordered_image_paths = []
-    seen_image_keys = set()
-    for candidate in list(image_paths or []) + ([image_path] if image_path else []):
-        value = str(candidate or "").strip()
-        if not value:
-            continue
-        try:
-            image_key = os.path.normcase(os.path.abspath(value))
-        except Exception:
-            image_key = value
-        if image_key not in seen_image_keys:
-            seen_image_keys.add(image_key)
-            ordered_image_paths.append(value)
+    ordered_image_paths = _dedupe_image_paths_by_content(
+        list(image_paths or []) + ([image_path] if image_path else [])
+    )
+    # A multi-reference upload can take longer than the old fixed 15-second
+    # acknowledgement window.  Once queued, a timeout is ambiguous and must
+    # never invite an automatic resend of the same generation.
+    extension_timeout_sec = min(180.0, max(45.0, 30.0 + 20.0 * len(ordered_image_paths)))
     # The current extension/UIA protocol carries one image path. Preserve that
     # path for single-image tasks; multi-reference tasks use the same calibrated
     # physical paste path so every ordered reference reaches Jimeng.
@@ -2136,7 +2448,7 @@ def inject_to_native_target(
             image_paths=ordered_image_paths,
             action="inject_and_send" if auto_send else "inject",
             allow_auto_open=False,
-            timeout_sec=15.0,
+            timeout_sec=extension_timeout_sec,
             generation_type=generation_type,
             requested_duration_sec=requested_duration_sec,
             project_id=project_id,
@@ -2198,7 +2510,7 @@ def inject_to_native_target(
                 image_paths=ordered_image_paths,
                 action="inject_and_send" if auto_send else "inject",
                 allow_auto_open=False,
-                timeout_sec=15.0,
+                timeout_sec=extension_timeout_sec,
                 generation_type=generation_type,
                 requested_duration_sec=requested_duration_sec,
             )

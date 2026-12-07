@@ -10,18 +10,17 @@ from json_utils import safe_read_json, safe_write_json
 from task_runtime import TaskRuntime, PROJECT_ROOT as RT_PROJECT_ROOT
 import git_task_worktree as gwt
 
-BASE_DIR = Path(__file__).parent
-from paths import PROJECT_ROOT
+from paths import DATA_DIR, PROJECT_ROOT, STATE_DIR
 POLL_INTERVAL = 60
 
 
 def _load_tasks_file():
-    return safe_read_json(BASE_DIR / "state" / "tasks.json", [])
+    return safe_read_json(STATE_DIR / "tasks.json", [])
 
 
 def _save_tasks_file(tasks):
-    os.makedirs(BASE_DIR / "state", exist_ok=True)
-    safe_write_json(BASE_DIR / "state" / "tasks.json", tasks)
+    os.makedirs(str(STATE_DIR), exist_ok=True)
+    safe_write_json(STATE_DIR / "tasks.json", tasks)
 
 
 def _log(msg):
@@ -131,7 +130,7 @@ def _process_testing_task(runtime, task):
 
 def _poll_loop():
     _log("Merge daemon started")
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
     while True:
         try:
             tasks = runtime.read_tasks()

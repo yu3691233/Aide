@@ -9,17 +9,15 @@ import time
 import threading
 import subprocess
 import logging
-from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-BASE_DIR = Path(__file__).parent
-from paths import PROJECT_ROOT
+from paths import DATA_DIR, PROJECT_ROOT
 
 
 def _get_task_runtime():
     from task_runtime import TaskRuntime
-    return TaskRuntime(str(BASE_DIR))
+    return TaskRuntime(str(DATA_DIR))
 
 
 class TaskMonitor:

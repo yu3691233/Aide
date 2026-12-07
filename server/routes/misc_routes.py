@@ -6,12 +6,13 @@ if _server_dir not in sys.path:
 
 from flask import Blueprint, request, jsonify, Response
 import json
+import os
 import socket
 import time
 import re
 import uuid
 from urllib.parse import urlparse, unquote
-from paths import CONFIG_FILE
+from paths import BRIDGE_DIR, CONFIG_FILE, STATE_DIR
 from json_utils import safe_read_json, safe_write_json
 
 misc_bp = Blueprint('misc', __name__)
@@ -389,7 +390,7 @@ def api_copy_image():
 # ------------------------------------------------------------
 # 动态 Web 标定目标与精准派发 API
 # ------------------------------------------------------------
-WEB_TARGETS_FILE = Path(__file__).parent.parent / "state" / "web_targets.json"
+WEB_TARGETS_FILE = STATE_DIR / "web_targets.json"
 
 def _read_web_targets():
     return safe_read_json(WEB_TARGETS_FILE, default=[])
@@ -412,10 +413,123 @@ def api_get_web_targets():
     return jsonify({"ok": True, "targets": targets})
 
 
+def _web_target_host(target):
+    return (urlparse(str(target.get("launch_url") or target.get("url") or "")).hostname or "").lower().removeprefix("www.")
+
+
+def _extension_identity_match(target, payload):
+    instance_id = str(payload.get("browser_instance_id") or "").strip()
+    host = (urlparse(str(payload.get("page_url") or "")).hostname or "").lower().removeprefix("www.")
+    target_host = _web_target_host(target)
+    if not instance_id or not host or not target_host or host != target_host:
+        return False, "host_or_instance_mismatch"
+    if str(target.get("browser_instance_id") or "").strip() != instance_id:
+        return False, "browser_profile_mismatch"
+    page_email = str(payload.get("account_email") or "").strip().lower()
+    target_email = str(target.get("account_email") or "").strip().lower()
+    if page_email and target_email and page_email != target_email:
+        return False, "account_mismatch"
+    window_id = payload.get("browser_window_id")
+    tab_id = payload.get("browser_tab_id")
+    exact_tab = target.get("browser_window_id") == window_id and target.get("browser_tab_id") == tab_id
+    same_account = bool(page_email and target_email and page_email == target_email)
+    return True, "exact_tab" if exact_tab else ("account_email" if same_account else "browser_profile")
+
+
+@misc_bp.route('/api/web-targets/extension-status', methods=['POST'])
+def api_extension_web_target_status():
+    """Return existing targets that belong to the active extension/profile.
+
+    This is deliberately read-only.  The extension side panel can show the
+    saved account before offering an explicit in-place rebind operation.
+    """
+    payload = request.get_json(silent=True) or {}
+    matches = []
+    for target in _read_web_targets():
+        matched, reason = _extension_identity_match(target, payload)
+        if not matched:
+            continue
+        matches.append({
+            "id": str(target.get("id") or ""),
+            "name": str(target.get("name") or ""),
+            "account_email": str(target.get("account_email") or ""),
+            "account_name": str(target.get("account_name") or ""),
+            "platform_id": str(target.get("platform_id") or target.get("platform_config_id") or ""),
+            "bound_page_url": str(target.get("launch_url") or target.get("url") or ""),
+            "bound_window_id": target.get("browser_window_id"),
+            "bound_tab_id": target.get("browser_tab_id"),
+            "match_reason": reason,
+        })
+    matches.sort(key=lambda item: {"exact_tab": 0, "account_email": 1, "browser_profile": 2}.get(item["match_reason"], 3))
+    return jsonify({
+        "ok": True,
+        "matches": matches,
+        "recommended_target_id": matches[0]["id"] if len(matches) == 1 or (matches and matches[0]["match_reason"] != "browser_profile") else "",
+    })
+
+
+@misc_bp.route('/api/web-targets/rebind-extension', methods=['POST'])
+def api_rebind_extension_web_target():
+    """Move one existing extension target to the current page, never create one."""
+    payload = request.get_json(silent=True) or {}
+    target_id = str(payload.get("target_id") or "").strip()
+    if not target_id:
+        return jsonify({"ok": False, "error": "缺少已有目标 ID，已拒绝新增目标"}), 400
+    targets = _read_web_targets()
+    target = next((item for item in targets if str(item.get("id") or "") == target_id), None)
+    if target is None:
+        return jsonify({"ok": False, "error": "原目标不存在，已拒绝新增目标"}), 404
+    matched, reason = _extension_identity_match(target, payload)
+    if not matched:
+        return jsonify({"ok": False, "error": f"当前页面与原账号不匹配（{reason}），已拒绝重绑定"}), 409
+    page_url = str(payload.get("page_url") or "").strip()
+    window_id = payload.get("browser_window_id")
+    tab_id = payload.get("browser_tab_id")
+    page_id = str(payload.get("page_id") or "").strip()
+    if not page_url or window_id is None or tab_id is None or not page_id:
+        return jsonify({"ok": False, "error": "当前页面身份信息不完整，已拒绝重绑定"}), 400
+    host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
+    target["browser_window_id"] = window_id
+    target["browser_tab_id"] = tab_id
+    target["account_key"] = f"extension:{target.get('browser_instance_id')}:{host}:window:{window_id}:tab:{tab_id}"
+    target["web_page_id"] = page_id
+    target["url"] = page_url
+    target["launch_url"] = page_url
+    target["window_title"] = str(payload.get("page_title") or target.get("window_title") or "")
+    target["selector"] = str(payload.get("selector") or target.get("selector") or "")
+    target["prompt_selectors"] = payload.get("prompt_selectors") or target.get("prompt_selectors") or []
+    target["prompt_element_tag"] = str(payload.get("prompt_element_tag") or target.get("prompt_element_tag") or "")
+    target["prompt_placeholder"] = str(payload.get("prompt_placeholder") or target.get("prompt_placeholder") or "")
+    target["prompt_classes"] = payload.get("prompt_classes") or target.get("prompt_classes") or []
+    target["focus_verified"] = True
+    target["calibration_status"] = "verified"
+    target["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    if payload.get("browser_user_agent"):
+        target["browser_user_agent"] = str(payload["browser_user_agent"])
+    if payload.get("account_email") and not target.get("account_email"):
+        target["account_email"] = str(payload["account_email"]).strip()
+    if payload.get("account_name") and not target.get("account_name"):
+        target["account_name"] = str(payload["account_name"]).strip()
+    _write_web_targets(targets)
+    try:
+        from floating_ipc import send_signal
+        send_signal(BRIDGE_DIR, "reload_web_targets", timeout=0.25)
+    except OSError:
+        pass
+    return jsonify({"ok": True, "target": target, "match_reason": reason})
+
+
 @misc_bp.route('/api/web-extension/version', methods=['GET'])
 def api_get_web_extension_version():
     """Expose the bundled unpacked-extension version for safe local hot reloads."""
-    manifest_path = Path(__file__).resolve().parents[2] / "tools" / "component-locator" / "locator-extension" / "manifest.json"
+    extension_kind = str(request.args.get("extension") or "").strip().lower()
+    if extension_kind in {"locator", "aide-video"}:
+        from paths import PROJECT_ROOT
+        configured = os.environ.get("AIDELINK_LOCATOR_EXTENSION_DIR", "").strip()
+        extension_dir = Path(configured) if configured else Path(str(PROJECT_ROOT)) / "tools" / "locator-extension"
+        manifest_path = extension_dir / "manifest.json"
+    else:
+        manifest_path = Path(__file__).resolve().parents[2] / "tools" / "aidelink-ide-extension" / "manifest.json"
     manifest = safe_read_json(manifest_path, default={})
     return jsonify({"ok": True, "version": str(manifest.get("version") or "")})
 
@@ -464,6 +578,27 @@ def api_open_web_target_page():
         stored = next((t for t in _read_web_targets() if t.get("id") == target_id), None)
         if stored:
             target = {**stored, **target}
+        try:
+            from routes.web_injection_command_routes import list_open_extension_pages, _resolve_live_page_id
+            live_pages = [
+                page for page in list_open_extension_pages()
+                if str(page.get("target_id") or "") == target_id
+            ]
+            if live_pages:
+                live_page_id = _resolve_live_page_id(target_id, target.get("web_page_id") or "")
+                live_page = next(
+                    (page for page in live_pages if str(page.get("page_id") or "") == live_page_id),
+                    live_pages[0],
+                )
+                return jsonify({
+                    "ok": True,
+                    "reused": True,
+                    "message": "已使用当前打开页面",
+                    "page_id": live_page.get("page_id") or "",
+                    "url": live_page.get("page_url") or "",
+                })
+        except Exception:
+            pass
     try:
         from media_watcher import open_target_page
         return jsonify(open_target_page(target))
@@ -743,8 +878,8 @@ def api_register_web_target():
                     t["prompt_selectors"] = target["prompt_selectors"]
     _write_web_targets(targets)
     try:
-        with socket.create_connection(("127.0.0.1", 51231), timeout=0.25) as client:
-            client.sendall(b"reload_web_targets")
+        from floating_ipc import send_signal
+        send_signal(BRIDGE_DIR, "reload_web_targets", timeout=0.25)
     except OSError:
         pass
     return jsonify({"ok": True, "target": target, "targets": targets})
@@ -756,9 +891,10 @@ def api_resolve_extension_web_target():
     payload = request.get_json(silent=True) or {}
     instance_id = str(payload.get("browser_instance_id") or "").strip()
     page_url = str(payload.get("url") or "").strip()
+    account_email = str(payload.get("account_email") or "").strip().lower()
     window_id = payload.get("browser_window_id")
     tab_id = payload.get("browser_tab_id")
-    host = (urlparse(page_url).hostname or "").lower()
+    host = (urlparse(page_url).hostname or "").lower().removeprefix("www.")
     if not instance_id or not host:
         return jsonify({"ok": False, "error": "缺少浏览器实例或页面地址"}), 400
     account_key = f"extension:{instance_id}:{host}:window:{window_id}:tab:{tab_id}".lower()
@@ -771,10 +907,25 @@ def api_resolve_extension_web_target():
             and target.get("browser_tab_id") == tab_id
         )
     ]
+    # A Chrome restart creates a new extension instance ID and tab ID.  When
+    # the page has no target marker yet, use the signed-in Chrome account as a
+    # durable resolver—but only when exactly one saved target owns that email
+    # on this host.  Ambiguous same-email profiles fail closed instead of
+    # silently routing a generation to the wrong browser profile.
+    if not matches and account_email:
+        account_matches = []
+        for candidate in _read_web_targets():
+            candidate_email = str(candidate.get("account_email") or "").strip().lower()
+            candidate_host = (urlparse(str(candidate.get("launch_url") or candidate.get("url") or "")).hostname or "").lower().removeprefix("www.")
+            if candidate_email == account_email and candidate_host == host:
+                account_matches.append(candidate)
+        if len(account_matches) == 1:
+            matches = account_matches
     target = matches[0] if matches else None
     if not target:
         return jsonify({"ok": True, "target": None})
     launch_host = (urlparse(str(target.get("launch_url") or target.get("url") or "")).hostname or "").lower()
+    launch_host = launch_host.removeprefix("www.")
     if launch_host and launch_host != host:
         return jsonify({"ok": True, "target": None})
     return jsonify({
@@ -865,6 +1016,11 @@ def api_inject_to_target():
             image_paths.append(candidate)
     if image_path and str(image_path) not in image_paths:
         image_paths.insert(0, str(image_path))
+    raw_image_paths = payload.get("image_paths") if isinstance(payload.get("image_paths"), list) else []
+    for candidate in raw_image_paths:
+        cand_str = str(candidate or "").strip()
+        if cand_str and cand_str not in image_paths:
+            image_paths.append(cand_str)
     auto_send = bool(payload.get("auto_send", False))
     generation_type = str(payload.get("generation_type") or "").strip().lower()
     project_id = str(payload.get("project_id") or "").strip()
@@ -884,7 +1040,8 @@ def api_inject_to_target():
             # Workbench objects are UI snapshots and may lag behind a settings
             # save.  Persisted identity, HWND and monitor coordinates must win
             # so dispatch reuses the exact platform-settings path.
-            target = {**(target or {}), **stored_target}
+            client_opts = {k: v for k, v in (target or {}).items() if k in ("multi_reference", "reference_mode", "image_paths", "auto_send", "injection_only")}
+            target = {**(target or {}), **stored_target, **client_opts}
 
     if not target:
         return jsonify({"ok": False, "error": "未指定目标或目标不存在"}), 400

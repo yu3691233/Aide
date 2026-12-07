@@ -2,6 +2,13 @@ import os
 from pathlib import Path
 
 BRIDGE_DIR = Path(os.environ.get("BRIDGE_DIR", str(Path(__file__).parent)))
+from data_paths import initialize_data_dir, is_packaged_runtime, resolve_data_dir
+
+DATA_DIR = resolve_data_dir(BRIDGE_DIR)
+initialize_data_dir(
+    BRIDGE_DIR, DATA_DIR,
+    migrate=is_packaged_runtime(BRIDGE_DIR) and not os.environ.get("AIDELINK_DATA_DIR"),
+)
 def get_project_root() -> Path:
     from config import load_settings
     try:
@@ -36,21 +43,21 @@ class DynamicProjectPath(object):
         return getattr(self._get_path(), name)
 
 PROJECT_ROOT = DynamicProjectPath()
-STATE_DIR = BRIDGE_DIR / "state"
+STATE_DIR = DATA_DIR / "state"
 ASSETS_DIR = BRIDGE_DIR / "brand_assets"
 DEFAULTS_DIR = BRIDGE_DIR / "defaults"
 
 HISTORY_FILE = STATE_DIR / "chat_history.json"
 CLIPBOARD_FILE = STATE_DIR / "clipboard_history.json"
-IN_FILE = BRIDGE_DIR / "phone_in.txt"
-UPLOAD_FOLDER = BRIDGE_DIR / "static" / "uploads"
-SETTINGS_FILE = BRIDGE_DIR / "aidelink_settings.json"
-CONFIG_FILE = BRIDGE_DIR / "config.json"
+IN_FILE = DATA_DIR / "phone_in.txt"
+UPLOAD_FOLDER = STATE_DIR / "uploads"
+SETTINGS_FILE = DATA_DIR / "aidelink_settings.json"
+CONFIG_FILE = DATA_DIR / "config.json"
 REGISTRY_FILE = STATE_DIR / "ide_registry.json"
 DEFAULT_REGISTRY_FILE = DEFAULTS_DIR / "ide_registry.json"
-MANUAL_IDES_FILE = BRIDGE_DIR / "manual_ides.json"
-SCANNED_IDES_FILE = BRIDGE_DIR / "scanned_ides.json"
-DISABLED_IDES_FILE = BRIDGE_DIR / "disabled_ides.json"
+MANUAL_IDES_FILE = DATA_DIR / "manual_ides.json"
+SCANNED_IDES_FILE = DATA_DIR / "scanned_ides.json"
+DISABLED_IDES_FILE = DATA_DIR / "disabled_ides.json"
 IDE_ROLES_FILE = STATE_DIR / "ide_roles.json"
 IDE_ALIASES_FILE = STATE_DIR / "ide_aliases.json"
 WINDOW_BINDINGS_FILE = STATE_DIR / "ide_window_bindings.json"
@@ -58,7 +65,8 @@ CROPS_FILE = STATE_DIR / "crops.json"
 DEVICE_ALIASES_FILE = STATE_DIR / "device_aliases.json"
 SCREEN_CONFIG_FILE = STATE_DIR / "screen_settings.json"
 APK_INSTALL_QUEUE_FILE = STATE_DIR / "apk_install_queue.json"
-LOG_DIR = Path(os.environ.get("AIDELINK_LOG_DIR", str(BRIDGE_DIR)))
+MANAGER_PID_FILE = DATA_DIR / "manager.pid"
+LOG_DIR = Path(os.environ.get("AIDELINK_LOG_DIR", str(DATA_DIR)))
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "flask_new.log"
 PHONE_LOG_FILE = LOG_DIR / "phone_app.log"
@@ -75,7 +83,7 @@ def _migrate_state_files():
     ]
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     for name, target in _state_files:
-        src = BRIDGE_DIR / name
+        src = DATA_DIR / name
         if src.exists() and not target.exists():
             try:
                 import shutil

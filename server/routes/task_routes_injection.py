@@ -1,5 +1,5 @@
 import logging
-from paths import BRIDGE_DIR as BASE_DIR
+from paths import IN_FILE
 
 
 logger = logging.getLogger("manager")
@@ -28,7 +28,7 @@ def _inject_to_ide(target_ide, message, task_id=""):
 
     # 写入 phone_in.txt（供 bridge 监控读取）
     try:
-        with open(BASE_DIR / "phone_in.txt", "w", encoding="utf-8") as f:
+        with open(IN_FILE, "w", encoding="utf-8") as f:
             f.write(message)
     except Exception:
         pass

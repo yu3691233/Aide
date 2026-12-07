@@ -14,6 +14,29 @@ import requests
 from web_platform_profiles import profile_for_url
 
 
+def clean_dola_script_candidates() -> list[Path]:
+    """Locate clean_dola_watermark.py without hardcoded drive letters.
+
+    Order of preference: the explicitly configured Aide Video root, the
+    currently configured project, then code-relative locations (this
+    installation's ``scripts`` folder and a sibling ``aide-video`` checkout).
+    Callers must still check ``is_file()`` before using a candidate.
+    """
+    candidates: list[Path] = []
+    configured_root = str(os.environ.get("AIDE_VIDEO_ROOT") or "").strip()
+    if configured_root:
+        candidates.append(Path(configured_root) / "scripts" / "clean_dola_watermark.py")
+    try:
+        from paths import PROJECT_ROOT
+        candidates.append(Path(str(PROJECT_ROOT)) / "scripts" / "clean_dola_watermark.py")
+    except Exception:
+        pass
+    here = Path(__file__).resolve()
+    candidates.append(here.parents[1] / "scripts" / "clean_dola_watermark.py")
+    candidates.append(here.parents[2] / "aide-video" / "scripts" / "clean_dola_watermark.py")
+    return candidates
+
+
 def scan_all_open_tabs(ports: list, *, timeout: float = 0.35) -> list:
     """Scan all CDP ports and return every open page tab with its port.
 
@@ -55,7 +78,7 @@ def scan_all_open_tabs(ports: list, *, timeout: float = 0.35) -> list:
 
 def launch_with_cdp(target: Dict[str, Any], url: str, port: int) -> bool:
     executable = str(target.get("browser_executable") or target.get("process_name") or "chrome.exe")
-    args = [executable, f"--remote-debugging-port={int(port)}", "--new-window"]
+    args = [executable, f"--remote-debugging-port={int(port)}"]
     user_data = str(target.get("browser_user_data_dir") or "").strip()
     profile = str(target.get("browser_profile_directory") or "").strip()
     if user_data:
@@ -166,6 +189,28 @@ def download_video_url(
         if not part.exists() or part.stat().st_size <= 0:
             return {"ok": False, "error": "页面视频下载结果为空"}
         os.replace(str(part), str(output))
+
+        ref_lower = str(referer or "").lower()
+        url_lower = str(url or "").lower()
+        if "dola.com" in ref_lower or "dola" in ref_lower or "dola" in url_lower:
+            try:
+                candidate_scripts = clean_dola_script_candidates()
+                clean_script = next((p for p in candidate_scripts if p.is_file()), None)
+                if clean_script and clean_script.is_file():
+                    cleaned_target = str(output.with_name(output.stem + "_clean.mp4"))
+                    py_exe = sys.executable if sys.executable else "python"
+                    delogo_proc = subprocess.run(
+                        [py_exe, str(clean_script), str(output), cleaned_target, "--method", "delogo"],
+                        capture_output=True,
+                        text=True,
+                        timeout=45,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if delogo_proc.returncode == 0 and os.path.isfile(cleaned_target) and os.path.getsize(cleaned_target) > 1000:
+                        os.replace(cleaned_target, str(output))
+            except Exception:
+                pass
+
         return {
             "ok": True,
             "harvested_from": str(url),
@@ -327,9 +372,9 @@ def browser_download_video_from_page(
         return {"ok": False, "error": f"浏览器登录态下载失败: {exc}"}
 
 
-def navigate_to_url(port: int, url: str, timeout: float = 5.0) -> bool:
+def navigate_to_url(port: int, url: str, timeout: float = 5.0, url_part: str = "") -> bool:
     """Navigate a page in the exact browser profile exposed by this CDP port."""
-    page = wait_for_page(port, timeout=1.5)
+    page = wait_for_page(port, url_part=url_part or urlparse_host(url), timeout=1.5)
     if not page:
         return False
     try:

@@ -49,6 +49,15 @@ class EditControl:
 
 
 class MediaWatcherWebDispatchTests(unittest.TestCase):
+    def test_extension_launch_url_replaces_repeated_target_marker(self):
+        self.assertEqual(
+            "https://chatgpt.com/images#view=generated&aidelink_target=target_chatgpt_profile_9",
+            media_watcher._extension_launch_url(
+                "https://chatgpt.com/images#aidelink_target=old&view=generated&aidelink_target=old2",
+                "target_chatgpt_profile_9",
+            ),
+        )
+
     def test_open_exact_profile_skips_stale_extension_and_cdp_waits(self):
         target = {
             "id": "target_doubao_profile_12",
@@ -104,6 +113,33 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
         dispatch.assert_called_once()
         self.assertEqual("inspect", dispatch.call_args.kwargs["action"])
         self.assertEqual("", dispatch.call_args.kwargs["prompt"])
+
+    def test_open_live_extension_failure_does_not_spawn_duplicate_profile(self):
+        target = {
+            "id": "target_chatgpt_profile_9",
+            "launch_url": "https://chatgpt.com/images",
+            "account_key": "extension:live:chatgpt.com",
+            "browser_instance_id": "live",
+            "browser_user_data_dir": "C:/Chrome/User Data",
+            "browser_profile_directory": "Profile 9",
+        }
+        fake_commands = SimpleNamespace(is_web_target_extension_live=lambda *_args, **_kwargs: True)
+
+        with patch.dict(sys.modules, {"routes.web_injection_command_routes": fake_commands}), patch.object(
+            media_watcher,
+            "dispatch_via_web_extension",
+            return_value={"ok": False, "error": "页面正在导航"},
+        ) as dispatch, patch.object(
+            media_watcher,
+            "_launch_target_browser",
+            side_effect=AssertionError("online extension failure must not spawn a duplicate profile"),
+        ) as launch:
+            result = media_watcher.open_target_page(target)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("已阻止重复打开", result["error"])
+        dispatch.assert_called_once()
+        launch.assert_not_called()
 
     def test_extension_registered_short_chinese_title_matches_open_browser_page(self):
         target = {
@@ -183,6 +219,54 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
         self.assertIn("派发完成", result["message"])
         self.assertEqual(3, result["daily_count"])
         increment.assert_called_once_with("web_doubao")
+
+    def test_staged_or_unconfirmed_extension_prompt_does_not_consume_daily_count(self):
+        target = {"id": "dola-free", "daily_count": 0}
+        for action, details in [
+            ("inject", {"promptInjected": True, "image": {"verified": True}}),
+            ("inject_and_send", {"promptInjected": True, "sendSuppressed": True}),
+            ("inject_and_send", {"promptInjected": True, "sendConfirmed": False}),
+        ]:
+            with self.subTest(action=action, details=details), patch.object(
+                media_watcher, "_web_command_request", side_effect=[
+                    {"ok": True, "command_id": "cmd-stage"},
+                    {"ok": True, "status": "done", "details": details},
+                ],
+            ), patch.object(media_watcher, "_increment_target_daily_count") as increment:
+                result = media_watcher.dispatch_via_web_extension(
+                    target, prompt="actual script", action=action, allow_auto_open=False,
+                )
+                self.assertTrue(result["ok"])
+                self.assertEqual(0, result["daily_count"])
+                increment.assert_not_called()
+
+    def test_extension_deduplicates_same_image_content_with_different_paths(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            first = Path(temp_dir) / "shot-reference.png"
+            second = Path(temp_dir) / "semantic-copy.png"
+            first.write_bytes(b"same-image-content")
+            second.write_bytes(b"same-image-content")
+            responses = [
+                {"ok": True, "command_id": "cmd-dedupe"},
+                {"ok": True, "status": "done", "details": {"promptInjected": True}},
+            ]
+            with patch.object(media_watcher, "_web_command_request", side_effect=responses) as request, patch.object(
+                media_watcher,
+                "_increment_target_daily_count",
+                return_value=1,
+            ):
+                result = media_watcher.dispatch_via_web_extension(
+                    {"id": "web_doubao"},
+                    prompt="shot prompt",
+                    image_path=str(second),
+                    image_paths=[str(first), str(second)],
+                    action="inject_and_send",
+                    allow_auto_open=False,
+                )
+
+        self.assertTrue(result["ok"])
+        payload = request.call_args_list[0].args[1]
+        self.assertEqual([str(first)], payload["image_paths"])
 
     def test_missing_page_mode_reports_injected_without_claiming_it_was_sent(self):
         responses = [
@@ -404,6 +488,31 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("浏览器插件等待超时", result["error"])
         dispatch.assert_called_once()
+        self.assertEqual(dispatch.call_args.kwargs["timeout_sec"], 45.0)
+
+    def test_multi_reference_dispatch_waits_for_upload_acknowledgement(self):
+        fake_inject = SimpleNamespace(
+            robust_copy=Mock(), _send_key_combination=Mock(),
+            activate_window=Mock(), find_window_by_aliases=Mock(),
+        )
+        target = {
+            "id": "dola-free", "platform_id": "dola", "platform_config_id": "dola",
+            "focus_strategy": "physical",
+            "process_name": "chrome.exe", "multi_reference": True,
+        }
+        fake_commands = SimpleNamespace(is_web_target_extension_live=lambda *_args, **_kwargs: True)
+        with patch.dict(sys.modules, {
+            "pyautogui": SimpleNamespace(),
+            "inject_to_ide": fake_inject,
+            "routes.web_injection_command_routes": fake_commands,
+        }), patch.object(media_watcher, "dispatch_via_web_extension", return_value={
+            "ok": False, "error": "acknowledgement pending",
+        }) as dispatch:
+            media_watcher.inject_to_native_target(
+                target, prompt="actual script", image_paths=[f"ref-{i}.png" for i in range(5)],
+                auto_send=True, allow_native_fallback=False,
+            )
+        self.assertEqual(dispatch.call_args.kwargs["timeout_sec"], 130.0)
 
     def test_extension_success_without_image_acknowledgement_is_rejected(self):
         fake_inject = SimpleNamespace(
@@ -531,6 +640,26 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
         self.assertIn("--remote-debugging-port=9275", args)
         self.assertIn(f"--user-data-dir={chrome_dir / 'User Data'}", args)
         self.assertIn("--profile-directory=Default", args)
+
+    def test_launcher_loads_the_migrated_aidelink_extension(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo_root = Path(tmp)
+            extension_dir = repo_root / "tools" / "aidelink-ide-extension"
+            extension_dir.mkdir(parents=True)
+            target = {
+                "browser_executable": "browser.exe",
+                "browser_profile_directory": "Profile 2",
+                "launch_url": "https://example.test/",
+            }
+
+            with patch.object(media_watcher, "__file__", str(repo_root / "server" / "media_watcher.py")), patch.object(
+                media_watcher.subprocess, "Popen"
+            ) as popen:
+                self.assertTrue(media_watcher._launch_target_browser(target))
+
+            args = popen.call_args.args[0]
+            self.assertIn(f"--load-extension={extension_dir}", args)
+            self.assertIn("--profile-directory=Profile 2", args)
 
     def test_flow_launcher_requires_exact_profile_and_skips_extension(self):
         target = {
@@ -787,9 +916,9 @@ class MediaWatcherWebDispatchTests(unittest.TestCase):
             "hwnd": 123,
             "platform_config_id": "jimeng",
             "platform_id": "jimeng",
-            "focus_strategy": "auto",
+            "focus_strategy": "physical",
             "window_title": "即梦",
-            "process_name": "360chromex.exe",
+            "process_name": "chrome.exe",
             "cdp_port": 9275,
             "launch_url": "https://jimeng.jianying.com/ai-tool/home?type=video",
             "model_web_label": "Seedance 1.0 Pro Fast",

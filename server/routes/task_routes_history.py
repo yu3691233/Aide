@@ -4,7 +4,7 @@ import time
 from datetime import datetime
 
 from json_utils import safe_read_json, safe_write_json
-from paths import BRIDGE_DIR as BASE_DIR
+from paths import STATE_DIR
 
 
 logger = logging.getLogger("manager")
@@ -13,7 +13,7 @@ _prompt_history_lock = threading.Lock()
 
 def _save_prompt_history(nodes, category, user_req, candidates):
     """保存提示词生成历史到 state/prompt_history.json，保留最近 20 条"""
-    history_file = BASE_DIR / "state" / "prompt_history.json"
+    history_file = STATE_DIR / "prompt_history.json"
     ts = int(time.time())
     entry = {
         "id": f"ph-{ts}",

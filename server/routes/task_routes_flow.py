@@ -6,7 +6,7 @@ from datetime import datetime
 
 from flask import jsonify, request
 
-from paths import BRIDGE_DIR as BASE_DIR
+from paths import DATA_DIR, STATE_DIR
 from event_bus import bus
 from shared_runtime import read_history, write_history
 from .task_routes_helpers import _get_merged_dispatch_ids, _load_queue, _read_task_data, _save_queue
@@ -170,7 +170,7 @@ def api_tasks_test_result():
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
     try:
         parent_task_id, report = _record_test_result(
             runtime,
@@ -203,7 +203,7 @@ def api_tasks_test_result():
         if (runtime.get_task(test_task_id) or {}).get("status") == "pending_test":
             runtime.confirm_task_done(test_task_id, is_manual=True)
         if test_ide:
-            queue_file = BASE_DIR / "state" / f"task_queue_{test_ide}.json"
+            queue_file = STATE_DIR / f"task_queue_{test_ide}.json"
             queue = [
                 item for item in _load_queue(queue_file)
                 if item.get("task_id") != test_task_id
@@ -285,7 +285,7 @@ def _create_and_dispatch_test_task(runtime, task_id, test_ide, orig_task, callba
     })
     runtime.write_tasks(tasks)
 
-    queue_file = BASE_DIR / "state" / f"task_queue_{test_ide}.json"
+    queue_file = STATE_DIR / f"task_queue_{test_ide}.json"
     queue = _load_queue(queue_file)
     all_tasks = {t["task_id"]: t for t in runtime.read_tasks()}
     queue = [
@@ -348,7 +348,7 @@ def api_tasks_dispatch():
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
     now = datetime.now().isoformat()
     errors = []
     dispatch_items = []
@@ -463,7 +463,7 @@ def api_tasks_complete():
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
     task_info = _read_task_data(task_id, runtime)
     if not task_info:
         return jsonify({"success": False, "message": f"任务 {task_id} 不存在"})
@@ -512,7 +512,7 @@ def api_tasks_complete():
 
     remaining = 0
     if target_ide:
-        queue_file = BASE_DIR / "state" / f"task_queue_{target_ide}.json"
+        queue_file = STATE_DIR / f"task_queue_{target_ide}.json"
         queue = _load_queue(queue_file)
         if queue and queue[0]["task_id"] == task_id:
             queue.pop(0)
@@ -550,7 +550,7 @@ def api_tasks_complete():
 @task_bp.route("/api/tasks/queue_status")
 def api_tasks_queue_status():
     """获取各 IDE 的任务队列状态"""
-    state_dir = BASE_DIR / "state"
+    state_dir = STATE_DIR
     result = {}
     if state_dir.exists():
         for f in state_dir.glob("task_queue_*.json"):
@@ -575,7 +575,7 @@ def api_tasks_feedback():
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
     task_info = _read_task_data(task_id, runtime)
     if not task_info:
         return jsonify({"success": False, "message": f"任务 {task_id} 不存在"})
@@ -744,7 +744,7 @@ def api_tasks_edit():
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
     task_info = _read_task_data(task_id, runtime)
     if not task_info:
         return jsonify({"success": False, "message": f"任务 {task_id} 不存在"})
@@ -770,7 +770,7 @@ def api_tasks_edit():
 
     target_ide = task_info.get("target_ide") or ""
     if target_ide:
-        queue_file = BASE_DIR / "state" / f"task_queue_{target_ide}.json"
+        queue_file = STATE_DIR / f"task_queue_{target_ide}.json"
         queue = _load_queue(queue_file)
         queue = [item for item in queue if item.get("task_id") != task_id]
         _save_queue(queue_file, queue)
@@ -791,7 +791,7 @@ def api_tasks_test():
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
     results = []
     try:
         for current_task_id in task_ids:

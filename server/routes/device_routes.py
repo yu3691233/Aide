@@ -11,7 +11,7 @@ import os
 import socket
 import uuid
 
-from paths import BRIDGE_DIR, APK_PATH
+from paths import APK_PATH, STATE_DIR
 from device_manager import (
     load_device_aliases as _load_device_aliases,
     save_device_aliases as _save_device_aliases,
@@ -24,7 +24,7 @@ from device_manager import (
     update_alias_connection,
     add_alias_ip,
 )
-from network_utils import ADB_PATH
+from network_utils import ADB_PATH, get_adb_status
 from connected_devices import get_connected, get_active_ips, update_device_alias
 from android_project import resolve_project_apk
 from config import load_settings as _load_settings, normalize_project_path, project_path_key
@@ -499,7 +499,16 @@ def get_device_snapshot():
             "ips": [active_ip],
             "last_active": ts,
         })
-    return {"ok": True, "devices": result, "aliases": aliases}
+    # ADB 只是调试与 APK 安装的依赖，手机网页与普通 App 的局域网连接不依赖它，
+    # 因此这里只做附带说明，不改变设备与别名字段的既有结构。
+    adb_status = get_adb_status()
+    return {
+        "ok": True,
+        "devices": result,
+        "aliases": aliases,
+        "adb_available": bool(adb_status.get("available")),
+        "adb_note": str(adb_status.get("detail") or ""),
+    }
 
 
 @device_bp.route("/api/devices", methods=["GET"])
@@ -591,6 +600,8 @@ def api_get_device_by_alias(alias):
         if is_connected:
             alias_info["last_active"] = _get_connected_devices()[ip]
 
+        # 同 /api/devices：附带 ADB 依赖状态，既有字段一个都不改。
+        adb_status = get_adb_status()
         return jsonify({
             "ok": True,
             "alias": alias,
@@ -600,7 +611,9 @@ def api_get_device_by_alias(alias):
             "model": alias_info.get("model"),
             "brand": alias_info.get("brand"),
             "is_connected": is_connected,
-            "adb_command": f"adb connect {ip}:{port}"
+            "adb_command": f"adb connect {ip}:{port}",
+            "adb_available": bool(adb_status.get("available")),
+            "adb_note": str(adb_status.get("detail") or ""),
         })
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
@@ -1270,7 +1283,7 @@ def api_adb_root_file():
 
         elif action == "write":
             content = data.get("content", "")
-            temp_local = os.path.join(BRIDGE_DIR, "state", "temp_write.tmp")
+            temp_local = os.path.join(str(STATE_DIR), "temp_write.tmp")
             os.makedirs(os.path.dirname(temp_local), exist_ok=True)
             with open(temp_local, "w", encoding="utf-8") as f:
                 f.write(content)

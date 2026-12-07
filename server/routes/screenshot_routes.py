@@ -121,6 +121,18 @@ def _monitor_name_for_target(target):
     return ""
 
 
+def _monitor_identity_for_target(target, pcb):
+    payload = _target_window_payload(target)
+    if not payload:
+        return None
+    x = (payload["left"] + payload["right"]) // 2
+    y = (payload["top"] + payload["bottom"]) // 2
+    for monitor in pcb.get_all_monitors():
+        if monitor["left"] <= x < monitor["right"] and monitor["top"] <= y < monitor["bottom"]:
+            return {key: monitor[key] for key in ("name", "left", "top", "right", "bottom")}
+    return None
+
+
 def _preferred_monitor_for_target(target, pcb):
     monitor_name = _monitor_name_for_target(target)
     if monitor_name:
@@ -171,6 +183,7 @@ def screenshot_full():
         full_monitor = request.args.get('full_monitor', default='').strip().lower() in ('true', '1')
 
         window_found = False
+        window_captured = False
         data = None
 
         # Prioritize window capture if target is a window target
@@ -198,6 +211,7 @@ def screenshot_full():
                             pw_img = capture_window.capture_window_client(hwnd)
                             if pw_img is not None:
                                 data = _capture_to_jpeg(pw_img, pcb)
+                        window_captured = data is not None
             except Exception as win_err:
                 print(f"[WARN] Failed to grab window for {target}: {win_err}", flush=True)
 
@@ -252,6 +266,7 @@ def screenshot_full():
         from flask import Response
         resp = Response(data, mimetype='image/jpeg')
         resp.headers['X-Window-Found'] = 'true' if window_found else 'false'
+        resp.headers['X-Capture-Source'] = 'window' if window_captured else 'monitor'
         return resp
     except Exception as e:
         print(f"[ERROR] screenshot_full fatal error: {e}", flush=True)
@@ -358,6 +373,7 @@ def screenshot_crop():
 
         if target:
             base_img = None
+            target_window_found = False
             monitor_name = "default"
             cfg = None
             cur_w, cur_h = 0, 0
@@ -392,6 +408,7 @@ def screenshot_crop():
 
                             if base_img is not None:
                                 cur_w, cur_h = base_img.size
+                                target_window_found = True
                 except Exception as win_err:
                     print(f"[WARN] Failed to grab crop window for {target}: {win_err}", flush=True)
 
@@ -439,7 +456,9 @@ def screenshot_crop():
                     result_bytes = pcb._encode_jpeg(cropped_img)
                     if result_bytes:
                         from flask import Response
-                        return Response(result_bytes, mimetype='image/jpeg')
+                        response = Response(result_bytes, mimetype='image/jpeg')
+                        response.headers['X-Window-Found'] = 'true' if target_window_found else 'false'
+                        return response
                 except Exception as crop_err:
                     print(f"[WARN] Failed to crop and scale physical image: {crop_err}", flush=True)
 
@@ -449,7 +468,9 @@ def screenshot_crop():
                 base_img.save(img_io, 'JPEG', quality=85)
                 img_io.seek(0)
                 from flask import Response
-                return Response(img_io.getvalue(), mimetype='image/jpeg')
+                response = Response(img_io.getvalue(), mimetype='image/jpeg')
+                response.headers['X-Window-Found'] = 'true' if target_window_found else 'false'
+                return response
             except Exception:
                 pass
 
@@ -536,7 +557,14 @@ def screenshot_crop_config():
             target = data.get('target', '').strip().lower()
             if not target:
                 return jsonify({"ok": False, "error": "Missing target"}), 400
-            if _is_window_target(target):
+            # Optional snapshot guard for editors. Legacy clients keep their protocol.
+            expected = data.get("expected_monitor")
+            if expected is not None:
+                identity = _monitor_identity_for_target(target, pcb)
+                if not isinstance(expected, dict) or not identity or expected != identity:
+                    return jsonify({"ok": False, "error": "目标窗口或显示器已变化，请重新读取裁剪设置", "monitor_changed": True}), 409
+                monitor_name = identity["name"]
+            elif _is_window_target(target):
                 monitor_name = _preferred_monitor_for_target(target, pcb) or "default"
             else:
                 monitor_name = str(data.get('monitor') or "default").strip() or "default"

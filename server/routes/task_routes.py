@@ -26,7 +26,7 @@ from datetime import datetime
 
 from flask import Blueprint, request, jsonify
 
-from paths import BRIDGE_DIR as BASE_DIR, PROJECT_ROOT
+from paths import DATA_DIR, PROJECT_ROOT, STATE_DIR
 
 
 
@@ -521,7 +521,7 @@ def api_tasks_create_draft():
 
 
 
-    task_file = BASE_DIR / "task_context.json"
+    task_file = DATA_DIR / "task_context.json"
 
     task_data = safe_load_tasks(task_file)
 
@@ -619,7 +619,7 @@ def api_tasks():
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
 
 
 
@@ -859,7 +859,7 @@ def api_tasks_migrate_project():
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
 
     tasks = runtime.read_tasks()
 
@@ -878,6 +878,66 @@ def api_tasks_migrate_project():
         runtime.write_tasks(tasks)
 
     return jsonify({"success": True, "migrated": migrated, "project": target_project})
+
+
+
+# ============================================================
+
+# Route: GET /api/tasks/<task_id>
+
+# ============================================================
+
+
+
+@task_bp.route("/tasks/<task_id>", methods=["GET"])
+@task_bp.route("/api/tasks/<task_id>", methods=["GET"])
+def api_tasks_get(task_id):
+    """获取单条任务详情，复用客户端字段映射，不拉全量列表。"""
+    task_id = str(task_id or "").strip()
+    if not task_id:
+        return jsonify({
+            "success": False,
+            "ok": False,
+            "error": "task_not_found",
+            "message": "任务 ID 不能为空",
+        }), 404
+
+    from shared_runtime import runtime
+
+    task = runtime.get_task(task_id)
+    if not task:
+        return jsonify({
+            "success": False,
+            "ok": False,
+            "error": "task_not_found",
+            "message": f"任务 {task_id} 不存在",
+        }), 404
+
+    include_test_tasks = request.args.get("include_test_tasks", "0") == "1"
+    if not include_test_tasks and is_internal_test_task(task):
+        return jsonify({
+            "success": False,
+            "ok": False,
+            "error": "task_not_found",
+            "message": f"任务 {task_id} 不存在",
+        }), 404
+
+    mapped_task = map_task_for_client(task)
+    if (mapped_task.get("task_type") or "").lower() == "chat":
+        return jsonify({
+            "success": False,
+            "ok": False,
+            "error": "task_not_found",
+            "message": f"任务 {task_id} 不存在",
+        }), 404
+
+    return jsonify({
+        "success": True,
+        "ok": True,
+        "task": mapped_task,
+    })
+
+
 
 
 
@@ -973,7 +1033,7 @@ def api_tasks_retry(task_id):
 
     from task_runtime import TaskRuntime
 
-    runtime = TaskRuntime(BASE_DIR)
+    runtime = TaskRuntime(DATA_DIR)
 
 
 
@@ -1029,7 +1089,7 @@ def api_tasks_retry(task_id):
 
     # 重新加入目标 IDE 队列
 
-    queue_file = BASE_DIR / "state" / f"task_queue_{target_ide}.json"
+    queue_file = STATE_DIR / f"task_queue_{target_ide}.json"
 
     queue = _load_queue(queue_file)
 
